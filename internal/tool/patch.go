@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -280,7 +281,7 @@ func validateFilePatchArgs(args filePatchArgs) *toolArgumentError {
 				}
 				for _, line := range append(append([]string(nil), (*hunk.OldLines)...), (*hunk.NewLines)...) {
 					if strings.Contains(line, "\n") || (hunk.newEndings == nil && strings.Contains(line, "\r")) {
-						return &toolArgumentError{kind: "hunk_line_contains_newline", detail: "hunk line entries must not contain newline characters", hint: "Put each logical line in a separate array element.", field: hunkField, expected: "line arrays without newline characters"}
+						return &toolArgumentError{kind: "hunk_line_contains_newline", detail: "hunk line entries must not contain newline characters", hint: "Use old_text/new_text for multi-line blocks. For line arrays put each line in a separate element and use an empty string for a blank line.", field: hunkField, expected: "line arrays without newline characters"}
 					}
 					if !isToolText([]byte(line)) {
 						return &toolArgumentError{kind: "binary_file", detail: "hunk lines must be UTF-8 text without NUL bytes", hint: "Use text line values only.", field: hunkField, expected: "UTF-8 text lines"}
@@ -467,6 +468,54 @@ type patchTextLine struct {
 	ending string
 }
 
+// A structured one-line substitution can inherit a missing tab prefix on both
+// sides. Count every indentation variant, including a flush-left copy, before
+// choosing a line. Inferred tabs never relocate an explicitly positioned hunk.
+func restorePatchLineTabs(hunk patchHunkArg, lines []patchTextLine, filePath string, index int) (patchHunkArg, error) {
+	if hunk.oldEndings != nil || !hunk.allowsRelocation() || len(*hunk.OldLines) != 1 || len(*hunk.NewLines) != 1 {
+		return hunk, nil
+	}
+	old, next := (*hunk.OldLines)[0], (*hunk.NewLines)[0]
+	body := strings.TrimLeft(old, "\t")
+	givenTabs := len(old) - len(body)
+	if body == "" || body[0] == ' ' || next == "" {
+		return hunk, nil
+	}
+	requested := hunk.requestedStartLine()
+	if requested > 0 && requested <= len(lines) && lines[requested-1].text == old {
+		return hunk, nil
+	}
+
+	matches, tabbedLine := 0, -1
+	for i, line := range lines {
+		sourceBody := strings.TrimLeft(line.text, " \t")
+		if sourceBody != body {
+			continue
+		}
+		matches++
+		indent := line.text[:len(line.text)-len(body)]
+		if len(indent) > givenTabs && strings.Contains(indent, "\t") {
+			tabbedLine = i
+		}
+	}
+	if tabbedLine < 0 {
+		return hunk, nil
+	}
+	if matches > 1 {
+		return hunk, newPatchError("hunk_ambiguous_indentation", fmt.Sprintf("hunk %d matches %d lines ignoring indentation in %s. Include exact surrounding lines to identify the target.", index+1, matches, filePath))
+	}
+	source := lines[tabbedLine].text
+	nextBody := strings.TrimLeft(next, "\t")
+	if (requested > 0 && requested != tabbedLine+1) || strings.TrimLeft(source, "\t") != body ||
+		nextBody == "" || nextBody[0] == ' ' || len(next)-len(nextBody) != givenTabs {
+		return hunk, nil
+	}
+	tabs := strings.TrimSuffix(source, old)
+	hunk.OldLines = &[]string{source}
+	hunk.NewLines = &[]string{tabs + next}
+	return hunk, nil
+}
+
 func applyPatchHunks(content, filePath string, hunks []patchHunkArg) (string, []patchHunkRelocation, error) {
 	if len(hunks) == 0 || len(hunks) > patchMaxHunksPerFile {
 		return "", nil, newPatchError("invalid_hunks", "patch hunks must contain between 1 and 64 entries: "+filePath)
@@ -482,6 +531,10 @@ func applyPatchHunks(content, filePath string, hunks []patchHunkArg) (string, []
 	resolved := make([]resolvedHunk, 0, len(hunks))
 	var relocations []patchHunkRelocation
 	for index, hunk := range hunks {
+		hunk, err := restorePatchLineTabs(hunk, lines, filePath, index)
+		if err != nil {
+			return "", nil, err
+		}
 		oldLines := *hunk.OldLines
 		requestedStart := hunk.requestedStartLine()
 		start := requestedStart - 1

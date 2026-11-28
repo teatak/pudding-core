@@ -1,0 +1,132 @@
+package codexruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"testing"
+	"time"
+)
+
+func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	c := &Client{in: w, messages: make(chan message, 10)}
+	decoder := json.NewDecoder(r)
+	read := func(want string) message {
+		t.Helper()
+		var m message
+		if err := decoder.Decode(&m); err != nil || m.Method != want {
+			t.Fatalf("wanted %s, received %s, %v", want, m.Method, err)
+		}
+		return m
+	}
+	steer := make(chan struct{}, 1)
+	type outcome struct {
+		result Result
+		err    error
+		text   string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var text string
+		result, err := c.Run(ctx, "thread-A", "chosen", "low", []Input{{Type: "text", Text: "initial"}}, Handlers{
+			Ready: func() { steer <- struct{}{} }, Steering: steer,
+			TakeSteers: func(seal bool) ([]Input, error) {
+				if seal {
+					return nil, nil
+				}
+				return []Input{{Type: "text", Text: "correction"}}, nil
+			},
+			Delta: func(_ bool, s string) error { text += s; return nil },
+		})
+		done <- outcome{result, err, text}
+	}()
+	m := read("turn/start")
+	var start struct {
+		ThreadID, Model, Effort string
+		Input                   []Input
+	}
+	if err := json.Unmarshal(m.Params, &start); err != nil || start.ThreadID != "thread-A" || start.Model != "chosen" || start.Effort != "low" || len(start.Input) != 1 || start.Input[0].Text != "initial" {
+		t.Fatalf("unexpected start %s", m.Params)
+	}
+	notify := func(method, params string) { c.messages <- message{Method: method, Params: json.RawMessage(params)} }
+	notify("item/agentMessage/delta", `{"threadId":"another","turnId":"native-B","delta":"wrong-thread"}`)
+	notify("turn/completed", `{"threadId":"thread-A","turn":{"id":"old-turn","status":"completed"}}`)
+	notify("item/agentMessage/delta", `{"threadId":"thread-A","turnId":"native-B","delta":"partial"}`)
+	c.messages <- message{ID: m.ID, Result: json.RawMessage(`{"turn":{"id":"native-B"}}`)}
+	m = read("turn/steer")
+	var guided struct {
+		ThreadID, ExpectedTurnID string
+		Input                    []Input
+	}
+	if err := json.Unmarshal(m.Params, &guided); err != nil || guided.ThreadID != "thread-A" || guided.ExpectedTurnID != "native-B" || len(guided.Input) != 1 || guided.Input[0].Text != "correction" {
+		t.Fatalf("unexpected steer %s", m.Params)
+	}
+	c.messages <- message{ID: m.ID, Result: json.RawMessage(`{"turnId":"native-B"}`)}
+	cancel()
+	m = read("turn/interrupt")
+	var interrupt struct{ ThreadID, TurnID string }
+	if err := json.Unmarshal(m.Params, &interrupt); err != nil || interrupt.ThreadID != "thread-A" || interrupt.TurnID != "native-B" {
+		t.Fatalf("unexpected interrupt %s", m.Params)
+	}
+	notify("turn/completed", `{"threadId":"thread-A","turn":{"id":"native-B","status":"interrupted"}}`)
+	c.messages <- message{ID: m.ID, Result: json.RawMessage(`{}`)}
+	select {
+	case outcome := <-done:
+		if outcome.err != nil || outcome.result.Status != "interrupted" || outcome.text != "partial" {
+			t.Fatalf("result %+v", outcome)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn did not stop")
+	}
+}
+
+type approvalReply struct{ bytes.Buffer }
+
+func (*approvalReply) Close() error { return nil }
+func TestNativeToolApprovalRouting(t *testing.T) {
+	for _, tc := range []struct {
+		thread, turn, method string
+		cancelled, ask       bool
+	}{
+		{"mine", "active", "item/commandExecution/requestApproval", false, true},
+		{"mine", "active", "item/fileChange/requestApproval", false, true},
+		{"other", "active", "item/fileChange/requestApproval", false, false},
+		{"mine", "prior", "item/commandExecution/requestApproval", false, false},
+		{"mine", "active", "item/commandExecution/requestApproval", true, false},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if tc.cancelled {
+			cancel()
+		}
+		out := new(approvalReply)
+		c := Client{in: out}
+		params, _ := json.Marshal(Approval{ThreadID: tc.thread, TurnID: tc.turn, ItemID: "item-A", Command: "echo hello"})
+		asked := false
+		err := c.answerApproval(ctx, "mine", "active", message{ID: json.RawMessage("7"), Method: tc.method, Params: params},
+			func(_ context.Context, method string, p Approval) string {
+				asked = true
+				if method != tc.method || p.ItemID != "item-A" {
+					t.Fatal("wrong approval target")
+				}
+				return "decline"
+			})
+		cancel()
+		var answer struct {
+			ID     int
+			Result struct{ Decision string }
+		}
+		want := "cancel"
+		if tc.ask {
+			want = "decline"
+		}
+		if err != nil || json.Unmarshal(out.Bytes(), &answer) != nil || asked != tc.ask || answer.ID != 7 || answer.Result.Decision != want {
+			t.Errorf("%+v: %s, %v", tc, out.String(), err)
+		}
+	}
+}

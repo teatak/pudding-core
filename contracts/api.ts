@@ -478,6 +478,13 @@ export const localAgentCatalog = z.object({
 export type LocalAgentModel = z.infer<typeof localAgentModel>;
 export type LocalAgentCatalog = z.infer<typeof localAgentCatalog>;
 
+export const codexAccountState = z.object({
+  installed: z.boolean(), active: z.string(), pending: z.boolean(), notice: z.string().optional(),
+  accounts: z.array(z.object({ id: z.string(), email: z.string().optional(), signedIn: z.boolean(), planEnabled: z.boolean() })),
+});
+export const codexAccountActionResult = z.object({ authorizationURL: z.string().optional() });
+export const codexModels = z.object({ models: z.array(localAgentModel) });
+
 export const providerModelLimits = z.object({
   maxOutputTokens: z.number().optional(),
   maxToolLoops: z.number().optional(),

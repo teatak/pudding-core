@@ -10,9 +10,9 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
-func (s *Store) GetLocalAgentState(ctx context.Context, id string) (*store.LocalAgentState, error) {
+func (s *Store) GetLocalAgentState(ctx context.Context, id, provider, accountID string) (*store.LocalAgentState, error) {
 	var data []byte
-	err := s.readDB.QueryRowContext(ctx, `SELECT state FROM local_agent_sessions WHERE session_id=?`, id).Scan(&data)
+	err := s.readDB.QueryRowContext(ctx, `SELECT state FROM local_agent_sessions WHERE session_id=? AND provider=? AND account_id=?`, id, provider, accountID).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, store.ErrNotFound
 	}
@@ -23,6 +23,7 @@ func (s *Store) GetLocalAgentState(ctx context.Context, id string) (*store.Local
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
 	}
+	state.Provider, state.AccountID = provider, accountID
 	return &state, nil
 }
 func (s *Store) PutLocalAgentState(ctx context.Context, state *store.LocalAgentState) error {
@@ -31,7 +32,7 @@ func (s *Store) PutLocalAgentState(ctx context.Context, state *store.LocalAgentS
 		return err
 	}
 	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO local_agent_sessions(session_id,state) VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state`, state.SessionID, string(data))
+		_, err := tx.ExecContext(ctx, `INSERT INTO local_agent_sessions(session_id,provider,account_id,state) VALUES(?,?,?,?) ON CONFLICT(session_id,provider,account_id) DO UPDATE SET state=excluded.state`, state.SessionID, state.Provider, state.AccountID, string(data))
 		return err
 	})
 }

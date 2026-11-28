@@ -1,0 +1,241 @@
+package codexaccount
+
+import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
+)
+
+// The fake OpenID provider signs real tokens and checks the loopback PKCE exchange.
+func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	var base, nonce, challenge, redirect, issued, scope, modelError string
+	revoked, grant, subject := "", "authorization_code", "subject"
+	refreshes := 0
+	mux := http.NewServeMux()
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+	base = upstream.URL
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"issuer": base, "jwks_uri": base + "/keys", "revocation_endpoint": base + "/revoke", "id_token_signing_alg_values_supported": []string{"RS256"}})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]string{"kid": "key", "kty": "RSA", "alg": "RS256", "n": enc(key.N.Bytes()), "e": "AQAB"}}})
+	})
+	mux.HandleFunc("/api/accounts/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("grant_type") != grant || r.FormValue("client_id") != issued || r.FormValue("resource") != base+"/v1" {
+			t.Error("incorrect grant parameters")
+		}
+		if grant == "refresh_token" {
+			if r.FormValue("refresh_token") != "refresh-"+issued {
+				t.Error("wrong refresh token")
+			}
+			refreshes++
+			json.NewEncoder(w).Encode(tokens{Access: "rotated-" + issued, Refresh: "latest-" + issued, Expires: 3600})
+			return
+		}
+		h := sha256.Sum256([]byte(r.FormValue("code_verifier")))
+		if enc(h[:]) != challenge || r.FormValue("redirect_uri") != redirect {
+			t.Error("incorrect PKCE or callback")
+		}
+		header := enc([]byte(`{"alg":"RS256","kid":"key"}`))
+		claims, _ := json.Marshal(map[string]any{"iss": base, "aud": issued, "sub": subject, "email": "same@example.test", "nonce": nonce, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
+		payload := header + "." + enc(claims)
+		digest := sha256.Sum256([]byte(payload))
+		sig, e := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		if e != nil {
+			t.Error(e)
+			return
+		}
+		json.NewEncoder(w).Encode(tokens{Access: "secret-" + issued, Refresh: "refresh-" + issued, ID: payload + "." + enc(sig), Expires: 2, Scope: scope})
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if modelError != "" {
+			w.WriteHeader(429)
+			json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": modelError}})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer rotated-"+issued {
+			t.Error("incorrect catalog credential")
+		}
+		w.Write([]byte(`{"models":[{"slug":"model-b","display_name":"B","visibility":"list","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"low"},{"slug":"private","visibility":"hide"}]}`))
+	})
+	mux.HandleFunc("/revoke", func(w http.ResponseWriter, r *http.Request) { revoked = r.FormValue("token") })
+	home := t.TempDir()
+	startService := func() *Service {
+		s := New(home, credentialtest.Cipher{})
+		s.installed = func() bool { return true }
+		s.issuer = base
+		s.resource = base + "/v1"
+		t.Cleanup(s.Cancel)
+		return s
+	}
+	s := startService()
+	browser := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	start := func(id string) url.Values {
+		local, e := s.Start(id)
+		if e != nil {
+			t.Fatal(e)
+		}
+		resp, e := browser.Get(local)
+		if e != nil {
+			t.Fatal(e)
+		}
+		resp.Body.Close()
+		u, e := resp.Location()
+		if e != nil {
+			t.Fatal(e)
+		}
+		q := u.Query()
+		nonce = q.Get("nonce")
+		challenge = q.Get("code_challenge")
+		redirect = q.Get("redirect_uri")
+		if strings.Contains(local, "id_token") || u.Scheme+"://"+u.Host != base || !strings.HasPrefix(q.Get("ext_agent_host_id"), "urn:uuid:") {
+			t.Fatal("unexpected authorization URL")
+		}
+		return q
+	}
+	callback := func(q url.Values, code int) {
+		resp, e := browser.Get(redirect + "?" + q.Encode())
+		if e != nil {
+			t.Fatal(e)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != code {
+			t.Fatalf("callback %d, want %d", resp.StatusCode, code)
+		}
+	}
+	finish := func(q url.Values, status int) {
+		callback(url.Values{"state": {q.Get("state")}, "client_id": {issued}, "code": {"code"}}, status)
+	}
+	ctx := context.Background()
+	s.installed = func() bool { return false }
+	if _, e := s.Start(""); !errors.Is(e, ErrNotInstalled) {
+		t.Fatalf("missing CLI: %v", e)
+	}
+	s.installed = func() bool { return true }
+	issued = "client-A"
+	scope = "openid"
+	q := start("")
+	host := q.Get("ext_agent_host_id")
+	if q.Get("client_id") != "dynamic_agent_client" || q.Get("agent_name_hint") != "Pudding" {
+		t.Fatal("wrong first registration")
+	}
+	callback(url.Values{"state": {"wrong"}, "code": {"bad"}}, 404)
+	finish(q, 200)
+	if _, e := s.Models(ctx, issued); !errors.Is(e, ErrPlan) {
+		t.Fatalf("identity only: %v", e)
+	}
+	q = start(issued)
+	if q.Get("prompt") != "consent" || q.Get("id_token_hint") == "" || q.Get("agent_name_hint") != "" {
+		t.Fatal("incorrect reconsent")
+	}
+	scope = "openid " + direct
+	finish(q, 200)
+	s = startService()
+	q = start(issued)
+	if q.Get("ext_agent_host_id") != host {
+		t.Fatal("host changed after restart")
+	}
+	callback(url.Values{"state": {q.Get("state")}, "error": {"access_denied"}}, 400)
+	state, e := s.Status()
+	if e != nil || state.Active != issued || !state.Accounts[0].PlanEnabled || state.Pending || state.Notice != "cancelled" {
+		t.Fatalf("cancel lost account: %+v %v", state, e)
+	}
+	grant = "refresh_token"
+	models, e := s.Models(ctx, issued)
+	if e != nil || len(models) != 1 || models[0].ID != "model-b" || models[0].DefaultReasoning != "low" {
+		t.Fatalf("models: %+v %v", models, e)
+	}
+	if _, e = s.Models(ctx, issued); e != nil || refreshes != 1 {
+		t.Fatalf("rotation: %d %v", refreshes, e)
+	}
+	modelError = "subscription_sharing_usage_limit_exceeded"
+	if _, e = s.Models(ctx, issued); !errors.Is(e, ErrLimit) {
+		t.Fatal(e)
+	}
+	modelError = ""
+	grant = "authorization_code"
+	q = start(issued)
+	nonce = "wrong"
+	finish(q, 400)
+	q = start(issued)
+	subject = "other"
+	finish(q, 400)
+	if state, _ := s.Status(); state.Active != issued || !state.Accounts[0].PlanEnabled {
+		t.Fatal("failed returning sign-in replaced original")
+	}
+	issued = "client-B"
+	q = start("")
+	finish(q, 200)
+	state, _ = s.Status()
+	if len(state.Accounts) != 2 || state.Active != issued {
+		t.Fatal("duplicate email merged")
+	}
+	if _, e = s.Models(ctx, "client-A"); !errors.Is(e, ErrAccountChanged) {
+		t.Fatalf("old catalog %v", e)
+	}
+	if _, _, _, err := s.BeginTurn(ctx, "client-A"); !errors.Is(err, ErrAccountChanged) {
+		t.Fatalf("queued turn switched registrations: %v", err)
+	}
+	grant = "refresh_token"
+	runB, _, releaseB, err := s.BeginTurn(ctx, "client-B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseB()
+	grant = "authorization_code"
+	issued = "client-A"
+	q = start(issued)
+	finish(q, 400) // The browser returned client B's subject.
+	if state, _ := s.Status(); state.Active != "client-B" {
+		t.Fatal("failed account switch changed the active registration")
+	}
+	subject = "subject"
+	q = start(issued)
+	finish(q, 200)
+	grant = "refresh_token"
+	if _, e = s.Models(ctx, issued); e != nil {
+		t.Fatal(e)
+	}
+	runA, _, releaseA, err := s.BeginTurn(ctx, issued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseA()
+	if e = s.Logout(ctx, "client-A"); e != nil || revoked != "latest-client-A" {
+		t.Fatalf("revocation: %s %v", revoked, e)
+	}
+	if runA.Err() != context.Canceled || runB.Err() != nil {
+		t.Fatal("logout must cancel only the signed-out registration's turn")
+	}
+	state, _ = s.Status()
+	raw, _ := json.Marshal(state)
+	disk, _ := os.ReadFile(s.path)
+	if state.Active != "client-A" || state.Accounts[0].SignedIn || !state.Accounts[1].SignedIn || strings.Contains(string(raw), "secret-") || strings.Contains(string(disk), "refresh-") {
+		t.Fatal("invalid public or persisted account state")
+	}
+	q = start("client-A")
+	if q.Get("client_id") != "client-A" || q.Has("id_token_hint") {
+		t.Fatal("signed-out registration not retained")
+	}
+	s.Cancel()
+}

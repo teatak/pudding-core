@@ -1,0 +1,256 @@
+package codexaccount
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/teatak/pudding-core/internal/acp"
+)
+
+type upstreamError struct {
+	status int
+	code   string
+}
+
+func (e *upstreamError) Error() string { return http.StatusText(e.status) }
+func (s *Service) request(ctx context.Context, method, endpoint string, form url.Values, bearer string, result any) error {
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, e := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if e != nil {
+		return e
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, e := s.client.Do(req)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var payload struct {
+			Error json.RawMessage `json:"error"`
+		}
+		var code string
+		if json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&payload) == nil {
+			if json.Unmarshal(payload.Error, &code) != nil {
+				var obj struct {
+					Code string `json:"code"`
+				}
+				_ = json.Unmarshal(payload.Error, &obj)
+				code = obj.Code
+			}
+		}
+		return &upstreamError{resp.StatusCode, code}
+	}
+	if result == nil {
+		return nil
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(result)
+}
+func (s *Service) exchange(ctx context.Context, form url.Values) (tokens, error) {
+	var t tokens
+	e := s.request(ctx, "POST", s.issuer+"/api/accounts/oauth/token", form, "", &t)
+	if e == nil && (t.Access == "" || t.Expires <= 0) {
+		e = errors.New("incomplete token response")
+	}
+	t.Deadline = time.Now().Add(time.Duration(t.Expires) * time.Second)
+	return t, e
+}
+func (s *Service) revoke(ctx context.Context, id, refresh string) error {
+	provider, e := oidc.NewProvider(oidc.ClientContext(ctx, s.client), s.issuer)
+	if e != nil {
+		return e
+	}
+	var info struct {
+		Endpoint string `json:"revocation_endpoint"`
+	}
+	if e = provider.Claims(&info); e != nil {
+		return e
+	}
+	form := url.Values{"token": {refresh}, "token_type_hint": {"refresh_token"}, "client_id": {id}}
+	e = s.request(ctx, "POST", info.Endpoint, form, "", nil)
+	var upstream *upstreamError
+	if e != nil && (!errors.As(e, &upstream) || upstream.status >= 500) && ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+		e = s.request(ctx, "POST", info.Endpoint, form, "", nil)
+	}
+	return e
+}
+
+func unusableRefresh(code string) bool {
+	switch code {
+	case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused":
+		return true
+	}
+	return false
+}
+
+func (s *Service) credential(ctx context.Context, d snapshot, a *registration) (tokens, error) {
+	t, e := s.read(a)
+	if e != nil {
+		return t, e
+	}
+	if time.Until(t.Deadline) > time.Minute {
+		return t, nil
+	}
+	if t.Refresh == "" {
+		return tokens{}, ErrSignedOut
+	}
+	next, e := s.exchange(ctx, url.Values{"grant_type": {"refresh_token"}, "client_id": {a.ID}, "refresh_token": {t.Refresh}, "resource": {s.resource}})
+	if e != nil {
+		var up *upstreamError
+		if errors.As(e, &up) && unusableRefresh(up.code) {
+			a.Ref = ""
+			a.PlanEnabled = false
+			if err := s.save(d); err != nil {
+				return tokens{}, err
+			}
+			return tokens{}, ErrSignedOut
+		}
+		return tokens{}, e
+	}
+	if next.Refresh == "" {
+		next.Refresh = t.Refresh
+	}
+	if next.Scope == "" {
+		next.Scope = t.Scope
+	}
+	// Only the verified login ID token is used as a future sign-in hint.
+	next.ID = t.ID
+	if err := s.put(d, a, next); err != nil {
+		return tokens{}, err
+	}
+	if !a.PlanEnabled {
+		return tokens{}, ErrPlan
+	}
+	return next, nil
+}
+
+var ErrLimit = errors.New("codex_usage_limit")
+var ErrRestricted = errors.New("codex_access_restricted")
+var ErrAccountChanged = errors.New("codex_account_changed")
+
+func (s *Service) Models(ctx context.Context, id string) ([]acp.CatalogModel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.installed() {
+		return nil, ErrNotInstalled
+	}
+	d, e := s.load()
+	if e != nil {
+		return nil, e
+	}
+	if id != d.Active {
+		return nil, ErrAccountChanged
+	}
+	a := d.find(id)
+	if a == nil || a.Ref == "" {
+		return nil, ErrSignedOut
+	}
+	if !a.PlanEnabled {
+		return nil, ErrPlan
+	}
+	t, e := s.credential(ctx, d, a)
+	if e != nil {
+		return nil, e
+	}
+	var response struct {
+		Models []struct {
+			Slug       string `json:"slug"`
+			Name       string `json:"display_name"`
+			Visibility string `json:"visibility"`
+			Default    string `json:"default_reasoning_level"`
+			Levels     []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
+		} `json:"models"`
+	}
+	if e = s.request(ctx, "GET", s.resource+"/models", nil, t.Access, &response); e != nil {
+		var up *upstreamError
+		if errors.As(e, &up) {
+			switch {
+			case up.status == 401:
+				return nil, ErrSignedOut
+			case up.code == "subscription_sharing_usage_limit_exceeded":
+				return nil, ErrLimit
+			case up.status == 403:
+				return nil, ErrRestricted
+			}
+		}
+		return nil, e
+	}
+	out := []acp.CatalogModel{}
+	for _, m := range response.Models {
+		if m.Visibility != "list" || m.Slug == "" {
+			continue
+		}
+		entry := acp.CatalogModel{ID: m.Slug, DisplayName: m.Name, ReasoningOptions: []acp.Choice{}}
+		for _, l := range m.Levels {
+			if l.Effort != "" {
+				entry.ReasoningOptions = append(entry.ReasoningOptions, acp.Choice{Value: l.Effort, Name: l.Effort})
+				if l.Effort == m.Default {
+					entry.DefaultReasoning = m.Default
+				}
+			}
+		}
+		out = append(out, entry)
+	}
+	if response.Models == nil {
+		return nil, errors.New("missing model catalog")
+	}
+	return out, nil
+}
+
+// BeginTurn pins the queued registration and ties the process to its login lifetime.
+func (s *Service) BeginTurn(ctx context.Context, id string) (context.Context, string, func(), error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, err := s.load()
+	if err != nil {
+		return ctx, "", nil, err
+	}
+	if id != "" && d.Active != id {
+		return ctx, "", nil, ErrAccountChanged
+	}
+	a := d.find(id)
+	if a == nil || a.Ref == "" {
+		return ctx, "", nil, ErrSignedOut
+	}
+	if !a.PlanEnabled {
+		return ctx, "", nil, ErrPlan
+	}
+	t, err := s.credential(ctx, d, a)
+	if err != nil {
+		return ctx, "", nil, err
+	}
+	run, cancel := context.WithCancel(ctx)
+	turn := &activeTurn{id, cancel}
+	if s.turns == nil {
+		s.turns = make(map[*activeTurn]struct{})
+	}
+	s.turns[turn] = struct{}{}
+	return run, t.Access, func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.turns, turn)
+		s.mu.Unlock()
+	}, nil
+}

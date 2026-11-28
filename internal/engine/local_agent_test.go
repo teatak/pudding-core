@@ -153,7 +153,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	first := submit("first", "hello")
 	e.Wait()
 	checkTurn(first.TurnID, store.TurnCompleted, "flash/low: hello")
-	state, err := ms.GetLocalAgentState(ctx, "acp")
+	state, err := ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	if len(catalog.Models[0].ReasoningOptions) != 2 || len(catalog.Models[1].ReasoningOptions) != 3 || catalog.Models[0].DefaultReasoning != "high" {
 		t.Fatalf("model-specific options: %+v", catalog.Models)
 	}
-	unchanged, _ := ms.GetLocalAgentState(ctx, "acp")
+	unchanged, _ := ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if !reflect.DeepEqual(unchanged, state) {
 		t.Fatal("catalog changed active conversation")
 	}
@@ -262,7 +262,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	e.Stop()
 	e.Wait()
 	// The agent still has the guides delivered before the daemon restart.
-	saved, err := ms.GetLocalAgentState(ctx, "acp")
+	saved, err := ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	if text := assistantText(third.TurnID); strings.Contains(text, "STARTUP_HISTORY_481") || !strings.Contains(text, "flash/low: only the new request") {
 		t.Fatalf("acknowledged history sent again: %s", text)
 	}
-	state, _ = ms.GetLocalAgentState(ctx, "acp")
+	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if state.AgentSessionID != originalID || !reflect.DeepEqual(state.GuideDigests, saved.GuideDigests) {
 		t.Fatal("restoring the agent session lost its identity or delivered guides")
 	}
@@ -370,7 +370,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	e.Wait()
 	checkTurn(back.TurnID, store.TurnCompleted, "continue here")
 	backTurn, _ := ms.GetConversationTurn(ctx, "acp", back.TurnID)
-	state, _ = ms.GetLocalAgentState(ctx, "acp")
+	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if state.AgentSessionID != originalID || backTurn.LocalAgentContext != nil || !strings.Contains(assistantText(back.TurnID), "API_INTERLUDE_573") || store.TextFromParts(backTurn.Messages[0].Parts) != "continue here" {
 		t.Fatalf("API return replaced context or lost history: %+v", state)
 	}
@@ -409,7 +409,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	if !strings.Contains(assistantText(confirmedTurn.ID), "DIRECTORY_HISTORY_842") || !strings.Contains(assistantText(confirmedTurn.ID), "only this latest request") {
 		t.Fatal("new context configuration failure lost earlier history")
 	}
-	state, _ = ms.GetLocalAgentState(ctx, "acp")
+	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if state.AgentSessionID == originalID || state.CWD != project.RootDirs[0] || state.LastTurnID != confirmedTurn.ID || len(state.GuideDigests) != 0 {
 		t.Fatalf("new directory state: %+v", state)
 	}
@@ -453,7 +453,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	loaded := submit("restore-load", "continue the saved context")
 	e.Wait()
 	checkTurn(loaded.TurnID, store.TurnCompleted, "continue the saved context")
-	loadedState, _ := ms.GetLocalAgentState(ctx, "acp")
+	loadedState, _ := ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	loadedTurn, _ := ms.GetConversationTurn(ctx, "acp", loaded.TurnID)
 	if loadedState.AgentSessionID != state.AgentSessionID || loadedTurn.LocalAgentContext != nil || strings.Contains(assistantText(loaded.TurnID), "OLD REPLAY") {
 		t.Fatal("loading replaced context or replayed old messages")
@@ -474,7 +474,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	e.Wait()
 	checkTurn(rebuilt.TurnID, store.TurnCompleted, "continue after expired context")
 	assertNotice(rebuilt.TurnID, "session_unavailable", "continue after expired context")
-	state, _ = ms.GetLocalAgentState(ctx, "acp")
+	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if state.AgentSessionID == priorAgentID {
 		t.Fatal("missing context was not recreated")
 	}
@@ -498,7 +498,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	authFailure := submit("restore-auth", "AUTH_PENDING_132")
 	e.Wait()
 	checkTurn(authFailure.TurnID, store.TurnFailed, "AUTH_PENDING_132")
-	state, _ = ms.GetLocalAgentState(ctx, "acp")
+	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if state.AgentSessionID != priorAgentID {
 		t.Fatal("authentication failure replaced context")
 	}
@@ -512,7 +512,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	recovered := submit("restore-auth-recovered", "continue after login")
 	e.Wait()
 	checkTurn(recovered.TurnID, store.TurnCompleted, "continue after login")
-	state, _ = ms.GetLocalAgentState(ctx, "acp")
+	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
 	if state.AgentSessionID != priorAgentID || !strings.Contains(assistantText(recovered.TurnID), "AUTH_PENDING_132") {
 		t.Fatal("authentication recovery lost context or pending history")
 	}
@@ -1270,7 +1270,7 @@ func TestLocalAgentPendingHistoryBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	history, err := e.localPendingHistory(ctx, "bounded", "", "")
+	history, err := e.localPendingHistory(ctx, "bounded", "", "", true)
 	if err != nil || len(history) != 1 {
 		t.Fatalf("history: %v, %v", history, err)
 	}
@@ -1281,11 +1281,11 @@ func TestLocalAgentPendingHistoryBounds(t *testing.T) {
 	if strings.Index(text, "marker-13") > strings.Index(text, "marker-14") {
 		t.Fatal("history is not chronological")
 	}
-	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-13")
+	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-13", true)
 	if err != nil || len(history) != 1 || strings.Contains(history[0].Text, "marker-13") || !strings.Contains(history[0].Text, "marker-14") {
 		t.Fatal("acknowledgement boundary ignored")
 	}
-	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-14")
+	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-14", true)
 	if err != nil || len(history) != 0 {
 		t.Fatal("already acknowledged history was replayed")
 	}

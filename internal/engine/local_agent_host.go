@@ -19,11 +19,11 @@ import (
 // A secret authorizes one owned ACP connection, never the daemon's general API.
 // Its active turn is replaced only after the previous prompt and tools finish.
 type localAgentHost struct {
-	sessionID        string
-	name             string
-	turn             *LocalHostTurn // protected by Engine.localMu
-	projectRulesSent bool           // protected by Engine.localMu
-	lastProjectRules string         // protected by Engine.localMu
+	sessionID string
+	name      string
+	turn      *LocalHostTurn // protected by Engine.localMu
+
+	projectRulesDigest string // protected by Engine.localMu
 }
 type LocalHostTurn struct {
 	SessionID    string
@@ -33,11 +33,11 @@ type LocalHostTurn struct {
 	active       *activeTurn
 	state        externalTurn
 	parts        *turnPartAccumulator
-	wg               sync.WaitGroup
-	guideMu          sync.Mutex
-	guideDigests     map[string]string
-	projectRulesSent bool
-	lastProjectRules string
+	wg           sync.WaitGroup
+	guideMu      sync.Mutex
+	guideDigests map[string]string
+
+	projectRulesDigest string
 }
 
 // Resolve live instructions before the model runs, so refreshing them does not
@@ -119,22 +119,23 @@ func (t *LocalHostTurn) FilterGuides(guides map[string]json.RawMessage, full boo
 func (t *LocalHostTurn) SyncProjectRules(rules string) bool {
 	t.guideMu.Lock()
 	defer t.guideMu.Unlock()
-	if t.projectRulesSent && t.lastProjectRules == rules {
+	hash := sha256.Sum256([]byte(rules))
+	digest := hex.EncodeToString(hash[:])
+	if t.projectRulesDigest == digest {
 		return false
 	}
-	t.projectRulesSent = true
-	t.lastProjectRules = rules
+	t.projectRulesDigest = digest
 	return true
 }
 
-func (e *Engine) localHostProjectRulesSnapshot(secret string) (bool, string) {
+func (e *Engine) localHostProjectRulesSnapshot(secret string) string {
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	host := e.localHosts[secret]
 	if host == nil {
-		return false, ""
+		return ""
 	}
-	return host.projectRulesSent, host.lastProjectRules
+	return host.projectRulesDigest
 }
 
 func (e *Engine) commitLocalHostProjectRules(secret string, turn *LocalHostTurn) {
@@ -144,8 +145,7 @@ func (e *Engine) commitLocalHostProjectRules(secret string, turn *LocalHostTurn)
 	if host == nil {
 		return
 	}
-	host.projectRulesSent = turn.projectRulesSent
-	host.lastProjectRules = turn.lastProjectRules
+	host.projectRulesDigest = turn.projectRulesDigest
 }
 
 func (e *Engine) SetLocalHostEndpoint(endpoint string) { e.localHostEndpoint = endpoint }
@@ -157,15 +157,20 @@ func (e *Engine) newLocalHost(id string) (string, []acp.MCPServer, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	secret := rand.Text()
 	name := store.NewID("pudding_host")
+	secret := e.registerLocalHost(id, name)
+	return secret, []acp.MCPServer{{Name: name, Command: executable, Args: []string{"mcp", "--host"}, Env: []acp.EnvVar{{Name: "PUDDING_MCP_HOST_URL", Value: e.localHostEndpoint}, {Name: "PUDDING_MCP_HOST_TOKEN", Value: secret}}}}, nil
+}
+func (e *Engine) registerLocalHost(id, name string) string {
+	secret := rand.Text()
+
 	e.localMu.Lock()
 	if e.localHosts == nil {
 		e.localHosts = map[string]*localAgentHost{}
 	}
 	e.localHosts[secret] = &localAgentHost{sessionID: id, name: name}
 	e.localMu.Unlock()
-	return secret, []acp.MCPServer{{Name: name, Command: executable, Args: []string{"mcp", "--host"}, Env: []acp.EnvVar{{Name: "PUDDING_MCP_HOST_URL", Value: e.localHostEndpoint}, {Name: "PUDDING_MCP_HOST_TOKEN", Value: secret}}}}, nil
+	return secret
 }
 func (e *Engine) revokeLocalHost(secret string) {
 	e.localMu.Lock()

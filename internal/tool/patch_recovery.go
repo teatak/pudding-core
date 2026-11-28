@@ -87,7 +87,7 @@ func (r *patchHunkRecovery) hint() string {
 			return "No files were changed. One exact source block was found. If the candidate context identifies the intended target, correct the hunk coordinates or enable relocate=true (top-level for diff, per-hunk for files); no extra read is needed. Keep the complete source lines you already supplied. Otherwise read a focused builtin_file_slice with order=natural."
 		}
 	}
-	matchHint := "No exact non-empty source block was found."
+	matchHint := "No exact non-empty source block was found. Check indentation, including leading tabs and spaces."
 	if r.ExactMatchCount == 1 {
 		matchHint = "One exact source block was found, but its diagnostic context is truncated."
 	} else if r.ExactMatchCount > 1 {

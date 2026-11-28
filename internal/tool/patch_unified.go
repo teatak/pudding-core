@@ -20,6 +20,13 @@ func parseUnifiedPatch(diff string, relocate bool) ([]patchFileArg, *toolArgumen
 		return nil, unifiedPatchError(1, "diff must be non-empty UTF-8 text without NUL bytes")
 	}
 	lines := strings.Split(diff, "\n")
+	if strings.TrimSuffix(lines[0], "\r") == "*** Begin Patch" {
+		return nil, &toolArgumentError{
+			kind: "invalid_diff", field: "diff",
+			detail: "Codex apply_patch format (*** Begin Patch) cannot be used as a unified diff.",
+			hint:   "For edits, copy a unique block of complete original lines into old_text and omit start_line. Example: " + filePatchEditExample,
+		}
+	}
 	if lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}

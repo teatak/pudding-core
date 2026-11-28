@@ -403,6 +403,34 @@ func TestBuiltinFileSearchDistinguishesUnreadableRootFromPartialScan(t *testing.
 	}
 }
 
+func TestFileSearchLongLine(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "long.txt")
+	marker := "PUDDING_END_MARKER"
+	content := strings.Repeat("x", maxFileSearchDirectBytes-len(marker)) + marker
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("content", func(t *testing.T) {
+		result, err := SearchTextFiles(context.Background(), path, TextFileSearchOptions{Query: marker, CaseSensitive: true})
+		if err != nil || len(result.Matches) != 1 {
+			t.Fatalf("content mode match: %+v %v", result, err)
+		}
+		match := result.Matches[0]
+		if match.Line != 1 || !match.Truncated || match.Text == "" || len(match.Text) >= len(content) {
+			t.Fatalf("content mode long line: %+v", match)
+		}
+	})
+
+	t.Run("files", func(t *testing.T) {
+		result, err := SearchTextFiles(context.Background(), path, TextFileSearchOptions{Query: marker, CaseSensitive: true, OutputMode: "files"})
+		if err != nil || len(result.Matches) != 1 || result.Matches[0].Path != path || result.Matches[0].Text != "" {
+			t.Fatalf("files mode long line: %+v %v", result, err)
+		}
+	})
+}
+
 func TestBuiltinFileSkillWriteRead(t *testing.T) {
 	home := t.TempDir()
 	runner := NewBuiltinRunner(WithHomeDir(home))

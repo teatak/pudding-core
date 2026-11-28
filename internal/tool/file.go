@@ -1574,7 +1574,7 @@ func searchTextFiles(ctx context.Context, root string, options fileSearchOptions
 		if info.Size() > maxFileSearchDirectBytes {
 			return nil, 0, false, &TextFileSearchError{Code: "file_too_large", Detail: "Direct file searches support files up to 16 MiB. Use file_slice for bounded reads or narrow the source output."}
 		}
-		matches, scanned, err := searchTextFile(ctx, root, options, maxResults+1)
+		matches, scanned, err := searchTextFile(ctx, root, options, maxResults+1, maxFileSearchDirectBytes+1)
 		capped := len(matches) > maxResults
 		if capped {
 			matches = matches[:maxResults]
@@ -1653,7 +1653,7 @@ func searchTextFiles(ctx context.Context, root string, options fileSearchOptions
 			options.recordSkipped("file_too_large", path)
 			return nil
 		}
-		fileMatches, scanned, err := searchTextFile(ctx, path, options, maxResults+1-len(matches))
+		fileMatches, scanned, err := searchTextFile(ctx, path, options, maxResults+1-len(matches), maxFileSearchBytes)
 		filesScanned += scanned
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1734,7 +1734,7 @@ func matchSearchGlob(pattern, value []string) bool {
 	return match(0, 0)
 }
 
-func searchTextFile(ctx context.Context, filePath string, options fileSearchOptions, remaining int) ([]fileSearchMatch, int, error) {
+func searchTextFile(ctx context.Context, filePath string, options fileSearchOptions, remaining, maxLineBytes int) ([]fileSearchMatch, int, error) {
 	if remaining <= 0 {
 		return nil, 0, nil
 	}
@@ -1747,7 +1747,7 @@ func searchTextFile(ctx context.Context, filePath string, options fileSearchOpti
 	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
 	if options.filesOnly {
 		for scanner.Scan() {
 			if err := ctx.Err(); err != nil {
@@ -1804,10 +1804,17 @@ func searchTextFile(ctx context.Context, filePath string, options fileSearchOpti
 }
 
 func truncateSearchLine(value string, limit int) (string, bool) {
-	if utf8.RuneCountInString(value) <= limit {
+	if len(value) <= limit {
 		return value, false
 	}
-	return string([]rune(value)[:limit]), true
+	count := 0
+	for index := range value {
+		if count == limit {
+			return string([]rune(value[:index])), true
+		}
+		count++
+	}
+	return value, false
 }
 
 type fileLineRecord struct {

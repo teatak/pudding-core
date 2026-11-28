@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 69
+	currentSchemaVersion       = 70
 )
 
 var (
@@ -35,6 +35,17 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 var schemaMigrations = map[int]schemaMigration{
+	70: func(tx *sql.Tx) error {
+		exists, err := tableColumnExists(tx, "local_agent_sessions", "account_id")
+		if err != nil || exists {
+			return err
+		}
+		_, err = tx.Exec(`ALTER TABLE local_agent_sessions RENAME TO local_agent_sessions_v69;` + store.LocalAgentSchema + `
+    INSERT INTO local_agent_sessions(session_id,provider,account_id,state)
+      SELECT session_id,'local_agent:antigravity','',state FROM local_agent_sessions_v69;
+    DROP TABLE local_agent_sessions_v69;`)
+		return err
+	},
 	69: func(tx *sql.Tx) error {
 		if err := addTableColumnIfMissing(tx, "sessions", "approval_mode", "TEXT NOT NULL DEFAULT 'auto'"); err != nil {
 			return err
@@ -44,7 +55,14 @@ var schemaMigrations = map[int]schemaMigration{
 			UPDATE projects SET approval_mode='auto' WHERE approval_mode!='auto';`)
 		return err
 	},
-	68: func(tx *sql.Tx) error { _, err := tx.Exec(store.LocalAgentSchema); return err },
+	68: func(tx *sql.Tx) error {
+		_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS local_agent_sessions (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    state TEXT NOT NULL
+);
+`)
+		return err
+	},
 	// v66 was an unpublished experiment that classified conversations by source.
 	67: func(tx *sql.Tx) error {
 		exists, err := tableColumnExists(tx, "sessions", "kind")
@@ -670,6 +688,11 @@ func prepareSchemaWithHome(db *sql.DB, path, sourceHome string) error {
 					return err
 				}
 				version = currentSchemaVersion
+			} else if err := validateUnifiedSessionSchema(db, schemaV69Contract); err == nil {
+				if err := setSchemaVersion(db, 69); err != nil {
+					return err
+				}
+				version = 69
 			} else if err := validateUnifiedSessionSchema(db, schemaV68Contract); err == nil {
 				if err := setSchemaVersion(db, 68); err != nil {
 					return err
@@ -1090,10 +1113,16 @@ var schemaV68Contract = func() schemaContract {
 	return out
 }()
 
-var currentSchemaContract = func() schemaContract {
+var schemaV69Contract = func() schemaContract {
 	out := extendSchemaContract(schemaV68Contract, nil)
 	out.forbiddenTables = schemaV68Contract.forbiddenTables
 	out.tables["sessions"] = append(out.tables["sessions"], "approval_mode")
+	return out
+}()
+
+var currentSchemaContract = func() schemaContract {
+	out := extendSchemaContract(schemaV69Contract, map[string][]string{"local_agent_sessions": {"session_id", "provider", "account_id", "state"}})
+	out.forbiddenTables = schemaV69Contract.forbiddenTables
 	return out
 }()
 

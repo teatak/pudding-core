@@ -23,6 +23,7 @@ import (
 	"github.com/teatak/pudding-core/internal/audio/voice"
 	"github.com/teatak/pudding-core/internal/browser"
 	"github.com/teatak/pudding-core/internal/buildinfo"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/computer"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/credentialstore"
@@ -191,7 +192,8 @@ func Start(opts Options) (*Daemon, error) {
 		browserMCP,
 		pluginMCP,
 	)
-	eng := engine.New(st, hub, resolver, cfg, engine.WithPromptSource(prompt.NewLoaderWithPlugins(dir, plugins, cfg)), engine.WithAttachmentHome(dir), engine.WithTools(tools), engine.WithPlugins(plugins), engine.WithSkills(skills))
+	codexAccounts := codexaccount.New(dir, opts.CredentialCipher)
+	eng := engine.New(st, hub, resolver, cfg, engine.WithCodexAccounts(codexAccounts), engine.WithPromptSource(prompt.NewLoaderWithPlugins(dir, plugins, cfg)), engine.WithAttachmentHome(dir), engine.WithTools(tools), engine.WithPlugins(plugins), engine.WithSkills(skills))
 	eng.SetLocalHostEndpoint("http://" + ln.Addr().String() + "/local-agent-mcp")
 	voiceService, audioRuntime := newVoiceRuntime(dir, cfg, audioCfg, eng, hub)
 	if err := eng.Recover(context.Background()); err != nil {
@@ -203,6 +205,9 @@ func Start(opts Options) (*Daemon, error) {
 	// request ctx 派生自此:Shutdown 时 SSE 长连接立即退出,不拖优雅关闭
 	sseCtx, stopSSE := context.WithCancel(context.Background())
 	apiServer := api.New(eng, st, cfg, hub).WithPluginExecutor(pluginHTTP).WithHome(dir).WithPlugins(plugins).WithSkills(skills).WithBrowserMCP(browserMCP).WithAudioRuntime(audioRuntime).WithBrowser(browserService).WithCamera(camera)
+
+	apiServer.WithCodexAccounts(codexAccounts)
+	context.AfterFunc(sseCtx, codexAccounts.Cancel)
 	builtins.SetBrowserLifecycle(apiServer)
 	// An absent concrete service must not become a non-nil controller interface.
 	if voiceService != nil {

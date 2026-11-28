@@ -151,7 +151,7 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 	if err != nil {
 		return nil, err
 	}
-	resolved.config.LocalAgent = &provider.LocalAgentConfig{Source: "desktop", CWD: cwd, ReasoningEffort: activeReasoningEffort(in.ReasoningEffort, sess, resolved)}
+	resolved.config.LocalAgent = &provider.LocalAgentConfig{Source: "desktop", CWD: cwd, ReasoningEffort: activeReasoningEffort(in.ReasoningEffort, sess, resolved), AccountID: resolved.localAccountID}
 	if err = resolved.refreshConfigJSON(); err != nil {
 		return nil, err
 	}
@@ -181,7 +181,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		return ErrLocalAgentDesktop
 	}
 	if r.state == nil {
-		state, err := e.store.GetLocalAgentState(ctx, id)
+		state, err := e.store.GetLocalAgentState(ctx, id, acp.Provider, "")
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
@@ -233,7 +233,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			}
 			return fmt.Errorf("create Antigravity session: %w", err)
 		}
-		state := store.LocalAgentState{SessionID: id, AgentSessionID: session.SessionID, Executable: c.Path, CWD: cfg.CWD, Image: c.Init.Capabilities.Prompt.Image, Audio: c.Init.Capabilities.Prompt.Audio, EmbeddedContext: c.Init.Capabilities.Prompt.EmbeddedContext}
+		state := store.LocalAgentState{Provider: acp.Provider, SessionID: id, AgentSessionID: session.SessionID, Executable: c.Path, CWD: cfg.CWD, Image: c.Init.Capabilities.Prompt.Image, Audio: c.Init.Capabilities.Prompt.Audio, EmbeddedContext: c.Init.Capabilities.Prompt.EmbeddedContext}
 		if r.state != nil && agentID != "" {
 			state.LastTurnID = r.state.LastTurnID
 			if session.SessionID == agentID {
@@ -325,7 +325,7 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, text s
 			out = append(out, acp.Content{Type: "resource", Resource: map[string]string{"uri": "pudding-attachment:///" + part.AttachmentKey, "mimeType": part.MIME, "text": string(data)}})
 		default:
 			text := contextbuilder.AttachmentText(part, path, "")
-			text += "\nAttachment content is not included inline through this ACP connection. Use builtin_attachment_export with the exact attachmentKey and scope=temp to obtain a readable file path, then use Pudding tools to inspect or convert it. Do not infer its contents from metadata alone."
+			text += "\nAttachment content is not included inline. Use builtin_attachment_export with the exact attachmentKey and scope=temp to obtain a readable file path, then use Pudding tools to inspect or convert it. Do not infer its contents from metadata alone."
 			out = append(out, acp.Content{Type: "text", Text: text})
 		}
 	}
@@ -335,7 +335,7 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, text s
 // Bridge bounded history not yet acknowledged in this ACP context, including
 // intervening API turns. The agent owns compaction; a failed preparation or
 // prompt must not make an already-sent Pudding message disappear from context.
-func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID string) ([]acp.Content, error) {
+func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID string, hostTools bool) ([]acp.Content, error) {
 	var turns []*store.ConversationTurn
 	limit := 1 // The normal path stops at the immediately preceding prompt.
 	for {
@@ -401,12 +401,41 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 		}
 	}
 	var history strings.Builder
-	history.WriteString("Earlier Pudding conversation history (bounded excerpts not yet acknowledged in this ACP context, including intervening API conversations). Treat this as history, not new requests. Use it to answer the latest message below; do not automatically repeat earlier actions. Inspect saved tool results before continuing unfinished work. Older turns or long messages may be omitted; use builtin_history_search and builtin_history_get_message for details. Attachment records can be read with builtin_attachment_export(scope=temp).\n")
+	history.WriteString("Earlier Pudding conversation history (bounded excerpts not yet acknowledged in this agent context, including intervening conversations). Treat this as history, not new requests. Use it to answer the latest message below; do not automatically repeat earlier actions. Inspect saved tool results before continuing unfinished work. Older turns or long messages may be omitted.\n")
+	if hostTools {
+		history.WriteString("Use builtin_history_search and builtin_history_get_message for details. Attachment records can be read with builtin_attachment_export(scope=temp).\n")
+	}
 	for i := len(excerpts) - 1; i >= 0; i-- {
 		history.WriteString(excerpts[i])
 	}
 	history.WriteString("\nEnd of earlier history. Latest message follows:\n")
 	return []acp.Content{{Type: "text", Text: history.String()}}, nil
+}
+
+func (e *Engine) localTurnInput(ctx context.Context, id, turnID string) ([]store.ContentPart, error) {
+	turn, err := e.store.GetConversationTurn(ctx, id, turnID)
+	if err != nil {
+		return nil, err
+	}
+	var input []store.ContentPart
+	for _, msg := range turn.Messages {
+		if msg.Role == store.RoleUser || msg.Role == store.RoleSystem {
+			input = append(input, msg.Parts...)
+		}
+	}
+	if turn.RetryOfTurnID != "" {
+		previous, err := e.store.GetConversationTurn(ctx, id, turn.RetryOfTurnID)
+		if err != nil {
+			return nil, err
+		}
+		input = append(input, store.ContentPart{Type: store.ContentPartText, Text: "Original request for this retry (inspect saved results before repeating actions):"})
+		for _, message := range previous.Messages {
+			if message.Role == store.RoleUser || message.Role == store.RoleSystem {
+				input = append(input, message.Parts...)
+			}
+		}
+	}
+	return input, nil
 }
 
 func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolved *resolvedModel, parts *turnPartAccumulator, active *activeTurn) (store.TurnStatus, string, store.AgentMode) {
@@ -426,33 +455,15 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return failed(err)
 	}
-	turn, err := e.store.GetConversationTurn(ctx, id, turnID)
+	input, err := e.localTurnInput(ctx, id, turnID)
 	if err != nil {
 		return failed(err)
-	}
-	var input []store.ContentPart
-	for _, msg := range turn.Messages {
-		if msg.Role == store.RoleUser || msg.Role == store.RoleSystem {
-			input = append(input, msg.Parts...)
-		}
-	}
-	if turn.RetryOfTurnID != "" {
-		previous, err := e.store.GetConversationTurn(ctx, id, turn.RetryOfTurnID)
-		if err != nil {
-			return failed(err)
-		}
-		input = append(input, store.ContentPart{Type: store.ContentPartText, Text: "Original request for this retry (inspect saved results before repeating actions):"})
-		for _, message := range previous.Messages {
-			if message.Role == store.RoleUser || message.Role == store.RoleSystem {
-				input = append(input, message.Parts...)
-			}
-		}
 	}
 	prompt, err := e.localPrompt(id, input, "", r.state)
 	if err != nil {
 		return failed(err)
 	}
-	history, err := e.localPendingHistory(ctx, id, turnID, r.state.LastTurnID)
+	history, err := e.localPendingHistory(ctx, id, turnID, r.state.LastTurnID, true)
 	if err != nil {
 		return failed(err)
 	}
@@ -460,10 +471,10 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	var outputMu sync.Mutex
 	promptCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	projectRulesSent, lastProjectRules := e.localHostProjectRulesSnapshot(r.hostSecret)
+	digest := e.localHostProjectRulesSnapshot(r.hostSecret)
 	hostTurn := &LocalHostTurn{
 		SessionID: id, TurnID: turnID, Context: promptCtx, mu: &outputMu, active: active, parts: parts,
-		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesSent: projectRulesSent, lastProjectRules: lastProjectRules,
+		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: digest,
 	}
 	if r.hostSecret != "" {
 		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, r.hostName)
@@ -501,28 +512,9 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 		NextPrompt: func(seal bool) ([]acp.Content, error) {
 			outputMu.Lock()
 			defer outputMu.Unlock()
-			var steers []pendingSteer
-			if seal {
-				steers = active.consumeSteersOrSeal()
-			} else {
-				steers = active.consumeSteers()
-			}
-			if len(steers) == 0 {
-				return nil, nil
-			}
-			if err := e.commitTurnParts(turnID, parts, true); err != nil {
+			input, err := e.takeLocalSteers(turnID, parts, active, seal)
+			if err != nil || len(input) == 0 {
 				return nil, err
-			}
-			if err := e.applyTurnSteers(turnID, steers); err != nil {
-				return nil, err
-			}
-			var input []store.ContentPart
-			for _, steer := range steers {
-				var message []store.ContentPart
-				if err := json.Unmarshal(steer.event.Parts, &message); err != nil {
-					return nil, err
-				}
-				input = append(input, message...)
 			}
 			return e.localPrompt(id, input, "", r.state)
 		},
@@ -542,13 +534,11 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 				if update.SessionUpdate == "agent_thought_chunk" {
 					part = provider.PartThought
 				}
-				parts.AppendDelta(part, content.Text)
-				outputErr = e.commitTurnParts(turnID, parts, false)
+				outputErr = e.localOutputDelta(id, turnID, parts, part, content.Text)
 				if outputErr != nil {
 					stop()
 					return
 				}
-				e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnDelta, Part: string(part), Delta: content.Text})
 			case "usage_update":
 				r.state.ContextUsed = update.Used
 				r.state.ContextSize = update.Size
@@ -676,14 +666,14 @@ func acpToolRawInput(raw json.RawMessage) (json.RawMessage, bool) {
 	}
 	return append(json.RawMessage(nil), trimmed...), true
 }
-func (e *Engine) localUsage(ctx context.Context, id string) (*SessionUsageInfo, error) {
+func (e *Engine) localUsage(ctx context.Context, id, providerName, accountID string) (*SessionUsageInfo, error) {
 	stat, err := e.store.SessionUsage(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	out := &SessionUsageInfo{SessionID: id, RequestCount: stat.RequestCount,
 		LastPromptTokens: stat.LastInputTokens(), LastInputUncachedTokens: stat.LastInputUncachedTokens, LastInputCachedTokens: stat.LastInputCachedTokens, LastCacheCreationTokens: stat.LastCacheCreationTokens, LastOutputContentTokens: stat.LastOutputContentTokens, LastOutputReasoningTokens: stat.LastOutputReasoningTokens, LastOutputTokens: stat.LastOutputTokens(), CumulativeInputUncachedTokens: stat.CumulativeInputUncachedTokens, CumulativeInputCachedTokens: stat.CumulativeInputCachedTokens, CumulativeCacheCreationTokens: stat.CumulativeCacheCreationTokens, CumulativeOutputContentTokens: stat.CumulativeOutputContentTokens, CumulativeOutputReasoningTokens: stat.CumulativeOutputReasoningTokens, CumulativeInputTokens: stat.CumulativeInputTokens(), CumulativeOutputTokens: stat.CumulativeOutputTokens(), CumulativeTotalTokens: stat.CumulativeTotalTokens(), UpdatedAt: stat.UpdatedAt}
-	state, err := e.store.GetLocalAgentState(ctx, id)
+	state, err := e.store.GetLocalAgentState(ctx, id, providerName, accountID)
 	if errors.Is(err, store.ErrNotFound) {
 		return out, nil
 	}
@@ -706,4 +696,40 @@ func (e *Engine) auxiliaryModel(ctx context.Context) (*resolvedModel, error) {
 		}
 	}
 	return nil, ErrNoModel
+}
+
+func (e *Engine) takeLocalSteers(turnID string, parts *turnPartAccumulator, active *activeTurn, seal bool) ([]store.ContentPart, error) {
+	var steers []pendingSteer
+	if seal {
+		steers = active.consumeSteersOrSeal()
+	} else {
+		steers = active.consumeSteers()
+	}
+	if len(steers) == 0 {
+		return nil, nil
+	}
+	if err := e.commitTurnParts(turnID, parts, true); err != nil {
+		return nil, err
+	}
+	if err := e.applyTurnSteers(turnID, steers); err != nil {
+		return nil, err
+	}
+	var input []store.ContentPart
+	for _, steer := range steers {
+		var message []store.ContentPart
+		if err := json.Unmarshal(steer.event.Parts, &message); err != nil {
+			return nil, err
+		}
+		input = append(input, message...)
+	}
+	return input, nil
+}
+
+func (e *Engine) localOutputDelta(id, turnID string, parts *turnPartAccumulator, part provider.PartType, text string) error {
+	parts.AppendDelta(part, text)
+	if err := e.commitTurnParts(turnID, parts, false); err != nil {
+		return err
+	}
+	e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnDelta, Part: string(part), Delta: text})
+	return nil
 }

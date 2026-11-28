@@ -895,6 +895,7 @@ func TestUnifiedPatchRelocationUsesExactBytes(t *testing.T) {
 		{"strict rejects shift", "prefix\nold\n", "prefix\nold\n", &disabled, false},
 		{"ambiguous", "prefix\nold\nold\n", "prefix\nold\nold\n", nil, false},
 		{"endings disambiguate", "old\r\nold\n", "old\r\nnew\n", nil, true},
+		{"missing source tab", "\told\n", "\told\n", nil, false},
 		{"ending mismatch", "old\r\n", "old\r\n", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -950,6 +951,24 @@ func TestUnifiedPatchRejectsMalformedBatchesWithoutWrites(t *testing.T) {
 			}
 			assertNoPatchTempFiles(t, root)
 		})
+	}
+}
+
+func TestUnifiedPatchCodexEnvelopeOffersWorkingEditExample(t *testing.T) {
+	_, err := parseUnifiedPatch("*** Begin Patch\n*** Update File: settings.go\n@@\n-const limit = 2\n+const limit = 5\n*** End Patch", true)
+	if err == nil || err.kind != "invalid_diff" || err.field != "diff" || !strings.Contains(err.hint, filePatchEditExample) {
+		t.Fatalf("expected structured edit guidance, got %+v", err)
+	}
+	var edit map[string]any
+	if err := json.Unmarshal([]byte(filePatchEditExample), &edit); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "settings.go")
+	writePatchTestFile(t, path, "package settings\n\nfunc limit() int {\n\treturn 2\n}\n")
+	result := patchTestCall(NewBuiltinRunner(), "session", root, FilePatch, edit)
+	if !result.Ok || readPatchTestFile(t, path) != "package settings\n\nfunc limit() int {\n\treturn 5\n}\n" {
+		t.Fatalf("suggested edit failed: %s", result.Content)
 	}
 }
 

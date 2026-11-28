@@ -19,7 +19,11 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 	if outcome, ok := e.localHostPermission(sid, tid, hostSecret, permission); ok {
 		return outcome
 	}
-	req := ApprovalRequest{ID: store.NewID("appr"), SessionID: sid, TurnID: tid, CallID: "acp:" + permission.ToolCall.ToolCallID, Kind: ApprovalKindAgentPermission, Title: "Antigravity", Reason: permission.ToolCall.Title, CreatedAt: time.Now(), Payload: mustJSON(map[string]any{"source": "Antigravity", "toolCall": permission.ToolCall, "options": permission.Options})}
+	return e.requestAgentPermission(ctx, sid, tid, "Antigravity", "acp:"+permission.ToolCall.ToolCallID, permission)
+}
+
+func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission) acp.Outcome {
+	req := ApprovalRequest{ID: store.NewID("appr"), SessionID: sid, TurnID: tid, CallID: callID, Kind: ApprovalKindAgentPermission, Title: source, Reason: permission.ToolCall.Title, CreatedAt: time.Now(), Payload: mustJSON(map[string]any{"source": source, "toolCall": permission.ToolCall, "options": permission.Options})}
 	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options}
 	e.mu.Lock()
 	e.approvals[req.ID] = pending

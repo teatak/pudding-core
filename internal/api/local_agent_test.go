@@ -35,6 +35,10 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 	}
 	for _, test := range []struct{ method, path, body string }{
 		{"GET", "/desktop/local-agent-catalog", ""},
+		{"GET", "/desktop/codex/account", ""},
+		{"GET", "/desktop/codex/models", ""},
+		{"POST", "/desktop/codex/account/login", "{}"},
+		{"POST", "/desktop/codex/account/logout", "{}"},
 		{"POST", "/sessions", `{"provider":"local_agent:antigravity","model":"flash"}`},
 		{"PATCH", "/sessions/local", `{"provider":"local_agent:antigravity"}`},
 		{"POST", "/sessions/local/submit", `{"clientMessageID":"remote","text":"hello"}`},
@@ -131,7 +135,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	var state *store.LocalAgentState
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-		state, err = ms.GetLocalAgentState(ctx, "host")
+		state, err = ms.GetLocalAgentState(ctx, "host", "local_agent:antigravity", "")
 		if err == nil {
 			break
 		}

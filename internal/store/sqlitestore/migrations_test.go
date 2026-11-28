@@ -19,6 +19,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		70: "8d81d6abb00480df4d826bdbf9004d14e5a4cec9b6733724682ebbc6c5d94091",
 		69: "dfb6ce4564422ad97ad1182000a38766c7c1c7d7edfe1a3aef5202236a013fd0",
 		68: "22ce0b89c421b65ad3086db3d43079f84d9be5ca2d02f25cb39145f71055eec1",
 		67: "c9ed022df9f018826738f4f9b0c14fd9540f18239c990899267c7fb700a1ffab",
@@ -171,6 +172,52 @@ func TestSessionApprovalModeMigrationAndRestart(t *testing.T) {
 	check(st, "a", store.ApprovalAsk)
 	check(st, "child", store.ApprovalAsk)
 	check(st, "b", store.ApprovalFull)
+}
+
+func TestLocalAgentThreadsSurviveMigrationAndSwitching(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "agents.db")
+	db := openMigrationTestDB(t, path)
+	if err := createCurrentSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TABLE local_agent_sessions;
+ CREATE TABLE local_agent_sessions(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, state TEXT NOT NULL);
+ INSERT INTO sessions(id,provider,model,created_at,updated_at,last_activity_at) VALUES('chat','local_agent:antigravity','m',1,1,1);
+ INSERT INTO local_agent_sessions VALUES ('chat','{"sessionID":"chat","agentSessionID":"original-agy","lastTurnID":"agy-turn"}');
+ PRAGMA user_version=69;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"A", "B"} {
+		if err := st.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: "chat", Provider: "local_agent:codex", AccountID: id, AgentSessionID: "codex-" + id, LastTurnID: "turn-" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, tc := range []struct{ provider, account, thread, cursor string }{
+		{"local_agent:antigravity", "", "original-agy", "agy-turn"},
+		{"local_agent:codex", "A", "codex-A", "turn-A"},
+		{"local_agent:codex", "B", "codex-B", "turn-B"},
+	} {
+		state, err := st.GetLocalAgentState(ctx, "chat", tc.provider, tc.account)
+		if err != nil || state.AgentSessionID != tc.thread || state.LastTurnID != tc.cursor {
+			t.Fatalf("get %s / %s: %+v, %v", tc.provider, tc.account, state, err)
+		}
+	}
 }
 
 func TestOpenUnifiesAgentSessions(t *testing.T) {

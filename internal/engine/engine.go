@@ -17,6 +17,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/event"
@@ -89,6 +90,7 @@ func (emptyConfig) GetProviderProfile(context.Context, string) (*store.ProviderP
 }
 
 type Engine struct {
+	codexAccounts       *codexaccount.Service
 	localMu             sync.Mutex
 	localAgents         map[string]*localAgentRuntime
 	localAgentPaths     []string
@@ -198,6 +200,10 @@ func (t *activeTurn) stopAcceptingSteers() {
 }
 
 type Option func(*Engine)
+
+func WithCodexAccounts(service *codexaccount.Service) Option {
+	return func(e *Engine) { e.codexAccounts = service }
+}
 
 func WithTools(runner tool.Runner) Option {
 	return func(e *Engine) {
@@ -433,13 +439,14 @@ func (e *Engine) AudioInputSupported(ctx context.Context, sessionID string) (boo
 }
 
 type resolvedModel struct {
-	providerName  string
-	providerBrand string
-	protocol      string
-	model         string
-	mode          store.AgentMode
-	config        provider.ModelConfig
-	configJSON    json.RawMessage
+	localAccountID string
+	providerName   string
+	providerBrand  string
+	protocol       string
+	model          string
+	mode           store.AgentMode
+	config         provider.ModelConfig
+	configJSON     json.RawMessage
 }
 
 func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, error) {
@@ -636,7 +643,7 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 		return nil, err
 	}
 	if acp.IsProvider(resolved.providerName) {
-		return e.localUsage(ctx, sessionID)
+		return e.localUsage(ctx, sessionID, resolved.providerName, resolved.localAccountID)
 	}
 	mode := initialMode(sess)
 	var defs []provider.ToolDef
@@ -806,11 +813,22 @@ func (e *Engine) takeQueuedRuntimeLocked(sessionID, clientMessageID string) stri
 
 func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (result *resolvedModel, resolveErr error) {
 	if acp.IsProvider(sess.Provider) {
-		if sess.Provider != acp.Provider || sess.Model == "" {
+		if (sess.Provider != acp.Provider && sess.Provider != codexaccount.Provider) || sess.Model == "" {
 			return nil, fmt.Errorf("%w: unsupported local agent/model", ErrLocalAgent)
 		}
 		cfg := provider.ModelConfig{}
-		state, err := e.store.GetLocalAgentState(ctx, sess.ID)
+		brand, protocol, account := "Antigravity", "acp", ""
+		if sess.Provider == codexaccount.Provider {
+			if e.codexAccounts == nil {
+				return nil, ErrLocalAgent
+			}
+			registration, err := e.codexAccounts.Status()
+			if err != nil {
+				return nil, err
+			}
+			brand, protocol, account = "Codex", "codex-app-server", registration.Active
+		}
+		state, err := e.store.GetLocalAgentState(ctx, sess.ID, sess.Provider, account)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
@@ -818,7 +836,12 @@ func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (result 
 			cfg.Capabilities = &provider.ModelCapabilities{Image: state.Image, Audio: state.Audio}
 			cfg.ContextWindow = state.ContextSize
 		}
-		return resolvedModelFromParts(sess.Provider, "Antigravity", "acp", sess.Model, cfg)
+		resolved, err := resolvedModelFromParts(sess.Provider, brand, protocol, sess.Model, cfg)
+		if err != nil {
+			return nil, err
+		}
+		resolved.localAccountID = account
+		return resolved, nil
 	}
 
 	settings, err := e.config.Settings(ctx)
@@ -1337,7 +1360,9 @@ func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved
 	var status store.TurnStatus
 	var errMsg string
 	var mode store.AgentMode
-	if acp.IsProvider(resolved.providerName) {
+	if resolved.providerName == codexaccount.Provider {
+		status, errMsg, mode = e.streamCodexTurn(ctx, sessionID, turnID, resolved, &parts, active)
+	} else if acp.IsProvider(resolved.providerName) {
 		status, errMsg, mode = e.streamLocalTurn(ctx, sessionID, turnID, resolved, &parts, active)
 	} else {
 		status, errMsg, mode = e.streamTurn(ctx, sessionID, turnID, resolved, client, &parts, active)

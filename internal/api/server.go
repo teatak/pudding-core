@@ -24,6 +24,7 @@ import (
 	"github.com/teatak/pudding-core/internal/audio/runtimeassets"
 	"github.com/teatak/pudding-core/internal/audio/voice"
 	"github.com/teatak/pudding-core/internal/browser"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/credentialstore"
 	"github.com/teatak/pudding-core/internal/desktopcamera"
@@ -71,6 +72,7 @@ type Server struct {
 	// browserClosedTabs prevents delayed live snapshots from re-adopting explicitly closed tab IDs.
 	browserClosedTabs map[string]map[string]struct{}
 	browserToolOpens  map[string]*browserToolOpenWait
+	codex             *codexaccount.Service
 	oauthMu           sync.Mutex
 	oauth             map[string]oauthStartState
 	oauthBroker       *oauthbroker.Client
@@ -365,6 +367,9 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/tools/web").GET(s.getWebTools).PATCH(s.patchWebTools).PUT(s.patchWebTools)
 	app.Route("/desktop/about").GET(s.desktopAbout)
 	app.Route("/desktop/local-agent-catalog").GET(s.localAgentCatalog)
+	app.Route("/desktop/codex/account").GET(s.codexStatus)
+	app.Route("/desktop/codex/models").GET(s.codexModels)
+	app.Route("/desktop/codex/account/:action").POST(s.codexAccountAction)
 	app.Route("/desktop/save-file").POST(s.desktopSaveFile)
 	app.Route("/desktop/reveal-file").POST(s.desktopRevealFile)
 	app.Route("/mcp/browser-sessions").GET(s.listBrowserMCPSessions)
