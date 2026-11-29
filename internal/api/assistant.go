@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/teatak/cart/v3"
+	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -31,6 +32,9 @@ func (s *Server) openAssistant(c *cart.Context) error {
 		return badRequest(c, "invalid_assistant")
 	}
 	in.Provider, in.Model = strings.TrimSpace(in.Provider), strings.TrimSpace(in.Model)
+	if isRemoteLocalAgent(c.Request.Context(), in.Provider) {
+		return localAgentFailure(c, engine.ErrLocalAgentDesktop)
+	}
 	if (in.Provider == "") != (in.Model == "") {
 		return badRequest(c, "no_model")
 	}

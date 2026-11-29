@@ -17,6 +17,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
@@ -26,6 +27,8 @@ import (
 
 const RequestSourceHeader = "X-Pudding-Request-Source"
 
+const remoteConversationSource = "remote-conversation"
+
 type requestSourceKey struct{}
 
 func WithRequestSource(ctx context.Context, source string) context.Context {
@@ -33,11 +36,32 @@ func WithRequestSource(ctx context.Context, source string) context.Context {
 }
 func IsDesktopRequest(ctx context.Context) bool { return ctx.Value(requestSourceKey{}) == "desktop" }
 
+// AllowRemoteConversation admits paired browser requests at interactive endpoints.
+func AllowRemoteConversation(ctx context.Context) context.Context {
+	if ctx.Value(requestSourceKey{}) == "remote" {
+		return WithRequestSource(ctx, remoteConversationSource)
+	}
+	return ctx
+}
+
+func isInteractiveAgentSource(source string) bool {
+	return source == "desktop" || source == remoteConversationSource
+}
+
+func interactiveAgentRequest(ctx context.Context) bool {
+	source, _ := ctx.Value(requestSourceKey{}).(string)
+	return isInteractiveAgentSource(source)
+}
+
+func IsSupportedLocalAgent(provider string) bool {
+	return provider == acp.Provider || provider == codexaccount.Provider
+}
+
 var ErrLocalAgent = errors.New("local agent unavailable")
 var ErrLocalAgentDesktop = errors.New("local Agent conversations require an interactive desktop request")
 
 func (e *Engine) LocalAgentCatalog(ctx context.Context) (acp.Catalog, error) {
-	if !IsDesktopRequest(ctx) {
+	if !interactiveAgentRequest(ctx) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
 	root := filepath.Join(e.attachmentHome, "local-agents")
@@ -130,19 +154,38 @@ func (e *Engine) localDuplicate(ctx context.Context, in SubmitInput) (*SubmitRes
 	return nil, nil
 }
 
+func (e *Engine) CheckLocalAgentConversation(ctx context.Context, sessionID string) error {
+	if !interactiveAgentRequest(ctx) {
+		return ErrLocalAgentDesktop
+	}
+	parent, err := e.store.ParentSessionID(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if parent != "" {
+		return ErrLocalAgentDesktop
+	}
+	if !IsDesktopRequest(ctx) {
+		assistant, err := e.store.IsAssistantConversation(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		if assistant {
+			return ErrLocalAgentDesktop
+		}
+	}
+	return nil
+}
+
 // Admission only checks ownership and snapshots the requested configuration. CLI startup,
 // configuration and prompt preparation belong to the accepted turn, just like
 // an API provider request: failures must not turn a sent message back into a draft.
 func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel) (*SubmitResult, error) {
-	if !IsDesktopRequest(ctx) || (in.Kind == "system" && in.retryOfTurnID == "") {
+	if in.Kind == "system" && in.retryOfTurnID == "" {
 		return nil, ErrLocalAgentDesktop
 	}
-	parent, err := e.store.ParentSessionID(ctx, sess.ID)
-	if err != nil {
+	if err := e.CheckLocalAgentConversation(ctx, sess.ID); err != nil {
 		return nil, err
-	}
-	if parent != "" {
-		return nil, ErrLocalAgentDesktop
 	}
 	if out, err := e.localDuplicate(ctx, *in); out != nil || err != nil {
 		return out, err
@@ -151,7 +194,8 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 	if err != nil {
 		return nil, err
 	}
-	resolved.config.LocalAgent = &provider.LocalAgentConfig{Source: "desktop", CWD: cwd, ReasoningEffort: activeReasoningEffort(in.ReasoningEffort, sess, resolved), AccountID: resolved.localAccountID}
+	source, _ := ctx.Value(requestSourceKey{}).(string)
+	resolved.config.LocalAgent = &provider.LocalAgentConfig{Source: source, CWD: cwd, ReasoningEffort: activeReasoningEffort(in.ReasoningEffort, sess, resolved), AccountID: resolved.localAccountID}
 	if err = resolved.refreshConfigJSON(); err != nil {
 		return nil, err
 	}
@@ -177,7 +221,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		return err
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || cfg.Source != "desktop" || resolved.providerName != acp.Provider {
+	if cfg == nil || !isInteractiveAgentSource(cfg.Source) || resolved.providerName != acp.Provider {
 		return ErrLocalAgentDesktop
 	}
 	if r.state == nil {

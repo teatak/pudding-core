@@ -38,6 +38,8 @@ func codexFailure(c *cart.Context, e error) error {
 		status, code = 403, "codex_plan_disabled"
 	case errors.Is(e, codexaccount.ErrAccountChanged):
 		status, code = 409, "codex_account_changed"
+	case errors.Is(e, codexaccount.ErrLoginPending):
+		status, code = 409, "codex_login_pending"
 	case errors.Is(e, codexaccount.ErrRestricted):
 		status, code = 403, "codex_access_restricted"
 	case errors.Is(e, codexaccount.ErrLimit):
@@ -68,9 +70,63 @@ func (s *Server) codexModels(c *cart.Context) error {
 	c.JSON(200, map[string]any{"models": items})
 	return nil
 }
+
+func (s *Server) remoteCodexAccount(c *cart.Context) error {
+	c.Response.Header().Set("Cache-Control", "no-store")
+	if s.codex == nil {
+		c.JSON(200, codexaccount.State{Accounts: []codexaccount.Account{}})
+		return nil
+	}
+	state, err := s.codex.Status()
+	if err != nil {
+		return codexFailure(c, err)
+	}
+	available := codexaccount.State{Installed: state.Installed, Pending: state.Pending, Accounts: []codexaccount.Account{}}
+	for _, account := range state.Accounts {
+		if state.Installed && account.SignedIn && account.PlanEnabled {
+			available.Accounts = append(available.Accounts, account)
+			if account.ID == state.Active {
+				available.Active = account.ID
+			}
+		}
+	}
+	c.JSON(200, available)
+	return nil
+}
+
+func (s *Server) selectCodexAccount(c *cart.Context) error {
+	var input struct {
+		ID string `json:"id"`
+	}
+	if err := decode(c, &input); err != nil || input.ID == "" {
+		return badRequest(c, "invalid_request")
+	}
+	if s.codex == nil {
+		return codexFailure(c, codexaccount.ErrNotInstalled)
+	}
+	if err := s.codex.Select(c.Request.Context(), input.ID); err != nil {
+		return codexGrantFailure(c, err)
+	}
+	c.JSON(http.StatusOK, map[string]string{})
+	return nil
+}
+
+// An expired Codex grant is independent of the caller's Pudding login.
+func codexGrantFailure(c *cart.Context, err error) error {
+	if errors.Is(err, codexaccount.ErrSignedOut) {
+		c.JSON(http.StatusConflict, map[string]string{"error": "codex_signed_out"})
+		return nil
+	}
+	return codexFailure(c, err)
+}
+
 func (s *Server) codexAccountAction(c *cart.Context) error {
 	if !s.codexAllowed(c) {
 		return nil
+	}
+	action, _ := c.Param("action")
+	if action == "select" {
+		return s.selectCodexAccount(c)
 	}
 	var input struct {
 		ID string `json:"id"`
@@ -79,7 +135,6 @@ func (s *Server) codexAccountAction(c *cart.Context) error {
 		c.JSON(400, map[string]string{"error": "invalid_request"})
 		return nil
 	}
-	action, _ := c.Param("action")
 	var e error
 	result := map[string]string{}
 	switch action {

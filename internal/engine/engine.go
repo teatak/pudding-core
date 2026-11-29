@@ -813,7 +813,7 @@ func (e *Engine) takeQueuedRuntimeLocked(sessionID, clientMessageID string) stri
 
 func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (result *resolvedModel, resolveErr error) {
 	if acp.IsProvider(sess.Provider) {
-		if (sess.Provider != acp.Provider && sess.Provider != codexaccount.Provider) || sess.Model == "" {
+		if !IsSupportedLocalAgent(sess.Provider) || sess.Model == "" {
 			return nil, fmt.Errorf("%w: unsupported local agent/model", ErrLocalAgent)
 		}
 		cfg := provider.ModelConfig{}
@@ -1223,7 +1223,9 @@ func (e *Engine) Steer(ctx context.Context, in SteerInput) (*SteerResult, error)
 		return nil, ErrTurnNotActive
 	}
 	if active.localAgent && !IsDesktopRequest(ctx) {
-		return nil, ErrLocalAgentDesktop
+		if err := e.CheckLocalAgentConversation(ctx, in.SessionID); err != nil {
+			return nil, err
+		}
 	}
 
 	active.mu.Lock()
@@ -1283,7 +1285,9 @@ func (e *Engine) SteerQueuedInput(ctx context.Context, sessionID, turnID, client
 		return nil, ErrTurnNotActive
 	}
 	if active.localAgent && !IsDesktopRequest(ctx) {
-		return nil, ErrLocalAgentDesktop
+		if err := e.CheckLocalAgentConversation(ctx, sessionID); err != nil {
+			return nil, err
+		}
 	}
 
 	active.mu.Lock()

@@ -113,6 +113,7 @@ type AssistantStore interface {
 	PrepareAssistantDeletion(context.Context, string) error
 	DeleteAssistant(context.Context) error
 	GetAssistant(context.Context) (*AssistantSnapshot, error)
+	IsAssistantConversation(context.Context, string) (bool, error)
 	SaveAssistant(context.Context, SaveAssistantInput) (*AssistantSnapshot, error)
 	OpenAssistant(context.Context, string, string, string, AssistantAppearance) (*AssistantSnapshot, error)
 	SearchAssistantMemories(context.Context, string, AssistantMemoryQuery) ([]AssistantMemory, error)

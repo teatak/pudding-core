@@ -62,9 +62,18 @@ const assistantSessionsSchema = `CREATE TABLE IF NOT EXISTS assistant_sessions (
     session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE
 );`
 
+const assistantConversationQuery = `SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE session_id=?)`
+
+func (s *Store) IsAssistantConversation(ctx context.Context, id string) (bool, error) {
+	defer s.readLock()()
+	var assistant bool
+	err := s.readDB.QueryRowContext(ctx, assistantConversationQuery, id).Scan(&assistant)
+	return assistant, err
+}
+
 func requireOrdinaryConversationTx(ctx context.Context, tx *sql.Tx, id string) error {
 	var assistant bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM assistant_sessions WHERE session_id=?)`, id).Scan(&assistant); err != nil {
+	if err := tx.QueryRowContext(ctx, assistantConversationQuery, id).Scan(&assistant); err != nil {
 		return err
 	}
 	if assistant {

@@ -18,7 +18,7 @@ func (s *Server) retryTurn(c *cart.Context) error {
 	if err := decode(c, &req); err != nil {
 		return badRequest(c, "invalid json body")
 	}
-	res, err := s.engine.Retry(c.Request.Context(), sessionID, turnID, req.ClientMessageID)
+	res, err := s.engine.Retry(engine.AllowRemoteConversation(c.Request.Context()), sessionID, turnID, req.ClientMessageID)
 	switch {
 	case errors.Is(err, engine.ErrEmptyInput):
 		return badRequest(c, "clientMessageID is required")
@@ -31,9 +31,6 @@ func (s *Server) retryTurn(c *cart.Context) error {
 	case errors.Is(err, engine.ErrNoModel), errors.Is(err, engine.ErrProviderConfig):
 		return badRequest(c, "provider_config")
 	case err != nil:
-		if isLocalAgentFailure(err) {
-			return localAgentFailure(c, err)
-		}
 		return s.fail(c, err)
 	}
 	status := http.StatusAccepted

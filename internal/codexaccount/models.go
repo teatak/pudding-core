@@ -108,22 +108,18 @@ func (s *Service) credential(ctx context.Context, d snapshot, a *registration) (
 	if e != nil {
 		return t, e
 	}
-	if time.Until(t.Deadline) > time.Minute {
+	remaining := time.Until(t.Deadline)
+	if remaining > time.Minute || (t.Refresh == "" && remaining > 0) {
 		return t, nil
 	}
 	if t.Refresh == "" {
-		return tokens{}, ErrSignedOut
+		return tokens{}, s.expireGrant(d, a)
 	}
 	next, e := s.exchange(ctx, url.Values{"grant_type": {"refresh_token"}, "client_id": {a.ID}, "refresh_token": {t.Refresh}, "resource": {s.resource}})
 	if e != nil {
 		var up *upstreamError
 		if errors.As(e, &up) && unusableRefresh(up.code) {
-			a.Ref = ""
-			a.PlanEnabled = false
-			if err := s.save(d); err != nil {
-				return tokens{}, err
-			}
-			return tokens{}, ErrSignedOut
+			return tokens{}, s.expireGrant(d, a)
 		}
 		return tokens{}, e
 	}
@@ -142,6 +138,15 @@ func (s *Service) credential(ctx context.Context, d snapshot, a *registration) (
 		return tokens{}, ErrPlan
 	}
 	return next, nil
+}
+
+func (s *Service) expireGrant(d snapshot, a *registration) error {
+	a.Ref = ""
+	a.PlanEnabled = false
+	if err := s.save(d); err != nil {
+		return err
+	}
+	return ErrSignedOut
 }
 
 var ErrLimit = errors.New("codex_usage_limit")

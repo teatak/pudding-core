@@ -1115,7 +1115,7 @@ func TestLocalAgentSteering(t *testing.T) {
 			if err != nil || !queued.Queued {
 				t.Fatalf("queue: %+v %v", queued, err)
 			}
-			// A remote caller cannot use either steer endpoint to drive this local agent.
+			// A request without interactive admission cannot steer a local agent.
 			remote := WithRequestSource(ctx, "remote")
 			if _, err := e.Steer(remote, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "remote", Text: "steer-finish"}); !errors.Is(err, ErrLocalAgentDesktop) {
 				t.Fatalf("remote steer: %v", err)
@@ -1151,7 +1151,11 @@ func TestLocalAgentSteering(t *testing.T) {
 				e.Wait()
 				return
 			}
-			result, err := e.SteerQueuedInput(ctx, "steer", first.TurnID, "queued")
+			steerCtx := ctx
+			if scenario == "finish" {
+				steerCtx = AllowRemoteConversation(remote)
+			}
+			result, err := e.SteerQueuedInput(steerCtx, "steer", first.TurnID, "queued")
 			if err != nil || result.TurnID != first.TurnID {
 				t.Fatalf("queue steer: %+v %v", result, err)
 			}
@@ -1169,7 +1173,7 @@ func TestLocalAgentSteering(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				result, err = e.Steer(ctx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "last", Text: "steer-finish"})
+				result, err = e.Steer(steerCtx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "last", Text: "steer-finish"})
 				if err != nil || result.TurnID != first.TurnID {
 					t.Fatalf("direct steer: %+v %v", result, err)
 				}

@@ -49,7 +49,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return store.TurnFailed, err.Error(), mode
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || cfg.Source != "desktop" || e.codexAccounts == nil {
+	if cfg == nil || !isInteractiveAgentSource(cfg.Source) || e.codexAccounts == nil {
 		return fail(ErrLocalAgentDesktop)
 	}
 	// One process per Pudding turn. thread/resume keeps the CLI's persisted memory,

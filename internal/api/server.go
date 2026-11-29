@@ -504,8 +504,8 @@ func (s *Server) createSession(c *cart.Context) error {
 		return nil
 	}
 	req.Provider = strings.TrimSpace(req.Provider)
-	if acp.IsProvider(req.Provider) && !engine.IsDesktopRequest(c.Request.Context()) {
-		return localAgentFailure(c, engine.ErrLocalAgentDesktop)
+	if isRemoteLocalAgent(c.Request.Context(), req.Provider) && !engine.IsSupportedLocalAgent(req.Provider) {
+		return badRequest(c, "unsupported local agent")
 	}
 	req.Model = strings.TrimSpace(req.Model)
 	req.ProjectID = strings.TrimSpace(req.ProjectID)
@@ -783,8 +783,13 @@ func (s *Server) patchSession(c *cart.Context) error {
 		if provider == "" {
 			return badRequest(c, "provider is required")
 		}
-		if acp.IsProvider(provider) && !engine.IsDesktopRequest(c.Request.Context()) {
-			return localAgentFailure(c, engine.ErrLocalAgentDesktop)
+		if ctx := c.Request.Context(); isRemoteLocalAgent(ctx, provider) {
+			if !engine.IsSupportedLocalAgent(provider) {
+				return badRequest(c, "unsupported local agent")
+			}
+			if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(ctx), id); err != nil {
+				return s.fail(c, err)
+			}
 		}
 		upd.Provider = &provider
 	}
@@ -1073,7 +1078,7 @@ func (s *Server) submit(c *cart.Context) error {
 		}
 		parts = store.UserInputPartsWithAttachments(req.Text, parts, attachments)
 	}
-	res, err := s.engine.Submit(c.Request.Context(), engine.SubmitInput{
+	res, err := s.engine.Submit(engine.AllowRemoteConversation(c.Request.Context()), engine.SubmitInput{
 		SessionID:       id,
 		ClientMessageID: req.ClientMessageID,
 		Text:            req.Text,
@@ -1094,9 +1099,6 @@ func (s *Server) submit(c *cart.Context) error {
 		c.JSON(http.StatusBadRequest, map[string]string{"error": "provider_config"})
 		return nil
 	case err != nil:
-		if isLocalAgentFailure(err) {
-			return localAgentFailure(c, err)
-		}
 		return s.fail(c, err)
 	}
 	if res.Duplicate {
@@ -1127,7 +1129,7 @@ func (s *Server) steerTurn(c *cart.Context) error {
 		return s.fail(c, err)
 	}
 	parts = store.UserInputPartsWithAttachments(req.Text, parts, attachments)
-	res, err := s.engine.Steer(c.Request.Context(), engine.SteerInput{
+	res, err := s.engine.Steer(engine.AllowRemoteConversation(c.Request.Context()), engine.SteerInput{
 		SessionID:       id,
 		TurnID:          turnID,
 		ClientMessageID: req.ClientMessageID,
@@ -1141,9 +1143,6 @@ func (s *Server) steerTurn(c *cart.Context) error {
 		c.JSON(http.StatusConflict, map[string]string{"error": "turn_not_active"})
 		return nil
 	case err != nil:
-		if isLocalAgentFailure(err) {
-			return localAgentFailure(c, err)
-		}
 		return s.fail(c, err)
 	}
 	if res.Duplicate {
@@ -1160,7 +1159,7 @@ func (s *Server) listQueuedInputs(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
-	c.JSON(http.StatusOK, map[string]any{"queuedInputs": inputs})
+	c.JSON(http.StatusOK, queuedInputsResponse(c.Request.Context(), inputs))
 	return nil
 }
 
@@ -1173,16 +1172,6 @@ type patchQueuedInputReq struct {
 func (s *Server) patchQueuedInput(c *cart.Context) error {
 	id, _ := c.Param("id")
 	clientMessageID, _ := c.Param("clientMessageID")
-	if !engine.IsDesktopRequest(c.Request.Context()) {
-		_, queued, err := s.store.LookupSubmission(c.Request.Context(), id, clientMessageID)
-		if err != nil {
-			return s.fail(c, err)
-		}
-		if queued != nil && acp.IsProvider(queued.Provider) {
-			return localAgentFailure(c, engine.ErrLocalAgentDesktop)
-		}
-	}
-
 	var req patchQueuedInputReq
 	if err := decode(c, &req); err != nil {
 		return badRequest(c, "invalid json body")
@@ -1223,7 +1212,20 @@ func (s *Server) patchQueuedInput(c *cart.Context) error {
 	if text == nil && status == nil {
 		return badRequest(c, "text or status is required")
 	}
-	res, err := s.store.UpdateQueuedInput(c.Request.Context(), store.UpdateQueuedInputInput{
+	ctx := c.Request.Context()
+	cancelOnly := text == nil && status != nil && *status == store.QueuedInputCancelled
+	if !engine.IsDesktopRequest(ctx) && !cancelOnly {
+		_, queued, err := s.store.LookupSubmission(ctx, id, clientMessageID)
+		if err != nil {
+			return s.fail(c, err)
+		}
+		if queued != nil && acp.IsProvider(queued.Provider) {
+			if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(ctx), id); err != nil {
+				return s.fail(c, err)
+			}
+		}
+	}
+	res, err := s.store.UpdateQueuedInput(ctx, store.UpdateQueuedInputInput{
 		SessionID:       id,
 		ClientMessageID: clientMessageID,
 		Text:            text,
@@ -1237,7 +1239,7 @@ func (s *Server) patchQueuedInput(c *cart.Context) error {
 		s.engine.TryDrainQueued(id)
 		s.engine.AssignedWorkChanged()
 	}
-	c.JSON(http.StatusOK, res.Input)
+	c.JSON(http.StatusOK, queuedInputResponse(c.Request.Context(), res.Input))
 	return nil
 }
 
@@ -1256,7 +1258,7 @@ func (s *Server) steerQueuedInput(c *cart.Context) error {
 	if req.TurnID == "" {
 		return badRequest(c, "turnID is required")
 	}
-	res, err := s.engine.SteerQueuedInput(c.Request.Context(), id, req.TurnID, clientMessageID)
+	res, err := s.engine.SteerQueuedInput(engine.AllowRemoteConversation(c.Request.Context()), id, req.TurnID, clientMessageID)
 	switch {
 	case errors.Is(err, engine.ErrEmptyInput):
 		return badRequest(c, "turnID and clientMessageID are required")
@@ -1267,9 +1269,6 @@ func (s *Server) steerQueuedInput(c *cart.Context) error {
 		c.JSON(http.StatusConflict, map[string]string{"error": "queued_input_editing"})
 		return nil
 	case err != nil:
-		if isLocalAgentFailure(err) {
-			return localAgentFailure(c, err)
-		}
 		return s.fail(c, err)
 	}
 	if res.Duplicate {
@@ -1341,9 +1340,6 @@ func (s *Server) compactSession(c *cart.Context) error {
 		c.JSON(http.StatusBadRequest, map[string]string{"error": "provider_config"})
 		return nil
 	case err != nil:
-		if isLocalAgentFailure(err) {
-			return localAgentFailure(c, err)
-		}
 		return s.fail(c, err)
 	}
 	c.JSON(http.StatusAccepted, res)
@@ -1879,6 +1875,9 @@ func (s *Server) putUserPrompt(c *cart.Context) error {
 }
 
 func (s *Server) fail(c *cart.Context, err error) error {
+	if isLocalAgentFailure(err) {
+		return localAgentFailure(c, err)
+	}
 	if errors.Is(err, errWorkspaceBusy) {
 		return projectFileError(c, http.StatusConflict, "workspace_busy")
 	}

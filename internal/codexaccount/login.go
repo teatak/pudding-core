@@ -25,6 +25,7 @@ type attempt struct {
 var ErrSignedOut = errors.New("codex_signed_out")
 var ErrNotInstalled = errors.New("codex_not_installed")
 var ErrPlan = errors.New("codex_plan_disabled")
+var ErrLoginPending = errors.New("codex_login_pending")
 
 func (s *Service) stopLocked() {
 	if a := s.pending; a != nil {

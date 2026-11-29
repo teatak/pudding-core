@@ -20,6 +20,35 @@ import (
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
 )
 
+func TestSelectAccountWithoutRefreshToken(t *testing.T) {
+	ctx := context.Background()
+	for _, remaining := range []time.Duration{30 * time.Second, -time.Minute} {
+		t.Run(remaining.String(), func(t *testing.T) {
+			s := New(t.TempDir(), credentialtest.Cipher{})
+			s.installed = func() bool { return true }
+			d := snapshot{Active: "current", Accounts: []registration{{ID: "current"}, {ID: "other"}}}
+			if err := s.put(d, &d.Accounts[0], tokens{Access: "current-token", Scope: direct, Deadline: time.Now().Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.put(d, &d.Accounts[1], tokens{Access: "other-token", Scope: direct, Deadline: time.Now().Add(remaining)}); err != nil {
+				t.Fatal(err)
+			}
+			err := s.Select(ctx, "other")
+			state, readErr := s.Status()
+			if readErr != nil || len(state.Accounts) != 2 || !state.Accounts[0].SignedIn {
+				t.Fatalf("account state: %+v %v", state, readErr)
+			}
+			if remaining > 0 {
+				if err != nil || state.Active != "other" || !state.Accounts[1].SignedIn {
+					t.Fatalf("valid access before expiry: %+v %v", state, err)
+				}
+			} else if !errors.Is(err, ErrSignedOut) || state.Active != "current" || state.Accounts[1].SignedIn || state.Accounts[1].PlanEnabled {
+				t.Fatalf("expired grant: %+v %v", state, err)
+			}
+		})
+	}
+}
+
 // The fake OpenID provider signs real tokens and checks the loopback PKCE exchange.
 func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -202,6 +231,15 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer releaseB()
+	if e = s.Select(ctx, "client-A"); e != nil {
+		t.Fatal(e)
+	}
+	if saved, err := startService().Status(); err != nil || saved.Active != "client-A" || runB.Err() != nil {
+		t.Fatalf("selection must persist and keep the other account's running turn: %v %v", saved, err)
+	}
+	if e = s.Select(ctx, "client-B"); e != nil {
+		t.Fatal(e)
+	}
 	grant = "authorization_code"
 	issued = "client-A"
 	q = start(issued)
@@ -234,8 +272,20 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 		t.Fatal("invalid public or persisted account state")
 	}
 	q = start("client-A")
+	if e := s.Select(ctx, "client-B"); !errors.Is(e, ErrLoginPending) {
+		t.Fatalf("unfinished desktop login: %v", e)
+	}
 	if q.Get("client_id") != "client-A" || q.Has("id_token_hint") {
 		t.Fatal("signed-out registration not retained")
 	}
 	s.Cancel()
+	if e := s.Select(ctx, "client-B"); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.Select(ctx, "client-A"); !errors.Is(e, ErrSignedOut) {
+		t.Fatalf("signed-out account: %v", e)
+	}
+	if saved, err := s.Status(); err != nil || saved.Active != "client-B" {
+		t.Fatalf("failed selection replaced the usable account: %v %v", saved, err)
+	}
 }

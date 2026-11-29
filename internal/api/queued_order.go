@@ -1,12 +1,30 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/store"
 )
+
+func queuedInputResponse(ctx context.Context, input *store.QueuedInput) *store.QueuedInput {
+	if input != nil && isRemoteLocalAgent(ctx, input.Provider) {
+		// The runtime snapshot contains the desktop account ID and workspace path.
+		view := *input
+		view.ModelConfig = nil
+		return &view
+	}
+	return input
+}
+
+func queuedInputsResponse(ctx context.Context, inputs []*store.QueuedInput) map[string]any {
+	for index, input := range inputs {
+		inputs[index] = queuedInputResponse(ctx, input)
+	}
+	return map[string]any{"queuedInputs": inputs}
+}
 
 func (s *Server) reorderQueuedInputs(c *cart.Context) error {
 	id, _ := c.Param("id")
@@ -26,6 +44,6 @@ func (s *Server) reorderQueuedInputs(c *cart.Context) error {
 	}
 	// Moving an editing head can unblock the next queued input.
 	s.engine.TryDrainQueued(id)
-	c.JSON(http.StatusOK, map[string]any{"queuedInputs": res.Inputs})
+	c.JSON(http.StatusOK, queuedInputsResponse(c.Request.Context(), res.Inputs))
 	return nil
 }

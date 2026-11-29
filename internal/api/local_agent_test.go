@@ -4,7 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/credentialstore"
+	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
@@ -14,14 +29,6 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
 	"github.com/teatak/pudding-core/internal/tool"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestLocalAgentRemoteBoundary(t *testing.T) {
@@ -30,7 +37,8 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 	if err := st.CreateSession(ctx, &store.Session{ID: "local", Provider: acp.Provider, Model: "flash"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.QueueInput(ctx, store.QueueInputInput{SessionID: "local", ClientMessageID: "queue", Text: "original", Provider: acp.Provider, Model: "flash"}); err != nil {
+	assistant, err := st.OpenAssistant(ctx, "Puddy", "mock", "mock", store.AssistantAppearance{"version": 1})
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct{ method, path, body string }{
@@ -39,11 +47,7 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 		{"GET", "/desktop/codex/models", ""},
 		{"POST", "/desktop/codex/account/login", "{}"},
 		{"POST", "/desktop/codex/account/logout", "{}"},
-		{"POST", "/sessions", `{"provider":"local_agent:antigravity","model":"flash"}`},
-		{"PATCH", "/sessions/local", `{"provider":"local_agent:antigravity"}`},
-		{"POST", "/sessions/local/submit", `{"clientMessageID":"remote","text":"hello"}`},
-		{"POST", "/sessions/local/turns/old/retry", `{"clientMessageID":"retry"}`},
-		{"PATCH", "/sessions/local/queued-inputs/queue", `{"text":"remote edit"}`},
+		{"PATCH", "/sessions/" + assistant.Assistant.SessionID, `{"provider":"local_agent:antigravity","model":"flash"}`},
 	} {
 		t.Run(test.path+test.method, func(t *testing.T) {
 			request, err := http.NewRequest(test.method, srv.URL+test.path, bytes.NewBufferString(test.body))
@@ -65,9 +69,8 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 			}
 		})
 	}
-	_, queued, err := st.LookupSubmission(ctx, "local", "queue")
-	if err != nil || queued.Text != "original" {
-		t.Fatalf("remote modified local queue: %+v %v", queued, err)
+	if session, err := st.GetSession(ctx, assistant.Assistant.SessionID); err != nil || session.Provider != "mock" {
+		t.Fatalf("remote model selection changed the assistant: %v, %v", session, err)
 	}
 	// Existing history remains readable remotely.
 	request, _ := http.NewRequest("GET", srv.URL+"/sessions/local", nil)
@@ -80,6 +83,259 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != 200 {
 		t.Fatal(response.StatusCode)
+	}
+}
+
+func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
+	home, bin := t.TempDir(), t.TempDir()
+	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}} {
+		name := cli.name
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		if output, err := exec.Command("go", "build", "-o", filepath.Join(bin, name), "../engine/testdata/"+cli.fixture).CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v %s", cli.name, err, output)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", home)
+	t.Setenv("LOCALAPPDATA", home)
+
+	const accountID, accessToken = "desktop-registration", "fixture-active-account"
+	cipher := credentialtest.Cipher{}
+	creds := credentialstore.NewScoped(home, "codex", cipher)
+	authorized := func(id, email, token string) map[string]any {
+		t.Helper()
+		credential, err := json.Marshal(map[string]any{"access_token": token, "deadline": time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := creds.Write(id, credential)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"id": id, "email": email, "ref": ref, "planEnabled": true}
+	}
+	accountState, err := json.Marshal(map[string]any{"active": accountID, "accounts": []any{
+		authorized(accountID, "desktop@example.test", accessToken),
+		authorized("work-registration", "work@example.test", "fixture-work-account"),
+		authorized("rejected-registration", "rejected@example.test", "fixture-rejected-grant"),
+		map[string]any{"id": "signed-out", "email": "private@example.test"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	accountFile := filepath.Join(home, "config", "codex-accounts.json")
+	if err := os.WriteFile(accountFile, accountState, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := http.DefaultTransport
+	http.DefaultTransport = googleOAuthRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "api.openai.com" {
+			return upstream.RoundTrip(r)
+		}
+		model := "fixture-model"
+		switch r.Header.Get("Authorization") {
+		case "Bearer " + accessToken:
+		case "Bearer fixture-work-account":
+			model = "work-model"
+		case "Bearer fixture-rejected-grant":
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":"invalid_token"}`))}, nil
+		default:
+			return nil, fmt.Errorf("unexpected Codex catalog request")
+		}
+		if r.URL.Path != "/v1/models" {
+			return nil, fmt.Errorf("unexpected Codex catalog path")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
+			fmt.Sprintf(`{"models":[{"slug":%q,"display_name":"Fixture Codex","visibility":"list","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}]}]}`, model),
+		))}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = upstream })
+
+	ctx := context.Background()
+	ms := storetest.New(t)
+	hub := event.NewHub()
+	codex := codexaccount.New(home, cipher)
+	eng := engine.New(ms, hub, registry.Static(mock.New()), ms, engine.WithAttachmentHome(home), engine.WithCodexAccounts(codex))
+	srv := httptest.NewServer(New(eng, ms, ms, hub).WithCodexAccounts(codex).Handler(testToken, nil))
+	defer srv.Close()
+	defer func() { eng.Stop(); eng.Wait() }()
+	for _, source := range []string{"desktop", "remote"} {
+		t.Run(source, func(t *testing.T) {
+			request := func(method, path string, body any, expected int, dst any) string {
+				t.Helper()
+				input, err := json.Marshal(body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req, err := http.NewRequest(method, srv.URL+path, bytes.NewReader(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+testToken)
+				req.Header.Set("Content-Type", "application/json")
+				if source == "remote" {
+					req.Header.Set(engine.RequestSourceHeader, source)
+				}
+				response, err := srv.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				data, err := io.ReadAll(response.Body)
+				if err != nil || response.StatusCode != expected {
+					t.Fatalf("%s %s: %d %s %v", method, path, response.StatusCode, data, err)
+				}
+				if dst != nil && json.Unmarshal(data, dst) != nil {
+					t.Fatalf("%s %s: invalid response: %s", method, path, data)
+				}
+				return string(data)
+			}
+			selectPath := "/" + source + "/codex/account/select"
+			var accounts codexaccount.State
+			raw := request(http.MethodGet, "/remote/codex/account", nil, http.StatusOK, &accounts)
+			if len(accounts.Accounts) != 3 || accounts.Active != accountID || strings.Contains(raw, "private@example.test") || strings.Contains(raw, "fixture-active-account") {
+				t.Fatalf("unexpected paired account list: %s", raw)
+			}
+			request(http.MethodPost, selectPath, map[string]string{"id": "work-registration"}, http.StatusOK, nil)
+			saved, err := codex.Status()
+			if err != nil || saved.Active != "work-registration" || saved.Pending {
+				t.Fatalf("global account selection: %v %v", saved, err)
+			}
+			var workCatalog struct{ Models []acp.CatalogModel }
+			request(http.MethodGet, "/remote/models/codex?account=work-registration", nil, http.StatusOK, &workCatalog)
+			if len(workCatalog.Models) != 1 || workCatalog.Models[0].ID != "work-model" {
+				t.Fatalf("wrong active account's models: %+v", workCatalog)
+			}
+			request(http.MethodGet, "/remote/models/codex?account="+accountID, nil, http.StatusConflict, nil)
+			request(http.MethodPost, selectPath, map[string]string{"id": "signed-out"}, http.StatusConflict, nil)
+			request(http.MethodGet, "/remote/codex/account", nil, http.StatusOK, &accounts)
+			if accounts.Active != "work-registration" {
+				t.Fatal("unavailable account replaced current selection")
+			}
+			if source == "remote" {
+				request(http.MethodPost, selectPath, map[string]string{"id": "rejected-registration"}, http.StatusOK, nil)
+				var failure struct{ Error string }
+				request(http.MethodGet, "/remote/models/codex?account=rejected-registration", nil, http.StatusConflict, &failure)
+				if failure.Error != "codex_signed_out" {
+					t.Fatalf("rejected grant reported as %q", failure.Error)
+				}
+				request(http.MethodGet, "/remote/models/codex", nil, http.StatusOK, &workCatalog)
+				if workCatalog.Models == nil || len(workCatalog.Models) != 0 {
+					t.Fatalf("discovery returned models for a rejected grant: %+v", workCatalog)
+				}
+			}
+			request(http.MethodPost, selectPath, map[string]string{"id": accountID}, http.StatusOK, nil)
+			for _, test := range []struct{ provider, model, catalog, option, output, approvalOutput string }{
+				{acp.Provider, "flash", "/remote/models/antigravity", "allow-this", "flash/", "allow-this"},
+				{codexaccount.Provider, "fixture-model", "/remote/models/codex", "accept", "fixture reply", "approval decision accept"},
+			} {
+				t.Run(test.provider, func(t *testing.T) {
+					if source == "remote" {
+						var catalog struct{ Models []acp.CatalogModel }
+						raw := request(http.MethodGet, test.catalog, nil, http.StatusOK, &catalog)
+						if len(catalog.Models) == 0 || catalog.Models[0].ID != test.model || len(catalog.Models[0].ReasoningOptions) == 0 ||
+							strings.Contains(raw, accountID) || strings.Contains(raw, "desktop@example.test") || strings.Contains(raw, accessToken) {
+							t.Fatalf("unexpected remote catalog: %s", raw)
+						}
+					}
+					var session store.Session
+					request(http.MethodPost, "/sessions", map[string]string{"provider": test.provider, "model": test.model}, http.StatusCreated, &session)
+					sessionPath := "/sessions/" + session.ID
+					request(http.MethodPatch, sessionPath, map[string]string{"provider": test.provider, "model": test.model}, http.StatusOK, &session)
+					submit := func(id, prompt string) string {
+						t.Helper()
+						var result engine.SubmitResult
+						request(http.MethodPost, sessionPath+"/submit", map[string]string{"clientMessageID": id, "text": prompt}, http.StatusAccepted, &result)
+						return result.TurnID
+					}
+					waitTurn := func(id string, status store.TurnStatus, text string) *store.ConversationTurn {
+						t.Helper()
+						wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+						defer cancel()
+						if err := eng.WaitSession(wait, session.ID); err != nil {
+							t.Fatal(err)
+						}
+						turn, err := ms.GetConversationTurn(ctx, session.ID, id)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var output strings.Builder
+						for _, message := range turn.Messages {
+							if message.Role == "assistant" {
+								output.WriteString(message.Text)
+							}
+						}
+						if turn.Status != status || !strings.Contains(output.String(), text) {
+							t.Fatalf("turn %s: %s (%s), output %q", id, turn.Status, turn.Error, output.String())
+						}
+						return turn
+					}
+					waitApproval := func() string {
+						t.Helper()
+						for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+							var pending struct{ Approvals []approvalView }
+							request(http.MethodGet, sessionPath+"/approvals", nil, http.StatusOK, &pending)
+							if len(pending.Approvals) == 1 && pending.Approvals[0].ApprovalKind == engine.ApprovalKindAgentPermission {
+								return pending.Approvals[0].ID
+							}
+						}
+						t.Fatal("missing agent approval")
+						return ""
+					}
+					waitTurn(submit("hello", "hello"), store.TurnCompleted, test.output)
+					pending := submit("approve", "permission-test")
+					request(http.MethodPost, sessionPath+"/approvals/"+waitApproval()+"/approve", map[string]string{"optionID": test.option}, http.StatusAccepted, nil)
+					waitTurn(pending, store.TurnCompleted, test.approvalOutput)
+					stopped := submit("stop", "permission-test")
+					waitApproval()
+					request(http.MethodPost, sessionPath+"/cancel", nil, http.StatusAccepted, nil)
+					waitTurn(stopped, store.TurnCancelled, "")
+					// A fresh thread lets the retry fixture fail from its own
+					// input without matching an earlier approval in replayed history.
+					request(http.MethodPost, "/sessions", map[string]string{"provider": test.provider, "model": test.model}, http.StatusCreated, &session)
+					sessionPath = "/sessions/" + session.ID
+					failed := submit("fail", "crash")
+					waitTurn(failed, store.TurnFailed, "")
+					var retried engine.SubmitResult
+					request(http.MethodPost, sessionPath+"/turns/"+failed+"/retry", map[string]string{"clientMessageID": "retry"}, http.StatusAccepted, &retried)
+					if turn := waitTurn(retried.TurnID, store.TurnCompleted, test.output); turn.RetryOfTurnID != failed {
+						t.Fatalf("retry was not linked to %s: %+v", failed, turn)
+					}
+				})
+			}
+			if source == "remote" {
+				assistant, err := ms.OpenAssistant(ctx, "Puddy", acp.Provider, "flash", store.AssistantAppearance{"version": 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := assistant.Assistant.SessionID
+				desktop := engine.WithRequestSource(ctx, "desktop")
+				turn, err := eng.Submit(desktop, engine.SubmitInput{SessionID: id, ClientMessageID: "first", Text: "steering-start"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				queued, err := eng.Submit(desktop, engine.SubmitInput{SessionID: id, ClientMessageID: "later", Text: "keep original"})
+				if err != nil || !queued.Queued {
+					t.Fatalf("queue assistant input: %v %v", queued, err)
+				}
+				path := "/sessions/" + id
+				request(http.MethodPost, path+"/turns/"+turn.TurnID+"/steer", map[string]string{"clientMessageID": "follow-up", "text": "follow up"}, http.StatusForbidden, nil)
+				request(http.MethodPost, path+"/queued-inputs/later/steer", map[string]string{"turnID": turn.TurnID}, http.StatusForbidden, nil)
+				request(http.MethodPatch, path+"/queued-inputs/later", map[string]string{"text": "edit"}, http.StatusForbidden, nil)
+				inputs, err := ms.ListQueuedInputs(ctx, id)
+				if err != nil || len(inputs) != 1 || inputs[0].Text != "keep original" || inputs[0].Status != store.QueuedInputQueued {
+					t.Fatalf("assistant queue changed: %v %v", inputs, err)
+				}
+				request(http.MethodPatch, path+"/queued-inputs/later", map[string]string{"status": "cancelled"}, http.StatusOK, nil)
+				request(http.MethodPost, path+"/cancel", nil, http.StatusAccepted, nil)
+			}
+		})
 	}
 }
 

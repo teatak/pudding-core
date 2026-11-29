@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/engine"
 )
 
@@ -16,6 +18,58 @@ func (s *Server) localAgentCatalog(c *cart.Context) error {
 	}
 	c.JSON(http.StatusOK, catalog)
 	return nil
+}
+
+func (s *Server) remoteAntigravityModels(c *cart.Context) error {
+	ctx := c.Request.Context()
+	c.Response.Header().Set("Cache-Control", "no-store")
+	catalog, err := s.engine.LocalAgentCatalog(engine.AllowRemoteConversation(ctx))
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "local_agent_unavailable"})
+		return nil
+	}
+	c.JSON(http.StatusOK, catalog)
+	return nil
+}
+
+func (s *Server) remoteCodexModels(c *cart.Context) error {
+	ctx := c.Request.Context()
+	c.Response.Header().Set("Cache-Control", "no-store")
+	if id := c.Request.URL.Query().Get("account"); id != "" {
+		if s.codex == nil {
+			return codexFailure(c, codexaccount.ErrNotInstalled)
+		}
+		models, err := s.codex.Models(ctx, id)
+		if err != nil {
+			return codexGrantFailure(c, err)
+		}
+		c.JSON(http.StatusOK, map[string]any{"models": models})
+		return nil
+	}
+	models := []acp.CatalogModel{}
+	if s.codex != nil {
+		state, err := s.codex.Status()
+		if err != nil {
+			return codexFailure(c, err)
+		}
+		if state.Installed && state.Active != "" {
+			items, err := s.codex.Models(ctx, state.Active)
+			switch {
+			case err == nil:
+				models = items
+			case errors.Is(err, codexaccount.ErrSignedOut), errors.Is(err, codexaccount.ErrNotInstalled), errors.Is(err, codexaccount.ErrPlan):
+				// An unavailable desktop login leaves the browser session signed in.
+			default:
+				return codexFailure(c, err)
+			}
+		}
+	}
+	c.JSON(http.StatusOK, map[string]any{"models": models})
+	return nil
+}
+
+func isRemoteLocalAgent(ctx context.Context, provider string) bool {
+	return !engine.IsDesktopRequest(ctx) && acp.IsProvider(provider)
 }
 
 func isLocalAgentFailure(err error) bool {

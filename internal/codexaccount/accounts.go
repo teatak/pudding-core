@@ -177,6 +177,41 @@ func (s *Service) Status() (State, error) {
 	return s.state(d), e
 }
 
+// Select reuses the saved grant. Running turns keep the account they started with.
+func (s *Service) Select(ctx context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.installed() {
+		return ErrNotInstalled
+	}
+	if s.pending != nil {
+		return ErrLoginPending
+	}
+	d, err := s.load()
+	if err != nil {
+		return err
+	}
+	a := d.find(id)
+	if a == nil || a.Ref == "" {
+		return ErrSignedOut
+	}
+	if !a.PlanEnabled {
+		return ErrPlan
+	}
+	if _, err := s.credential(ctx, d, a); err != nil {
+		return err
+	}
+	if d.Active == id {
+		return nil
+	}
+	d.Active = id
+	if err := s.save(d); err != nil {
+		return err
+	}
+	s.notice = ""
+	return nil
+}
+
 func (s *Service) read(a *registration) (tokens, error) {
 	var t tokens
 	data, err := s.creds.Read(a.Ref, a.ID)
