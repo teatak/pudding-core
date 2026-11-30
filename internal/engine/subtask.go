@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
 )
@@ -35,10 +36,7 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 	if !e.pluginToolCallable(ctx, sessionID, plugin.BuiltinSubsessionID, mode) {
 		return e.pluginToolUnavailableResult(ctx, sessionID, call, plugin.BuiltinSubsessionID)
 	}
-	var dispatchArgs struct {
-		Title  string `json:"title"`
-		Prompt string `json:"prompt"`
-	}
+	var dispatchArgs childDispatch
 	var sendArgs struct {
 		SessionID      string `json:"session_id"`
 		Prompt         string `json:"prompt"`
@@ -50,7 +48,8 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 		ExpectedTurnID string `json:"expected_turn_id"`
 	}
 	var listArgs struct {
-		IncludeArchived bool `json:"include_archived"`
+		IncludeArchived bool   `json:"include_archived"`
+		ModelProvider   string `json:"model_provider"`
 	}
 	var archiveArgs struct {
 		SessionID string `json:"session_id"`
@@ -80,6 +79,18 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 	var payload any
 	switch call.Name {
 	case tool.SubtaskList:
+		if listArgs.ModelProvider != "" {
+			choices, err := e.childModelChoices(ctx, sessionID, listArgs.ModelProvider)
+			if err != nil {
+				return fail(err)
+			}
+			if listArgs.ModelProvider == "*" {
+				payload = map[string]any{"providers": choices}
+			} else {
+				payload = map[string]any{"provider": listArgs.ModelProvider, "models": choices}
+			}
+			break
+		}
 		children, err := e.ListChildSessions(ctx, sessionID)
 		if err != nil {
 			return fail(err)
@@ -116,7 +127,7 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 		if strings.TrimSpace(dispatchArgs.Title) == "" || utf8.RuneCountInString(dispatchArgs.Title) > 100 || strings.TrimSpace(dispatchArgs.Prompt) == "" {
 			return fail(ErrEmptyInput)
 		}
-		child, err := e.dispatchChild(ctx, sessionID, turnID, call.CallID, dispatchArgs.Title, dispatchArgs.Prompt, mode)
+		child, err := e.dispatchChild(ctx, sessionID, turnID, call.CallID, dispatchArgs, mode)
 		if err != nil {
 			return fail(err)
 		}
@@ -160,7 +171,7 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 		if err := e.waitForChildren(ctx, sessionID); err != nil {
 			return fail(err)
 		}
-		payload = map[string]any{"settled": true}
+		payload = map[string]bool{"settled": true}
 	case tool.SubtaskStop:
 		if err := e.StopCollaboration(ctx, sessionID); err != nil {
 			return fail(err)
@@ -173,7 +184,10 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 	return tool.Result{CallID: call.CallID, Name: call.Name, Ok: true, Content: string(content)}
 }
 
-func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID, title, prompt string, mode store.AgentMode) (*store.Session, error) {
+func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID string, args childDispatch, mode store.AgentMode) (*store.Session, error) {
+	if err := e.validateChildSelection(ctx, parentID, args); err != nil {
+		return nil, err
+	}
 	e.collaborationMu.Lock()
 	// Serialize admission with stop and recheck the global plugin gate at admission.
 	if err := ctx.Err(); err != nil {
@@ -189,28 +203,29 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID, ti
 		e.collaborationMu.Unlock()
 		return nil, err
 	}
-	child := &store.Session{ID: store.NewID("session"), Title: strings.TrimSpace(title), Provider: parent.Provider, Model: parent.Model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
+	child := &store.Session{ID: store.NewID("session"), Title: strings.TrimSpace(args.Title), Provider: parent.Provider, Model: parent.Model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
+	if running := parentTurnModel(ctx); running != nil {
+		child.Provider, child.Model = running.providerName, running.model
+	}
+	if args.Provider != "" {
+		if child.Provider != args.Provider || child.Model != args.Model {
+			child.ReasoningModelKey, child.ReasoningEffort = "", ""
+		}
+		child.Provider, child.Model = args.Provider, args.Model
+	}
 	// Capability grants scoped only to this parent turn do not transfer.
 	for _, id := range parent.LoadedPluginIDs {
 		if id != plugin.BuiltinSubsessionID {
 			child.LoadedPluginIDs = append(child.LoadedPluginIDs, id)
 		}
 	}
-	resolved, err := e.resolveModel(ctx, child)
+	resolved, err := e.childModel(ctx, parentID, child)
 	if err != nil {
 		e.collaborationMu.Unlock()
 		return nil, err
 	}
-	resolved.mode = initialMode(child)
-	if err := resolved.applyReasoningEffort(activeReasoningEffort("", child, resolved)); err != nil {
-		e.collaborationMu.Unlock()
-		return nil, err
-	}
-	if err := resolved.normalizeReasoningOptions(); err != nil {
-		e.collaborationMu.Unlock()
-		return nil, err
-	}
-	result, err := e.store.DispatchChild(ctx, store.DispatchChildInput{ParentSessionID: parentID, ParentTurnID: turnID, CallID: callID, Child: child, Input: store.QueueInputInput{SessionID: child.ID, ClientMessageID: "dispatch_" + turnID + "_" + callID, Text: prompt, Provider: resolved.providerName, Model: resolved.model, Mode: resolved.mode, ModelConfig: resolved.configJSON}})
+	child.Provider, child.Model = resolved.providerName, resolved.model
+	result, err := e.store.DispatchChild(ctx, store.DispatchChildInput{ParentSessionID: parentID, ParentTurnID: turnID, CallID: callID, Child: child, Input: store.QueueInputInput{SessionID: child.ID, ClientMessageID: "dispatch_" + turnID + "_" + callID, Text: args.Prompt, Provider: resolved.providerName, Model: resolved.model, Mode: resolved.mode, ModelConfig: resolved.configJSON}})
 	if err == nil && !result.Duplicate {
 		e.rememberQueuedRuntime(child.ID, "dispatch_"+turnID+"_"+callID, plugin.RuntimeIDFromContext(ctx))
 	}
@@ -295,11 +310,11 @@ func (e *Engine) waitForChildren(ctx context.Context, parentID string) error {
 }
 
 func (e *Engine) collectChildResults(ctx context.Context, parentID string) (bool, error) {
-	events, err := e.store.CollectChildResults(ctx, parentID)
+	messages, err := e.store.CollectChildResults(ctx, parentID)
 	if err != nil {
 		return false, err
 	}
-	return len(events) > 0, nil
+	return len(messages) > 0, nil
 }
 
 // Called after clearing a turn. Scheduling is based on queued_inputs/turns, never
@@ -339,23 +354,27 @@ func (e *Engine) wakeForChildResults(parentID string) {
 	if err != nil || len(page.Turns) == 0 || page.Turns[len(page.Turns)-1].Status != store.TurnCompleted {
 		return
 	}
-	pending, err := e.store.HasUncollectedChildResults(ctx, parentID)
-	if err != nil || !pending {
+	// Callbacks share a wake until this result is collected. A child that
+	// finishes afterwards must be able to wake the parent independently.
+	childTurnID, err := e.store.NextUncollectedChildTurnID(ctx, parentID)
+	if err != nil || childTurnID == "" {
 		return
 	}
-	// Stable id per latest child result makes simultaneous finish callbacks idempotent.
-	children, err := e.store.ListChildSessions(ctx, parentID)
+	previous := page.Turns[len(page.Turns)-1]
+	origin, _, err := e.store.LookupSubmission(ctx, parentID, previous.ClientMessageID)
 	if err != nil {
+		slog.Warn("read parent turn for child results", "err", err)
 		return
 	}
-	var version string
-	for _, child := range children {
-		page, err := e.store.ListTurnsPage(ctx, child.ID, "", 1)
-		if err == nil && len(page.Turns) > 0 {
-			version += page.Turns[len(page.Turns)-1].ID + "_"
+	if origin != nil && len(origin.ModelConfig) > 0 {
+		var cfg provider.ModelConfig
+		if err := json.Unmarshal(origin.ModelConfig, &cfg); err != nil {
+			slog.Warn("read parent model for child results", "err", err)
+			return
 		}
+		ctx = WithRequestSource(ctx, childOrigin(cfg))
 	}
-	_, err = e.Submit(ctx, SubmitInput{SessionID: parentID, ClientMessageID: "collaboration_wake_" + version, Kind: "system", Text: "Child conversations have updated results. Review the latest canonical child results and continue the user's task. Do not repeat completed actions."})
+	_, err = e.Submit(ctx, SubmitInput{collaborationWake: origin, SessionID: parentID, ClientMessageID: "collaboration_wake_" + childTurnID + "_", Kind: "system", Text: "Child conversations have updated results. Review the latest canonical child results and continue the user's task. Do not repeat completed actions."})
 	if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) {
 		slog.Warn("wake parent for child results", "sessionID", parentID, "err", err)
 	}
@@ -391,19 +410,19 @@ func (e *Engine) sendChild(ctx context.Context, parentID, parentTurnID, childID,
 	if strings.TrimSpace(text) == "" {
 		return nil, ErrEmptyInput
 	}
+	owner, err := e.store.ParentSessionID(ctx, childID)
+	if err != nil {
+		return nil, err
+	}
+	if owner != parentID {
+		return nil, store.ErrInvalidSessionRelation
+	}
 	child, err := e.store.GetSession(ctx, childID)
 	if err != nil {
 		return nil, err
 	}
-	resolved, err := e.resolveModel(ctx, child)
+	resolved, err := e.childModel(ctx, parentID, child)
 	if err != nil {
-		return nil, err
-	}
-	resolved.mode = initialMode(child)
-	if err := resolved.applyReasoningEffort(activeReasoningEffort("", child, resolved)); err != nil {
-		return nil, err
-	}
-	if err := resolved.normalizeReasoningOptions(); err != nil {
 		return nil, err
 	}
 	result, err := e.store.QueueChildInput(ctx, parentID, parentTurnID, store.QueueInputInput{SessionID: childID, ClientMessageID: clientID, Text: text, Provider: resolved.providerName, Model: resolved.model, Mode: resolved.mode, ModelConfig: resolved.configJSON})

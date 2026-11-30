@@ -156,7 +156,7 @@ func TestSubagentResetCheckpointIsNotACompletedTaskResult(t *testing.T) {
 	if archives, err := st.ListSubtaskArchives(ctx, "parent"); err != nil || len(archives) != 1 {
 		t.Fatalf("standalone reset restored archive: %v", err)
 	}
-	if pending, err := st.HasUncollectedChildResults(ctx, "parent"); err != nil || pending {
+	if pending, err := st.NextUncollectedChildTurnID(ctx, "parent"); err != nil || pending != "" {
 		t.Fatalf("reset checkpoint became a pending task result: %v", err)
 	}
 	if events, err := st.CollectChildResults(ctx, "parent"); err != nil || len(events) != 0 {

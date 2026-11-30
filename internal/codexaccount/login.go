@@ -41,7 +41,7 @@ func (s *Service) Cancel() {
 	s.notice = ""
 }
 
-func (s *Service) Start(id string) (string, error) {
+func (s *Service) Start(id string, page LoginPageOptions) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.installed() {
@@ -121,7 +121,6 @@ func (s *Service) Start(id string) (string, error) {
 	mux.HandleFunc("GET /auth/callback", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		if subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("state")), []byte(a.state)) != 1 {
 			http.NotFound(w, r)
 			return
@@ -129,7 +128,7 @@ func (s *Service) Start(id string) (string, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.pending != a {
-			http.Error(w, "Sign-in expired.", http.StatusGone)
+			page.write(w, "expired")
 			return
 		}
 		defer s.stopLocked()
@@ -144,11 +143,7 @@ func (s *Service) Start(id string) (string, error) {
 		} else {
 			s.notice = "connected"
 		}
-		if s.notice == "connected" {
-			w.Write([]byte("Connected. Return to Pudding."))
-		} else {
-			http.Error(w, "Sign-in did not complete. Return to Pudding.", http.StatusBadRequest)
-		}
+		page.write(w, s.notice)
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second}
 	server.SetKeepAlivesEnabled(false)

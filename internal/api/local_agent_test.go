@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -161,40 +162,165 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	ms := storetest.New(t)
 	hub := event.NewHub()
 	codex := codexaccount.New(home, cipher)
-	eng := engine.New(ms, hub, registry.Static(mock.New()), ms, engine.WithAttachmentHome(home), engine.WithCodexAccounts(codex))
-	srv := httptest.NewServer(New(eng, ms, ms, hub).WithCodexAccounts(codex).Handler(testToken, nil))
+	plugins := plugin.NewService(home, ms)
+	eng := engine.New(ms, hub, registry.Static(mock.New()), ms, engine.WithAttachmentHome(home), engine.WithCodexAccounts(codex), engine.WithPlugins(plugins))
+	srv := httptest.NewServer(New(eng, ms, ms, hub).WithCodexAccounts(codex).WithPlugins(plugins).Handler(testToken, nil))
 	defer srv.Close()
 	defer func() { eng.Stop(); eng.Wait() }()
+	requestFrom := func(t *testing.T, source, method, path string, body any, expected int, dst any) string {
+		t.Helper()
+		input, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(method, srv.URL+path, bytes.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", "application/json")
+		if source == "remote" {
+			req.Header.Set(engine.RequestSourceHeader, source)
+		}
+		response, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(response.Body)
+		if err != nil || response.StatusCode != expected {
+			t.Fatalf("%s %s: %d %s %v", method, path, response.StatusCode, data, err)
+		}
+		if dst != nil && json.Unmarshal(data, dst) != nil {
+			t.Fatalf("%s %s: invalid response: %s", method, path, data)
+		}
+		return string(data)
+	}
+	t.Run("agy delegates to Codex and follows up", func(t *testing.T) {
+		eng.SetLocalHostEndpoint(srv.URL + "/local-agent-mcp")
+		defer eng.SetLocalHostEndpoint("")
+		parent := &store.Session{ID: "collaboration", Title: "Collaboration", Provider: acp.Provider, Model: "flash", ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession, LoadedPluginIDs: []string{plugin.BuiltinSubsessionID}}
+		if err := ms.CreateSession(ctx, parent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Submit(engine.WithRequestSource(ctx, "desktop"), engine.SubmitInput{SessionID: parent.ID, ClientMessageID: "dispatch", Text: "delegate to fixture Codex"}); err != nil {
+			t.Fatal(err)
+		}
+		eng.Wait()
+		children, err := ms.ListChildSessions(ctx, parent.ID)
+		if err != nil || len(children) != 1 {
+			t.Fatalf("expected one Codex child, got %v, %v", children, err)
+		}
+		child := children[0]
+		if child.Provider != codexaccount.Provider || child.Model != "fixture-model" {
+			t.Fatalf("wrong model: %s/%s", child.Provider, child.Model)
+		}
+		page, err := ms.ListTurnsPage(ctx, child.ID, "", 3)
+		if err != nil || len(page.Turns) != 2 {
+			t.Fatalf("expected two turns in child: %+v, %v", page, err)
+		}
+		for i, want := range []string{"first answer from Codex", "second answer from resumed Codex"} {
+			turn := page.Turns[i]
+			receipt, err := ms.GetMessage(ctx, parent.ID, "collaboration_result_"+turn.ID)
+			if turn.Status != store.TurnCompleted || err != nil || !strings.Contains(receipt.Text, want) {
+				t.Fatalf("missing result %q for %s (%s): %+v %v", want, turn.ID, turn.Error, receipt, err)
+			}
+		}
+		parentPage, err := ms.ListTurnsPage(ctx, parent.ID, "", 4)
+		if err != nil || len(parentPage.Turns) != 2 {
+			t.Fatalf("expected automatic parent continuation: %+v %v", parentPage, err)
+		}
+		received := false
+		for _, msg := range parentPage.Turns[1].Messages {
+			if msg.Role == store.RoleAssistant && msg.Text == "agy received both Codex answers" {
+				received = true
+			}
+		}
+		if !received {
+			t.Fatalf("agy did not receive the follow-up: %+v", parentPage.Turns[1].Messages)
+		}
+		if err := codex.Select(ctx, "work-registration"); err != nil {
+			t.Fatal(err)
+		}
+		path := "/sessions/" + child.ID
+		followUp := map[string]string{"clientMessageID": "desktop-follow-up", "text": "subsession follow-up"}
+		var denial struct{ Error string }
+		requestFrom(t, "desktop", http.MethodPost, path+"/submit", followUp, http.StatusConflict, &denial)
+		if denial.Error != "codex_account_changed" {
+			t.Fatalf("switched account: %+v", denial)
+		}
+		switched, err := eng.Submit(engine.WithRequestSource(ctx, "desktop"), engine.SubmitInput{SessionID: parent.ID, ClientMessageID: "switched", Text: "ask Codex after account switch"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Wait()
+		switchedTurn, err := ms.GetConversationTurn(ctx, parent.ID, switched.TurnID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused := false
+		for _, msg := range switchedTurn.Messages {
+			if msg.Role == store.RoleAssistant && strings.Contains(msg.Text, codexaccount.ErrAccountChanged.Error()) {
+				refused = true
+			}
+		}
+		if !refused {
+			t.Fatal("follow-up did not report the changed Codex account")
+		}
+		if err := codex.Select(ctx, accountID); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := eng.Submit(engine.WithRequestSource(ctx, "desktop"), engine.SubmitInput{SessionID: parent.ID, ClientMessageID: "reset", Text: "reset fixture Codex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Wait()
+		after, err := ms.GetConversationTurn(ctx, parent.ID, fresh.TurnID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasAnswer := func(turn *store.ConversationTurn, text string) bool {
+			return slices.ContainsFunc(turn.Messages, func(msg *store.Message) bool {
+				return msg.Role == store.RoleAssistant && msg.Kind == store.MessageKindText && strings.Contains(msg.Text, text)
+			})
+		}
+		if !hasAnswer(after, "fresh Codex context") {
+			t.Fatalf("reset did not deliver a fresh Codex context: %+v", after.Messages)
+		}
+		requestFrom(t, "remote", http.MethodPost, path+"/submit", followUp, http.StatusForbidden, nil)
+		if err := ms.CreateChildSession(ctx, parent.ID, &store.Session{ID: "unregistered-child", Provider: codexaccount.Provider, Model: "fixture-model"}); err != nil {
+			t.Fatal(err)
+		}
+		requestFrom(t, "desktop", http.MethodPost, "/sessions/unregistered-child/submit", followUp, http.StatusForbidden, nil)
+		requestFrom(t, "desktop", http.MethodPost, path+"/submit", followUp, http.StatusAccepted, nil)
+		eng.Wait()
+		direct, _, err := ms.LookupSubmission(ctx, child.ID, followUp["clientMessageID"])
+		if err != nil || direct == nil || direct.Status != store.TurnCompleted {
+			t.Fatalf("direct follow-up: %+v %v", direct, err)
+		}
+		result, err := ms.GetConversationTurn(ctx, child.ID, direct.ID)
+		if err != nil || !hasAnswer(result, "second answer from resumed Codex") {
+			t.Fatalf("desktop did not resume the Codex child: %+v %v", result, err)
+		}
+		requestFrom(t, "desktop", http.MethodPost, path+"/submit", map[string]string{"clientMessageID": "failed-child", "text": "subsession retry"}, http.StatusAccepted, nil)
+		eng.Wait()
+		failed, _, err := ms.LookupSubmission(ctx, child.ID, "failed-child")
+		if err != nil || failed == nil || failed.Status != store.TurnFailed {
+			t.Fatalf("expected a failed Codex turn to retry: %+v %v", failed, err)
+		}
+		var retry engine.SubmitResult
+		requestFrom(t, "desktop", http.MethodPost, path+"/turns/"+failed.ID+"/retry", map[string]string{"clientMessageID": "desktop-retry"}, http.StatusAccepted, &retry)
+		eng.Wait()
+		result, err = ms.GetConversationTurn(ctx, child.ID, retry.TurnID)
+		if err != nil || result.Status != store.TurnCompleted || result.RetryOfTurnID != failed.ID || !hasAnswer(result, "retried the original request on the resumed Codex thread") {
+			t.Fatalf("desktop retry did not resume the original child: %+v %v", result, err)
+		}
+	})
 	for _, source := range []string{"desktop", "remote"} {
 		t.Run(source, func(t *testing.T) {
 			request := func(method, path string, body any, expected int, dst any) string {
 				t.Helper()
-				input, err := json.Marshal(body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				req, err := http.NewRequest(method, srv.URL+path, bytes.NewReader(input))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Authorization", "Bearer "+testToken)
-				req.Header.Set("Content-Type", "application/json")
-				if source == "remote" {
-					req.Header.Set(engine.RequestSourceHeader, source)
-				}
-				response, err := srv.Client().Do(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer response.Body.Close()
-				data, err := io.ReadAll(response.Body)
-				if err != nil || response.StatusCode != expected {
-					t.Fatalf("%s %s: %d %s %v", method, path, response.StatusCode, data, err)
-				}
-				if dst != nil && json.Unmarshal(data, dst) != nil {
-					t.Fatalf("%s %s: invalid response: %s", method, path, data)
-				}
-				return string(data)
+				return requestFrom(t, source, method, path, body, expected, dst)
 			}
 			selectPath := "/" + source + "/codex/account/select"
 			var accounts codexaccount.State

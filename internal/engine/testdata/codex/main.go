@@ -32,7 +32,8 @@ func main() {
 			ID     any
 			Method string
 			Params struct {
-				Input []struct{ Text string }
+				ThreadID string `json:"threadId"`
+				Input    []struct{ Text string }
 			}
 			Result struct{ Decision string }
 		}
@@ -44,11 +45,46 @@ func main() {
 			reply(msg.ID, map[string]any{})
 		case "thread/start", "thread/resume":
 			resumed = msg.Method == "thread/resume"
+			if resumed && msg.Params.ThreadID != thread {
+				os.Exit(3)
+			}
 			reply(msg.ID, map[string]any{"thread": map[string]string{"id": thread}})
 		case "turn/start":
 			input := msg.Params.Input[len(msg.Params.Input)-1].Text
 			reply(msg.ID, map[string]any{"turn": map[string]string{"id": turn, "status": "inProgress"}})
 			switch {
+			case input == "subsession fresh question":
+				clean := !resumed
+				for _, part := range msg.Params.Input {
+					if strings.Contains(part.Text, "subsession first question") || strings.Contains(part.Text, "second answer from resumed Codex") {
+						clean = false
+					}
+				}
+				if clean {
+					text("fresh Codex context")
+					complete("completed")
+				} else {
+					complete("failed")
+				}
+			case input == "subsession first question" && !resumed:
+				text("first answer from Codex")
+				complete("completed")
+			case input == "subsession follow-up" && resumed:
+				text("second answer from resumed Codex")
+				complete("completed")
+			case input == "subsession retry":
+				retrying := false
+				for _, part := range msg.Params.Input {
+					if strings.HasPrefix(part.Text, "Original request for this retry") {
+						retrying = true
+					}
+				}
+				if resumed && retrying {
+					text("retried the original request on the resumed Codex thread")
+					complete("completed")
+				} else {
+					complete("failed")
+				}
 			case strings.HasSuffix(input, "permission-test"):
 				_ = encoder.Encode(map[string]any{"id": "permission", "method": "item/commandExecution/requestApproval",
 					"params": map[string]string{"threadId": thread, "turnId": turn, "itemId": "fixture-item", "command": "echo fixture", "reason": "Fixture approval"}})

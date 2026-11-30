@@ -3,6 +3,7 @@ package sqlitestore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -154,18 +155,24 @@ const uncollectedChildTurnsSQL = `SELECT t.id FROM session_children c JOIN turns
  AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id='collaboration_result_'||t.id)
  ORDER BY t.created_at,t.rowid`
 
-func (s *Store) HasUncollectedChildResults(ctx context.Context, parentID string) (bool, error) {
+func (s *Store) NextUncollectedChildTurnID(ctx context.Context, parentID string) (string, error) {
 	defer s.readLock()()
 	var id string
-	err := s.readDB.QueryRowContext(ctx, uncollectedChildTurnsSQL, parentID).Scan(&id)
+	err := s.readDB.QueryRowContext(ctx, uncollectedChildTurnsSQL+" LIMIT 1", parentID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return "", nil
 	}
-	return err == nil, err
+	return id, err
 }
 
-func (s *Store) CollectChildResults(ctx context.Context, parentID string) ([]event.Event, error) {
-	var events []event.Event
+func (s *Store) CollectChildResults(ctx context.Context, parentID string) ([]*store.Message, error) {
+	return s.CollectChildResultsForTurn(ctx, parentID, "")
+}
+
+// Local agents receive incremental prompts. Attach the canonical receipt to
+// its delivery turn so retries and the history bridge see the same result.
+func (s *Store) CollectChildResultsForTurn(ctx context.Context, parentID, turnID string) ([]*store.Message, error) {
+	var delivered []*store.Message
 	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, uncollectedChildTurnsSQL, parentID)
 		if err != nil {
@@ -185,6 +192,13 @@ func (s *Store) CollectChildResults(ctx context.Context, parentID string) ([]eve
 			return err
 		}
 		rows.Close()
+		turnIndex := 0
+		if turnID != "" && len(ids) > 0 {
+			turnIndex, _, err = turnOutputStatsTx(ctx, tx, parentID, turnID)
+			if err != nil {
+				return err
+			}
+		}
 		for _, id := range ids {
 			turn, err := getTurnTx(ctx, tx, id)
 			if err != nil {
@@ -194,25 +208,31 @@ func (s *Store) CollectChildResults(ctx context.Context, parentID string) ([]eve
 			if err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT text FROM messages WHERE session_id=? AND turn_id=? AND role='assistant' ORDER BY created_at,rowid`, child.ID, id)
+			rows, err := tx.QueryContext(ctx, `SELECT text FROM messages WHERE session_id=? AND turn_id=? AND role='assistant' AND kind='text' ORDER BY created_at,turn_index,rowid`, child.ID, id)
 			if err != nil {
 				return err
 			}
-			var messages []*store.Message
+			var answers []string
 			for rows.Next() {
-				msg := &store.Message{Role: store.RoleAssistant, TurnID: id}
-				if err := rows.Scan(&msg.Text); err != nil {
+				var answer string
+				if err := rows.Scan(&answer); err != nil {
 					rows.Close()
 					return err
 				}
-				messages = append(messages, msg)
+				answers = append(answers, answer)
 			}
 			if err := rows.Err(); err != nil {
 				rows.Close()
 				return err
 			}
 			rows.Close()
-			msg := store.ChildResultMessage(parentID, child, turn, messages)
+			msg := store.ChildResultMessage(parentID, child, turn, answers)
+			msg.TurnID = turnID
+			if turnID != "" {
+				turnIndex++
+				msg.TurnIndex = turnIndex
+			}
+			delivered = append(delivered, msg)
 			if err := insertMessageTx(ctx, tx, msg); err != nil {
 				return err
 			}
@@ -220,11 +240,23 @@ func (s *Store) CollectChildResults(ctx context.Context, parentID string) ([]eve
 			if err := insertEventTx(ctx, tx, &ev); err != nil {
 				return err
 			}
-			events = append(events, ev)
 		}
 		return nil
 	})
-	return events, err
+	return delivered, err
+}
+
+// The first queued input retains the registration selected at dispatch even
+// after promotion or context reset.
+func (s *Store) ChildDispatchModelConfig(ctx context.Context, childID, provider string) (json.RawMessage, error) {
+	var cfg []byte
+	err := s.readDB.QueryRowContext(ctx, `SELECT q.model_config FROM session_dispatches d JOIN queued_inputs q
+        ON q.session_id=d.child_session_id AND q.client_message_id='dispatch_'||d.parent_turn_id||'_'||d.call_id
+        WHERE d.child_session_id=? AND q.provider=?`, childID, provider).Scan(&cfg)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return cfg, err
 }
 
 func (s *Store) QueueChildInput(ctx context.Context, parentID, parentTurnID string, in store.QueueInputInput) (*store.QueueInputResult, error) {

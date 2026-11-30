@@ -2906,6 +2906,13 @@ func firstQueuedInputTx(ctx context.Context, tx *sql.Tx, sessionID string) (*sto
 	return input, err
 }
 
+// Old turn-bound receipts used index zero. For those rows, recover their
+// insertion order among messages recorded in the same millisecond.
+const turnMessageOrder = `m.created_at, CASE WHEN m.turn_index=0 AND m.kind='collaboration_result' THEN
+	(SELECT COALESCE(MAX(p.turn_index),0) FROM messages p
+	 WHERE p.session_id=m.session_id AND p.turn_id=m.turn_id AND p.rowid<m.rowid)
+	ELSE m.turn_index END, m.rowid`
+
 // messagesForTurnsTx 按 turn_id 批量读取消息，减少分页查询往返次数。
 func messagesForTurnsTx(ctx context.Context, tx *sql.Tx, sessionID string, turnIDs []string) (map[string][]*store.Message, error) {
 	out := make(map[string][]*store.Message, len(turnIDs))
@@ -2915,7 +2922,7 @@ func messagesForTurnsTx(ctx context.Context, tx *sql.Tx, sessionID string, turnI
 	err := forEachSQLInBatch(turnIDs, []any{sessionID}, func(placeholders string, args []any) error {
 		rows, err := tx.QueryContext(ctx,
 			`SELECT `+messageSelectColumns+`
-			FROM messages WHERE session_id=? AND turn_id IN (`+placeholders+`) ORDER BY created_at ASC, turn_index ASC, rowid ASC`,
+			FROM messages m WHERE session_id=? AND turn_id IN (`+placeholders+`) ORDER BY `+turnMessageOrder,
 			args...,
 		)
 		if err != nil {
@@ -2943,7 +2950,7 @@ func messagesForTurnsTx(ctx context.Context, tx *sql.Tx, sessionID string, turnI
 func messagesForTurnTx(ctx context.Context, tx *sql.Tx, sessionID, turnID string) ([]*store.Message, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT `+messageSelectColumns+`
-		FROM messages WHERE session_id=? AND turn_id=? ORDER BY created_at ASC, turn_index ASC, rowid ASC`,
+		FROM messages m WHERE session_id=? AND turn_id=? ORDER BY `+turnMessageOrder,
 		sessionID, turnID,
 	)
 	if err != nil {

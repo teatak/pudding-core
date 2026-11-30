@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -362,13 +363,14 @@ func (e *Engine) StopBackgroundProcess(sessionID, processID string) (tool.Backgr
 }
 
 type SubmitInput struct {
-	retryOfTurnID   string
-	SessionID       string
-	ClientMessageID string
-	Text            string
-	Parts           []store.ContentPart
-	Kind            string
-	ReasoningEffort string
+	collaborationWake *store.Turn
+	retryOfTurnID     string
+	SessionID         string
+	ClientMessageID   string
+	Text              string
+	Parts             []store.ContentPart
+	Kind              string
+	ReasoningEffort   string
 }
 
 type SubmitResult struct {
@@ -472,19 +474,28 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 	if err != nil {
 		return nil, err
 	}
-
-	resolved, err := e.resolveModel(ctx, sess)
+	parentID, err := e.store.ParentSessionID(ctx, sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := e.resolveSessionModel(ctx, sess, parentID != "")
 	if err != nil {
 		return nil, err
 	}
 	resolved.mode = initialMode(sess)
 	var client provider.Client
 	if acp.IsProvider(resolved.providerName) {
-		out, err := e.preflightLocal(ctx, &in, sess, resolved)
+		out, err := e.preflightLocal(ctx, &in, sess, resolved, parentID)
 		if err != nil || out != nil {
 			return out, err
 		}
 	} else {
+		if interactiveAgentRequest(ctx) && (kind != "system" || in.retryOfTurnID != "" || in.collaborationWake != nil) {
+			resolved.config.ConversationSource, _ = ctx.Value(requestSourceKey{}).(string)
+			if err := resolved.refreshConfigJSON(); err != nil {
+				return nil, err
+			}
+		}
 		if err := resolved.applyReasoningEffort(activeReasoningEffort(in.ReasoningEffort, sess, resolved)); err != nil {
 			return nil, err
 		}
@@ -502,9 +513,7 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		return e.submitSystem(ctx, in, resolved, client)
 	}
 
-	if owner, err := e.store.ParentSessionID(ctx, in.SessionID); err != nil {
-		return nil, err
-	} else if owner != "" {
+	if parentID != "" {
 		out, err := e.queueSubmit(ctx, in, resolved)
 		if err == nil {
 			e.TryDrainQueued(in.SessionID)
@@ -811,7 +820,11 @@ func (e *Engine) takeQueuedRuntimeLocked(sessionID, clientMessageID string) stri
 	return runtimeID
 }
 
-func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (result *resolvedModel, resolveErr error) {
+func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (*resolvedModel, error) {
+	return e.resolveSessionModel(ctx, sess, false)
+}
+
+func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, child bool) (result *resolvedModel, resolveErr error) {
 	if acp.IsProvider(sess.Provider) {
 		if !IsSupportedLocalAgent(sess.Provider) || sess.Model == "" {
 			return nil, fmt.Errorf("%w: unsupported local agent/model", ErrLocalAgent)
@@ -855,30 +868,46 @@ func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (result 
 		}
 	}()
 	// provider / model 在提交时刻解析并随 turn 快照,改配置不影响进行中的 turn。
-	// 若会话引用的 profile/model 已被删除,自动落到当前第一个可用配置。
+	// 普通会话允许回退，已派发的子会话保留选定模型。
 	providerName := strings.TrimSpace(sess.Provider)
 	model := strings.TrimSpace(sess.Model)
 	if providerName == "" || model == "" {
 		return e.fallbackModel(ctx, sess)
 	}
 
-	var cfg provider.ModelConfig
 	p, err := e.config.GetProviderProfile(ctx, providerName)
+	if err == nil {
+		if entry, ok := p.ModelByID(model); ok {
+			return resolvedModelFromParts(providerName, p.Brand, p.Protocol, model, modelConfigFromEntry(entry))
+		}
+	}
+	// Usage, compaction and other session-wide callers also resolve saved children.
+	// Only look up ownership when a configured model cannot be found.
+	if !child {
+		parentID, lookupErr := e.store.ParentSessionID(ctx, sess.ID)
+		if lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound) {
+			return nil, lookupErr
+		}
+		child = parentID != ""
+	}
+	if child {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: subsession model %q for provider %q is unavailable", ErrProviderConfig, model, providerName)
+	}
 	if err != nil {
 		if fallback, fallbackErr := e.fallbackModel(ctx, sess); fallbackErr == nil {
 			return fallback, nil
 		} else if !errors.Is(fallbackErr, ErrNoModel) {
 			return nil, fallbackErr
 		}
-		return resolvedModelFromParts(providerName, "", "", model, cfg)
+		return resolvedModelFromParts(providerName, "", "", model, provider.ModelConfig{})
 	}
-	if len(p.Models) > 0 && !p.HasModel(model) {
+	if len(p.Models) > 0 {
 		return e.fallbackModel(ctx, sess)
 	}
-	if entry, ok := p.ModelByID(model); ok {
-		cfg = modelConfigFromEntry(entry)
-	}
-	return resolvedModelFromParts(providerName, p.Brand, p.Protocol, model, cfg)
+	return resolvedModelFromParts(providerName, p.Brand, p.Protocol, model, provider.ModelConfig{})
 }
 
 func (e *Engine) fallbackModel(ctx context.Context, sess *store.Session) (*resolvedModel, error) {
@@ -1359,11 +1388,20 @@ func (e *Engine) WaitSession(ctx context.Context, sessionID string) error {
 
 func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved *resolvedModel, client provider.Client, active *activeTurn) {
 	defer e.wg.Done()
+	ctx = context.WithValue(ctx, parentTurnModelKey{}, resolved)
 
 	var parts turnPartAccumulator
 	var status store.TurnStatus
 	var errMsg string
 	var mode store.AgentMode
+	// Create a private working directory only for an admitted turn. Rejected
+	// or deduplicated dispatches must not leave a directory for a phantom child.
+	if cfg := resolved.config.LocalAgent; cfg != nil && cfg.CWD == e.localWorkspace(sessionID) {
+		if err := os.MkdirAll(cfg.CWD, 0700); err != nil {
+			e.finishTurn(sessionID, turnID, resolved.mode, store.TurnFailed, err.Error(), nil)
+			return
+		}
+	}
 	if resolved.providerName == codexaccount.Provider {
 		status, errMsg, mode = e.streamCodexTurn(ctx, sessionID, turnID, resolved, &parts, active)
 	} else if acp.IsProvider(resolved.providerName) {

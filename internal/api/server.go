@@ -1875,6 +1875,9 @@ func (s *Server) putUserPrompt(c *cart.Context) error {
 }
 
 func (s *Server) fail(c *cart.Context, err error) error {
+	if errors.Is(err, codexaccount.ErrAccountChanged) {
+		return codexFailure(c, err)
+	}
 	if isLocalAgentFailure(err) {
 		return localAgentFailure(c, err)
 	}

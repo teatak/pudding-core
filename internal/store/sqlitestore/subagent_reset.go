@@ -168,6 +168,9 @@ func (s *Store) ResetSubagent(ctx context.Context, in store.SubagentResetInput) 
 		if err := insertMessageTx(ctx, tx, checkpoint); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM local_agent_sessions WHERE session_id=?`, child.ID); err != nil {
+			return err
+		}
 		out = &store.SubagentResetResult{SessionID: child.ID, ResetTurnID: resetTurnID, ContextReset: true}
 		if in.Input != nil {
 			queued, err := queueInputTx(ctx, tx, *in.Input)

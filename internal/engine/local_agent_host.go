@@ -69,7 +69,13 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("You are running inside Pudding. Use the %s MCP server for file, command, browser, widget and plugin operations so changes, approvals and results appear in this conversation. Current projectInstructions are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. Do not call tools for greetings or other requests that need no tools. Use pudding_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call pudding_tools with no query after context compaction to recover the catalog and latest rules. Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call pudding_call directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. Use native tools only when Pudding cannot provide the needed operation, and explain that fallback. Other configured MCP servers may expose older Pudding tools requiring binding IDs; do not use them for this conversation.\n\nCurrent Pudding context:\n%s", hostName, current), nil
+	return fmt.Sprintf("You are running inside Pudding. When you need a tool to access this conversation's attachments, plugins, or widgets, use the %s MCP server. "+
+		"For other tasks, including reading or editing files and running commands, choose the most suitable tool. Prefer Pudding tools when equally suitable. "+
+		"When the user asks to use or test a specific tool, use that tool. If it fails or is unavailable, report that before trying an alternative. Honor a denied operation across tools. "+
+		"Current projectInstructions are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
+		"Do not call tools for greetings or other requests that need no tools. Use pudding_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call pudding_tools with no query after context compaction to recover the catalog and latest rules. "+
+		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call pudding_call directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
+		"Other configured MCP servers may expose older Pudding tools requiring binding IDs; do not use them for this conversation.\n\nCurrent Pudding context:\n%s", hostName, current), nil
 }
 
 // IncludeGuide compares the selected document, not the load operation's status or account metadata.
@@ -233,5 +239,23 @@ func (e *Engine) CallLocalHost(ctx context.Context, turn *LocalHostTurn, name st
 		callCtx = tool.WithCommandTurnContext(callCtx, turn.Context)
 	}
 	reply, _, err := e.executeSessionTool(callCtx, turn.SessionID, turn.active, &turn.state, turn.parts, externalRequest{name: name, args: args}, "")
-	return reply, err
+	if err != nil || !reply.Result.Ok || name != tool.SubtaskWait {
+		return reply, err
+	}
+	// The canonical tool call/result pair is complete. Include the collected
+	// text in the MCP reply before the local agent takes its next step.
+	messages, err := e.store.CollectChildResultsForTurn(callCtx, turn.SessionID, turn.TurnID)
+	if err != nil {
+		return reply, err
+	}
+	results := make([]string, 0, len(messages))
+	for _, msg := range messages {
+		results = append(results, msg.Text)
+	}
+	content, err := json.Marshal(map[string]any{"settled": true, "results": results})
+	if err != nil {
+		return reply, err
+	}
+	reply.Result.Content = string(content)
+	return reply, nil
 }

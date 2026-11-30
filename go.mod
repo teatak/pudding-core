@@ -39,7 +39,7 @@ require (
 	github.com/emersion/go-message v0.18.2
 	github.com/emersion/go-sasl v0.0.0-20200509203442-7bfe0ed36a21 // indirect
 	golang.org/x/net v0.56.0
-	golang.org/x/text v0.39.0 // indirect
+	golang.org/x/text v0.39.0
 )
 
 require (

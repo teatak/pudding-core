@@ -53,8 +53,8 @@ func TestCollaborationPersistence(t *testing.T) {
 	if finished.CollaborationEvent == nil || finished.CollaborationEvent.SessionID != "parent" || finished.CollaborationEvent.Seq <= 0 {
 		t.Fatalf("parent wake not durable: %+v", finished)
 	}
-	pending, err := st.HasUncollectedChildResults(ctx, "parent")
-	if err != nil || !pending {
+	pending, err := st.NextUncollectedChildTurnID(ctx, "parent")
+	if err != nil || pending != "child_turn" {
 		t.Fatal("missing pending result")
 	}
 	events, err := st.CollectChildResults(ctx, "parent")
@@ -72,8 +72,8 @@ func TestCollaborationPersistence(t *testing.T) {
 	if _, err := st.QueueInput(ctx, store.QueueInputInput{SessionID: "child", ClientMessageID: "revision", Text: "revise", Provider: "mock", Model: "model"}); err != nil {
 		t.Fatal(err)
 	}
-	if pending, _ := st.HasUncollectedChildResults(ctx, "parent"); pending {
-		t.Fatal("old result redelivered")
+	if pending, err := st.NextUncollectedChildTurnID(ctx, "parent"); err != nil || pending != "" {
+		t.Fatalf("old result redelivered: %q, %v", pending, err)
 	}
 	input.ParentSessionID = "parent"
 	input.CallID = "queued_call"

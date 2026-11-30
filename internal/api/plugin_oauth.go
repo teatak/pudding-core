@@ -677,10 +677,10 @@ func oauthHTML(c *cart.Context, status int, title, detail string) error {
 }
 
 func oauthSuccessHTML(c *cart.Context, providerID string) error {
-	return oauthHTMLPage(c, http.StatusOK, "Connected", "You can return to Pudding.", pluginOAuthReturnScheme()+"://oauth/connected/"+url.PathEscape(providerID))
+	return oauthHTMLPage(c, http.StatusOK, "Connected", "You can return to Pudding.", desktopOAuthReturnScheme()+"://oauth/connected/"+url.PathEscape(providerID))
 }
 
-func pluginOAuthReturnScheme() string {
+func desktopOAuthReturnScheme() string {
 	scheme := strings.TrimSpace(os.Getenv("PUDDING_OAUTH_RETURN_SCHEME"))
 	if validURLScheme(scheme) {
 		return scheme
@@ -689,7 +689,7 @@ func pluginOAuthReturnScheme() string {
 }
 
 func pluginOAuthBrokerClient() string {
-	if pluginOAuthReturnScheme() == "pudding-dev" {
+	if desktopOAuthReturnScheme() == "pudding-dev" {
 		return "desktop_dev"
 	}
 	return "desktop"

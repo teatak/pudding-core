@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
@@ -64,13 +66,13 @@ func TestCollaborationAdmissionStopAndGate(t *testing.T) {
 	}
 	var children []*store.Session
 	for _, id := range []string{"one", "two", "three"} {
-		child, err := eng.dispatchChild(ctx, "root", root.TurnID, id, id, "CHILD", store.ModeWork)
+		child, err := eng.dispatchChild(ctx, "root", root.TurnID, id, childDispatch{Title: id, Prompt: "CHILD"}, store.ModeWork)
 		if err != nil {
 			t.Fatal(err)
 		}
 		children = append(children, child)
 	}
-	replay, err := eng.dispatchChild(ctx, "root", root.TurnID, "one", "replay", "CHILD", store.ModeWork)
+	replay, err := eng.dispatchChild(ctx, "root", root.TurnID, "one", childDispatch{Title: "replay", Prompt: "CHILD"}, store.ModeWork)
 	if err != nil || replay.ID != children[0].ID {
 		t.Fatalf("dispatch replay: %+v %v", replay, err)
 	}
@@ -83,7 +85,7 @@ func TestCollaborationAdmissionStopAndGate(t *testing.T) {
 	if running != 3 {
 		t.Fatalf("running children=%d", running)
 	}
-	if _, err := eng.dispatchChild(ctx, "root", root.TurnID, "four", "four", "CHILD", store.ModeWork); !errors.Is(err, store.ErrSubtaskLimit) {
+	if _, err := eng.dispatchChild(ctx, "root", root.TurnID, "four", childDispatch{Title: "four", Prompt: "CHILD"}, store.ModeWork); !errors.Is(err, store.ErrSubtaskLimit) {
 		t.Fatalf("fourth dispatch: %v", err)
 	}
 	// Previously existing children can still receive work; the concurrency
@@ -112,7 +114,7 @@ func TestCollaborationAdmissionStopAndGate(t *testing.T) {
 		}
 	}
 	plugins.enabled.Store(false)
-	if _, err := eng.dispatchChild(ctx, "root", root.TurnID, "disabled", "disabled", "CHILD", store.ModeWork); err == nil {
+	if _, err := eng.dispatchChild(ctx, "root", root.TurnID, "disabled", childDispatch{Title: "disabled", Prompt: "CHILD"}, store.ModeWork); err == nil {
 		t.Fatal("disabled App accepted dispatch")
 	}
 	if busy, err := eng.childrenBusy(ctx, "root"); err != nil || !busy {
@@ -130,7 +132,7 @@ func TestCollaborationAdmissionStopAndGate(t *testing.T) {
 		t.Fatal("stop collaboration cancelled main")
 	}
 	plugins.enabled.Store(true)
-	if _, err := eng.dispatchChild(ctx, "root", root.TurnID, "late", "late", "CHILD", store.ModeWork); err == nil {
+	if _, err := eng.dispatchChild(ctx, "root", root.TurnID, "late", childDispatch{Title: "late", Prompt: "CHILD"}, store.ModeWork); err == nil {
 		t.Fatal("stop did not block late dispatch")
 	}
 	if err := eng.Cancel("root"); err != nil {
@@ -163,6 +165,57 @@ func TestCollaborationWakeUsesLatestRetry(t *testing.T) {
 	page, err := st.ListTurnsPage(ctx, "root", "", 1)
 	if err != nil || len(page.Turns) != 1 || page.Turns[0].ClientMessageID != "collaboration_wake_child_retry_" || page.Turns[0].Status != store.TurnCompleted {
 		t.Fatalf("latest retry did not wake main: %+v %v", page, err)
+	}
+}
+
+func TestCollaborationWakesForEachNewlyFinishedChild(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	st := storetest.New(t)
+	if err := st.CreateSession(ctx, &store.Session{ID: "root", Provider: acp.Provider, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st, event.NewHub(), mapResolver{}, st, WithAttachmentHome(t.TempDir()))
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	if _, err := eng.Submit(ctx, SubmitInput{SessionID: "root", ClientMessageID: "start", Text: "coordinate"}); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	children := []string{"first", "second"}
+	for _, id := range children {
+		if err := st.CreateChildSession(ctx, "root", &store.Session{ID: id, Provider: "mock", Model: "model"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: id, TurnID: id + "_turn", ClientMessageID: id + "_input", UserMessageID: id + "_message", UserText: "work"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, id := range children {
+		result := id + " result"
+		if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: id + "_turn", Status: store.TurnCompleted, AssistantParts: store.TextPart(result)}); err != nil {
+			t.Fatal(err)
+		}
+		eng.childTurnFinished(id, store.TurnCompleted)
+		eng.Wait()
+		eng.childTurnFinished(id, store.TurnCompleted)
+		eng.Wait()
+		page, err := st.ListTurnsPage(ctx, "root", "", 10)
+		if err != nil || len(page.Turns) != i+2 || page.Turns[i+1].Status != store.TurnCompleted {
+			t.Fatalf("expected one completed parent wake per result after %s: %+v, %v", id, page, err)
+		}
+		msg, err := st.GetMessage(ctx, "root", "collaboration_result_"+id+"_turn")
+		if err != nil || msg.TurnID != page.Turns[i+1].ID || !strings.Contains(msg.Text, result) {
+			t.Fatalf("parent did not receive %s: %+v, %v", id, msg, err)
+		}
+		var reply string
+		for _, message := range page.Turns[i+1].Messages {
+			if message.Role == store.RoleAssistant {
+				reply += store.TextFromParts(message.Parts)
+			}
+		}
+		if !strings.Contains(reply, result) {
+			t.Fatalf("ACP parent did not see %q in its prompt: %s", result, reply)
+		}
 	}
 }
 
@@ -522,4 +575,124 @@ func TestCollaborationCommandHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+func TestCollaborationDispatchSelectsAndRetainsModel(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"finished"})))
+	profile, err := st.GetProviderProfile(ctx, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.Models = append(profile.Models, store.ProviderModel{ID: "reviewer"})
+	if err := st.PutProviderProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "task", UserMessageID: "user-task", UserText: "delegate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(id, name, args string) tool.Result {
+		return eng.executeAllowedTool(ctx, "root", "parent", store.ModeWork, tool.Call{CallID: id, Name: name, Args: json.RawMessage(args)})
+	}
+	for _, args := range []string{
+		`{"model":"reviewer"}`, `{"provider":"mock"}`, `{"model":"missing","provider":"mock"}`, `{"model":"model","provider":"missing"}`,
+		`{"model":"fixture-model","provider":"local_agent:codex"}`,
+	} {
+		args = `{"title":"work","prompt":"task",` + args[1:]
+		if res := call("rejected", tool.SubtaskDispatch, args); res.Ok {
+			t.Fatalf("accepted %s: %s", args, res.Content)
+		}
+	}
+	children, err := st.ListChildSessions(ctx, "root")
+	if err != nil || len(children) != 0 {
+		t.Fatalf("failed selection created a child: %v %v", children, err)
+	}
+	discovery := call("models", tool.SubtaskList, `{"model_provider":"mock"}`)
+	if !discovery.Ok || !strings.Contains(discovery.Content, `"reviewer"`) {
+		t.Fatal(discovery.Content)
+	}
+	var selectedID string
+	for _, choice := range []struct{ name, fields, model string }{{"inherited", "", "model"}, {"selected", `,"provider":"mock","model":"reviewer"`, "reviewer"}} {
+		result := call(choice.name, tool.SubtaskDispatch, `{"title":"child","prompt":"task"`+choice.fields+`}`)
+		var child store.Session
+		if !result.Ok || json.Unmarshal([]byte(result.Content), &child) != nil || child.Model != choice.model {
+			t.Fatalf("%s: %s", choice.name, result.Content)
+		}
+		if choice.name == "selected" {
+			selectedID = child.ID
+		}
+		eng.Wait()
+		send := call(choice.name+"-send", tool.SubtaskSend, `{"session_id":"`+child.ID+`","prompt":"follow up"}`)
+		if !send.Ok {
+			t.Fatal(send.Content)
+		}
+		eng.Wait()
+		page, err := st.ListTurnsPage(ctx, child.ID, "", 3)
+		if err != nil || len(page.Turns) != 2 {
+			t.Fatalf("child turns: %+v %v", page, err)
+		}
+		for _, turn := range page.Turns {
+			if turn.Provider != "mock" || turn.Model != choice.model || turn.Status != store.TurnCompleted {
+				t.Fatalf("wrong child turn: %+v", turn)
+			}
+		}
+	}
+	available := profile.Models
+	profile.Models = available[:1]
+	if err := st.PutProviderProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := eng.sendChild(ctx, "root", "parent", selectedID, "retry-follow-up", "continue review"); !errors.Is(err, ErrProviderConfig) {
+			t.Fatalf("retry with removed model: %v", err)
+		}
+		saved, err := st.GetSession(ctx, selectedID)
+		if err != nil || saved.Provider != "mock" || saved.Model != "reviewer" {
+			t.Fatalf("failed send changed model: %+v %v", saved, err)
+		}
+		if _, err := eng.resolveModel(ctx, saved); !errors.Is(err, ErrProviderConfig) {
+			t.Fatalf("session-wide lookup accepted missing model: %v", err)
+		}
+		if _, err := eng.Submit(ctx, SubmitInput{SessionID: selectedID, ClientMessageID: "desktop-follow-up", Text: "continue"}); !errors.Is(err, ErrProviderConfig) {
+			t.Fatalf("direct submit accepted missing model: %v", err)
+		}
+	}
+	profile.Models = available
+	if err := st.PutProviderProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.sendChild(ctx, "root", "parent", selectedID, "retry-follow-up", "continue review"); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	page, err := st.ListTurnsPage(ctx, selectedID, "", 10)
+	if err != nil || len(page.Turns) != 3 || page.Turns[2].Model != "reviewer" || page.Turns[2].Status != store.TurnCompleted {
+		t.Fatalf("restored model did not resume the original child: %+v %v", page, err)
+	}
+}
+
+func TestInheritedCodexDispatchPinsParentAccount(t *testing.T) {
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config", "codex-accounts.json"), []byte(`{"active":"second","accounts":[{"id":"first"},{"id":"second"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	eng.codexAccounts = codexaccount.New(home, nil)
+	parent := &resolvedModel{providerName: codexaccount.Provider, model: "original-model", config: provider.ModelConfig{
+		LocalAgent: &provider.LocalAgentConfig{Source: "desktop", AccountID: "first"},
+	}}
+	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.dispatchChild(ctx, "root", "parent", "dispatch", childDispatch{Title: "review", Prompt: "review changes"}, store.ModeWork); !errors.Is(err, codexaccount.ErrAccountChanged) {
+		t.Fatalf("expected account switch to stop inherited dispatch, got %v", err)
+	}
+	if children, err := st.ListChildSessions(ctx, "root"); err != nil || len(children) != 0 {
+		t.Fatalf("rejected dispatch created children: %+v %v", children, err)
+	}
 }

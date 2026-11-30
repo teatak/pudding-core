@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
+	"golang.org/x/net/html"
 )
 
 func TestSelectAccountWithoutRefreshToken(t *testing.T) {
@@ -118,9 +119,10 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 		return s
 	}
 	s := startService()
+	page := LoginPageOptions{Language: "en-GB", Dev: true}
 	browser := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	start := func(id string) url.Values {
-		local, e := s.Start(id)
+		local, e := s.Start(id, page)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -143,21 +145,33 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 		return q
 	}
 	callback := func(q url.Values, code int) {
+		t.Helper()
 		resp, e := browser.Get(redirect + "?" + q.Encode())
 		if e != nil {
 			t.Fatal(e)
 		}
-		resp.Body.Close()
+		defer resp.Body.Close()
 		if resp.StatusCode != code {
 			t.Fatalf("callback %d, want %d", resp.StatusCode, code)
 		}
+		if code == http.StatusNotFound {
+			return
+		}
+		copy := loginPageLanguages[0]
+		heading := copy.failed
+		if code == http.StatusOK {
+			heading = copy.connected
+		} else if q.Get("error") == "access_denied" {
+			heading = copy.cancelled
+		}
+		checkLoginPage(t, resp, copy, heading, "pudding-dev://oauth/return/codex")
 	}
 	finish := func(q url.Values, status int) {
 		callback(url.Values{"state": {q.Get("state")}, "client_id": {issued}, "code": {"code"}}, status)
 	}
 	ctx := context.Background()
 	s.installed = func() bool { return false }
-	if _, e := s.Start(""); !errors.Is(e, ErrNotInstalled) {
+	if _, e := s.Start("", page); !errors.Is(e, ErrNotInstalled) {
 		t.Fatalf("missing CLI: %v", e)
 	}
 	s.installed = func() bool { return true }
@@ -287,5 +301,61 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 	}
 	if saved, err := s.Status(); err != nil || saved.Active != "client-B" {
 		t.Fatalf("failed selection replaced the usable account: %v %v", saved, err)
+	}
+}
+
+func TestLoginPageLanguages(t *testing.T) {
+	for _, copy := range loginPageLanguages {
+		t.Run(copy.locale, func(t *testing.T) {
+			for _, label := range []string{copy.returnLabel, copy.connected, copy.next, copy.cancelled, copy.reconnect, copy.failed, copy.expired, copy.retry} {
+				if strings.TrimSpace(label) == "" {
+					t.Fatal("missing login page translation")
+				}
+			}
+			w := httptest.NewRecorder()
+			LoginPageOptions{Language: copy.locale}.write(w, "expired")
+			resp := w.Result()
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusGone {
+				t.Fatalf("expired login returned %d", resp.StatusCode)
+			}
+			checkLoginPage(t, resp, copy, copy.expired, "pudding://oauth/return/codex")
+		})
+	}
+}
+
+func checkLoginPage(t *testing.T, resp *http.Response, copy loginPageCopy, heading, returnURL string) {
+	t.Helper()
+	if resp.Header.Get("Content-Type") != "text/html; charset=utf-8" || resp.Header.Get("Content-Language") != copy.locale {
+		t.Fatalf("unexpected page type or language: %v", resp.Header)
+	}
+	doc, err := html.Parse(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var title, label, href string
+	for n := range doc.Descendants() {
+		if n.Type != html.ElementNode || (n.Data != "h1" && n.Data != "a") {
+			continue
+		}
+		var content strings.Builder
+		for child := range n.Descendants() {
+			if child.Type == html.TextNode {
+				content.WriteString(child.Data)
+			}
+		}
+		if n.Data == "h1" {
+			title = strings.TrimSpace(content.String())
+			continue
+		}
+		label = strings.TrimSpace(content.String())
+		for _, attr := range n.Attr {
+			if attr.Key == "href" {
+				href = attr.Val
+			}
+		}
+	}
+	if title != heading || label != copy.returnLabel || href != returnURL {
+		t.Fatalf("unexpected heading %q or return action %q (%q)", title, label, href)
 	}
 }

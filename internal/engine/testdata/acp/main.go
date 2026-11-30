@@ -29,6 +29,7 @@ func main() {
 			map[string]any{"id": "thought_level", "type": "select", "currentValue": effort, "options": levels},
 		}
 	}
+	var collaboration fixtureCollaboration
 	var pending any
 	failedToolOnCancel := false
 	scanner := bufio.NewScanner(os.Stdin)
@@ -49,7 +50,10 @@ func main() {
 			ConfigID   string `json:"configId"`
 			Value      string
 			Prompt     []struct{ Type, Text string }
-			MCPServers []struct{ Name string } `json:"mcpServers"`
+			MCPServers []struct {
+				Name string
+				Env  []struct{ Name, Value string }
+			} `json:"mcpServers"`
 		}
 		_ = json.Unmarshal(m.Params, &p)
 		switch m.Method {
@@ -63,6 +67,14 @@ func main() {
 			hostName = ""
 			if len(p.MCPServers) > 0 {
 				hostName = p.MCPServers[0].Name
+				for _, env := range p.MCPServers[0].Env {
+					switch env.Name {
+					case "PUDDING_MCP_HOST_URL":
+						collaboration.url = env.Value
+					case "PUDDING_MCP_HOST_TOKEN":
+						collaboration.token = env.Value
+					}
+				}
 			}
 			if m.Method != "session/new" {
 				if _, err := os.Stat("restore-auth-fails"); err == nil {
@@ -109,6 +121,11 @@ func main() {
 			text := ""
 			for _, part := range p.Prompt {
 				text += part.Text
+			}
+			if output, handled := collaboration.prompt(text); handled {
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": output}})
+				reply(m.ID, map[string]string{"stopReason": "end_turn"})
+				continue
 			}
 			if text == "steering-start" {
 				pending = m.ID

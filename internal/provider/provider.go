@@ -43,6 +43,8 @@ type LocalAgentConfig struct {
 }
 
 type ModelConfig struct {
+	// Trusted interactive origin used when an API turn delegates to a local agent.
+	ConversationSource    string                `json:"conversationSource,omitempty"`
 	LocalAgent            *LocalAgentConfig     `json:"localAgent,omitempty"`
 	ToolOutputTextEnabled bool                  `json:"toolOutputTextEnabled,omitempty"`
 	ContextWindow         int                   `json:"contextWindow,omitempty"`

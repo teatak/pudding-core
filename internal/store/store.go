@@ -2408,8 +2408,10 @@ type Store interface {
 	DispatchChild(ctx context.Context, in DispatchChildInput) (*DispatchChildResult, error)
 	QueueChildInput(ctx context.Context, parentSessionID, parentTurnID string, in QueueInputInput) (*QueueInputResult, error)
 	StopCollaboration(ctx context.Context, parentSessionID string) ([]event.Event, error)
-	CollectChildResults(ctx context.Context, parentSessionID string) ([]event.Event, error)
-	HasUncollectedChildResults(ctx context.Context, parentSessionID string) (bool, error)
+	ChildDispatchModelConfig(ctx context.Context, childID, provider string) (json.RawMessage, error)
+	CollectChildResults(ctx context.Context, parentSessionID string) ([]*Message, error)
+	CollectChildResultsForTurn(ctx context.Context, parentID, turnID string) ([]*Message, error)
+	NextUncollectedChildTurnID(ctx context.Context, parentSessionID string) (string, error)
 	// ParentSessionID returns an empty string for an existing root session.
 	// Relations remain readable while a session group is archived.
 	ParentSessionID(ctx context.Context, sessionID string) (string, error)

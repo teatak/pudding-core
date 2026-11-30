@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{{.Title}} · Pudding</title>
+  <link rel="icon" href="{{.Mark}}">
+  <script>if (location.search) history.replaceState(null, "", location.pathname);</script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --page: #f7f7f8; --surface: #fff; --text: #202023; --muted: #61616b; --line: #e5e5e9;
+      --button: #242426; --button-text: #fff; --hover: #3b3b3f; --focus: #584cff;
+      --success: #1b7750; --success-bg: #eaf6ef; --error: #ac3e37; --error-bg: #fbeeea;
+      --quiet-bg: #f1f1f4; --shadow: 0 2px 5px #15152405, 0 16px 48px -16px #1515241a;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #171719; --surface: #222225; --text: #f5f5f6; --muted: #b1b1ba; --line: #39393f;
+        --button: #efeff1; --button-text: #202023; --hover: #fff; --focus: #a49aff;
+        --success: #83d3a9; --success-bg: #253b31; --error: #f5a69e; --error-bg: #432e2d;
+        --quiet-bg: #313137; --shadow: 0 2px 6px #0002, 0 18px 48px -16px #0006;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      min-height: 100vh; min-height: 100svh; margin: 0; padding: 24px 16px;
+      display: grid; place-items: center; background: var(--page); color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      width: min(100%, 448px); border: 1px solid var(--line); border-radius: 20px;
+      background: var(--surface); box-shadow: var(--shadow);
+    }
+    .brand {
+      display: flex; align-items: center; gap: 8px; min-height: 66px; padding: 0 clamp(22px, 6vw, 36px);
+      border-bottom: 1px solid var(--line); font-size: 18px; font-weight: 650; letter-spacing: -.035em;
+    }
+    .brand img { width: 26px; height: 26px; }
+    .product {
+      margin-inline-start: auto; color: var(--muted); font-size: 14px; font-weight: 500; letter-spacing: 0;
+    }
+    section { padding: 32px clamp(22px, 6vw, 36px) 36px; }
+    .status {
+      display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%;
+      color: var(--muted); background: var(--quiet-bg);
+    }
+    [data-state="connected"] .status { color: var(--success); background: var(--success-bg); }
+    [data-state="login_failed"] .status { color: var(--error); background: var(--error-bg); }
+    h1 {
+      margin: 20px 0 8px; font-size: clamp(24px, 4vw, 29px); font-weight: 650; line-height: 1.25;
+      letter-spacing: -.035em; text-wrap: balance; overflow-wrap: anywhere;
+    }
+    h1:lang(zh), h1:lang(ja), h1:lang(ko) { letter-spacing: -.015em; }
+    p { margin: 0; line-height: 1.65; color: var(--muted); font-size: 15px; text-wrap: balance; }
+    a {
+      display: inline-flex; align-items: center; justify-content: center; gap: 12px;
+      min-height: 44px; margin-top: 28px; padding: 10px 18px; border-radius: 10px;
+      color: var(--button-text); background: var(--button); text-decoration: none; font-size: 14px; font-weight: 600;
+    }
+    a:hover { background: var(--hover); }
+    a:focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
+    svg { flex: none; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+</head>
+<body>
+  <main data-state="{{.State}}">
+    <header class="brand">
+      <img src="{{.Mark}}" width="26" height="26" alt="">
+      Pudding <span class="product">Codex</span>
+    </header>
+    <section aria-labelledby="result">
+      <div class="status" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" stroke-width="1.8">
+          {{if eq .State "connected"}}<path d="m5 12 4.5 4.5L19 7"/>
+          {{else if eq .State "cancelled"}}<path d="m7.5 7.5 9 9m0-9-9 9"/>
+          {{else if eq .State "expired"}}<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/>
+          {{else}}<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5m0 3.5h.01"/>{{end}}
+        </svg>
+      </div>
+      <h1 id="result">{{.Title}}</h1>
+      <p>{{.Detail}}</p>
+      <a href="pudding{{if .Dev}}-dev{{end}}://oauth/return/codex">
+        {{.ReturnLabel}}
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke-width="1.8" aria-hidden="true"><path d="M4.5 12h14m-6-6 6 6-6 6"/></svg>
+      </a>
+    </section>
+  </main>
+</body>
+</html>

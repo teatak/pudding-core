@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,7 +29,7 @@ func TestSubagentResetAndSendCollectsOnlyTheNewTask(t *testing.T) {
 			}
 			assertNoResult := func() {
 				t.Helper()
-				if pending, err := st.HasUncollectedChildResults(ctx, "parent"); err != nil || pending {
+				if pending, err := st.NextUncollectedChildTurnID(ctx, "parent"); err != nil || pending != "" {
 					t.Fatalf("unexpected pending result: pending=%v err=%v", pending, err)
 				}
 				if events, err := st.CollectChildResults(ctx, "parent"); err != nil || len(events) != 0 {
@@ -40,17 +41,33 @@ func TestSubagentResetAndSendCollectsOnlyTheNewTask(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertNoResult() // A running replacement must still suppress collection.
-			if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "fresh-turn", Status: status, AssistantParts: store.TextPart("fresh result")}); err != nil {
+			parts := []store.ContentPart{
+				{Type: store.ContentPartThought, Text: "private reasoning"},
+				{Type: store.ContentPartToolUse, Name: "internal_check", CallID: "check", Args: []byte(`{"detail":"private arguments"}`)},
+				{Type: store.ContentPartToolResult, Name: "internal_check", CallID: "check", Ok: true, Content: "internal output"},
+				{Type: store.ContentPartText, Text: "fresh result"},
+			}
+			var failure string
+			if status == store.TurnFailed {
+				failure = "fixture failure"
+			}
+			if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "fresh-turn", Status: status, Error: failure, AssistantParts: parts}); err != nil {
 				t.Fatal(err)
 			}
-			if pending, err := st.HasUncollectedChildResults(ctx, "parent"); err != nil || !pending {
+			if pending, err := st.NextUncollectedChildTurnID(ctx, "parent"); err != nil || pending != "fresh-turn" {
 				t.Fatalf("real %s result suppressed: pending=%v err=%v", status, pending, err)
 			}
 			if events, err := st.CollectChildResults(ctx, "parent"); err != nil || len(events) != 1 {
 				t.Fatalf("real result must be delivered once: events=%v err=%v", events, err)
 			}
-			if _, err := st.GetMessage(ctx, "parent", "collaboration_result_fresh-turn"); err != nil {
-				t.Fatalf("missing real task receipt: %v", err)
+			receipt, err := st.GetMessage(ctx, "parent", "collaboration_result_fresh-turn")
+			if err != nil || receipt.TurnID != "" || !strings.Contains(receipt.Text, "fresh result") || (failure != "" && !strings.Contains(receipt.Text, failure)) {
+				t.Fatalf("missing public result or failure: %+v %v", receipt, err)
+			}
+			for _, private := range []string{"private reasoning", "internal_check", "private arguments", "internal output"} {
+				if strings.Contains(receipt.Text, private) {
+					t.Fatalf("receipt contains child internals: %q", receipt.Text)
+				}
 			}
 			if _, err := st.GetMessage(ctx, "parent", "collaboration_result_"+reset.ResetTurnID); !errors.Is(err, store.ErrNotFound) {
 				t.Fatalf("maintenance checkpoint received a task receipt: %v", err)
@@ -62,6 +79,57 @@ func TestSubagentResetAndSendCollectsOnlyTheNewTask(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCollectedReceiptsFollowWaitResult(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	createTestSession(t, st, "parent")
+	seedSettledSubagent(t, st, "parent", "one", store.TurnCompleted)
+	seedSettledSubagent(t, st, "parent", "two", store.TurnCompleted)
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "parent", TurnID: "wait", ClientMessageID: "req", UserMessageID: "user", UserText: "wait"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendTurnOutput(ctx, store.AppendTurnOutputInput{TurnID: "wait", Parts: []store.ContentPart{
+		{Type: store.ContentPartToolUse, CallID: "wait-call", Name: "builtin_subsession_wait", Args: []byte("{}")},
+		{Type: store.ContentPartToolResult, CallID: "wait-call", Name: "builtin_subsession_wait", Ok: true, Content: "ready"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	receipts, err := st.CollectChildResultsForTurn(ctx, "parent", "wait")
+	if err != nil || len(receipts) != 2 || receipts[0].TurnIndex != 3 || receipts[1].TurnIndex != 4 {
+		t.Fatalf("receipts must follow the wait call/result: %+v %v", receipts, err)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "wait", Status: store.TurnCompleted, AssistantParts: store.TextPart("both received")}); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		turn, err := st.GetConversationTurn(ctx, "parent", "wait")
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := st.ListTurnsPage(ctx, "parent", "", 1)
+		if err != nil || len(page.Turns) != 1 {
+			t.Fatalf("missing paged turn: %+v %v", page, err)
+		}
+		for _, messages := range [][]*store.Message{turn.Messages, page.Turns[0].Messages} {
+			if len(messages) != 6 || messages[1].Kind != "tool_use" || messages[2].Kind != "tool_result" ||
+				messages[3].ID != receipts[0].ID || messages[4].ID != receipts[1].ID || messages[5].Text != "both received" {
+				t.Fatalf("unexpected message order: %+v", messages)
+			}
+		}
+	}
+	// Recreate a millisecond tie, then verify the same history saved by an
+	// older daemon which left both turn-bound receipt indices at zero.
+	if _, err := st.db.ExecContext(ctx, `UPDATE messages SET created_at=1000 WHERE turn_id='wait'`); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, err := st.db.ExecContext(ctx, `UPDATE messages SET turn_index=0 WHERE kind='collaboration_result' AND turn_id='wait'`); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }
 
 func TestSubagentFreshContextBudgetSerializesDispatchAndReset(t *testing.T) {

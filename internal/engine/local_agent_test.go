@@ -29,7 +29,7 @@ func TestLocalAgentAttachmentInputs(t *testing.T) {
 	t.Run("directory and project references", func(t *testing.T) {
 		folder := store.LocalFolder{ID: "folder", Name: "Shared", Path: filepath.Join(home, "shared folder"), Origin: "picker"}
 		reference := store.ProjectReference{ID: "ref", Name: "main.go", Path: "main.go", SourcePath: filepath.Join(home, "main.go"), RootID: "root", Kind: "file", StartLine: 3, StartColumn: 1, EndLine: 5, EndColumn: 4}
-		blocks, err := e.localPrompt("acp", []store.ContentPart{store.LocalFolderPart(folder), store.ProjectReferencePart(reference)}, "", &store.LocalAgentState{})
+		blocks, err := e.localPrompt("acp", []store.ContentPart{store.LocalFolderPart(folder), store.ProjectReferencePart(reference)}, &store.LocalAgentState{})
 		if err != nil || len(blocks) != 2 {
 			t.Fatalf("reference inputs: %+v %v", blocks, err)
 		}
@@ -62,7 +62,7 @@ func TestLocalAgentAttachmentInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			part := store.AttachmentPart(file)
-			blocks, err := e.localPrompt("acp", []store.ContentPart{part}, "", &tc.capabilities)
+			blocks, err := e.localPrompt("acp", []store.ContentPart{part}, &tc.capabilities)
 			if err != nil || len(blocks) != 1 || blocks[0].Type != tc.wantType {
 				t.Fatalf("attachment input: %+v, %v", blocks, err)
 			}
@@ -79,14 +79,73 @@ func TestLocalAgentAttachmentInputs(t *testing.T) {
 			if err := attachment.NewService(home).Delete("acp", file.AttachmentKey); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := e.localPrompt("acp", []store.ContentPart{part}, "", &tc.capabilities); err == nil {
+			if _, err := e.localPrompt("acp", []store.ContentPart{part}, &tc.capabilities); err == nil {
 				t.Fatal("missing attachment must still fail instead of sending an unusable reference")
 			}
 		})
 	}
 }
 
-func TestLocalAgentConversation(t *testing.T) {
+func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	eng.attachmentHome = t.TempDir()
+	image, err := attachment.NewService(eng.attachmentHome).StoreReader("root", "example.png", "image/png", strings.NewReader("image"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "original", ClientMessageID: "request", UserMessageID: "message", UserText: "describe the image", UserParts: []store.ContentPart{store.AttachmentPart(image)}}); err != nil {
+		t.Fatal(err)
+	}
+	previous := "original"
+	for _, attempt := range []string{"first retry", "second retry"} {
+		if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: previous, Status: store.TurnFailed}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.BeginSystemTurn(ctx, store.BeginSystemTurnInput{SessionID: "root", TurnID: attempt, ClientMessageID: attempt + " input", SystemMessageID: attempt + " message", RetryOfTurnID: previous, Text: attempt}); err != nil {
+			t.Fatal(err)
+		}
+		if attempt == "first retry" {
+			if _, err := st.AppendTurnSteer(ctx, store.AppendTurnSteerInput{SessionID: "root", TurnID: attempt, UserMessageID: "detail", ClientMessageID: "clarification", UserText: "focus on the bicycle"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		previous = attempt
+	}
+	input, err := eng.localTurnInput(ctx, "root", "second retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, err := eng.codexInput("root", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, b := range blocks {
+		if b.Type == "image" {
+			got = append(got, b.URL)
+		} else {
+			got = append(got, b.Text)
+		}
+	}
+	want := []string{"second retry", "Original request for this retry (inspect saved results before repeating actions):", "data:image/png;base64,aW1hZ2U=", "describe the image", "focus on the bicycle"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("retry input: got %q, want %q", got, want)
+	}
+}
+
+func TestLocalAgentFormAnswer(t *testing.T) {
+	eng := &Engine{}
+	form := store.ContentPart{Type: store.ContentPartFormResult, Title: "Choose a colour", Schema: json.RawMessage(`{"fields":[]}`), Result: json.RawMessage(`{"colour":"blue"}`)}
+	parts := store.UserInputParts("Use blue", []store.ContentPart{form})
+	blocks, err := eng.codexInput("child", parts)
+	if err != nil || len(blocks) != 1 || blocks[0].Type != "text" || blocks[0].Text != "Use blue" {
+		t.Fatalf("model did not receive the displayed answer: %+v, %v", blocks, err)
+	}
+}
+
+func buildLocalAgentFixture(t *testing.T) string {
+	t.Helper()
 	name := "agy"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -95,6 +154,11 @@ func TestLocalAgentConversation(t *testing.T) {
 	if output, err := exec.Command("go", "build", "-o", binary, "./testdata/acp").CombinedOutput(); err != nil {
 		t.Fatalf("build fake ACP: %v: %s", err, output)
 	}
+	return binary
+}
+
+func TestLocalAgentConversation(t *testing.T) {
+	binary := buildLocalAgentFixture(t)
 	ctx := WithRequestSource(context.Background(), "desktop")
 	ms := storetest.New(t)
 	home := t.TempDir()

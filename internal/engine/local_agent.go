@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -134,12 +135,12 @@ func (e *Engine) localCWD(ctx context.Context, sess *store.Session) (string, err
 	if e.attachmentHome == "" {
 		return "", fmt.Errorf("%w: Pudding home is unavailable", ErrLocalAgent)
 	}
-	dir := filepath.Join(e.attachmentHome, "local-agents", "workspaces", sess.ID)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	return dir, nil
+	return e.localWorkspace(sess.ID), nil
 }
+func (e *Engine) localWorkspace(id string) string {
+	return filepath.Join(e.attachmentHome, "local-agents", "workspaces", id)
+}
+
 func (e *Engine) localDuplicate(ctx context.Context, in SubmitInput) (*SubmitResult, error) {
 	turn, queued, err := e.store.LookupSubmission(ctx, in.SessionID, in.ClientMessageID)
 	if err != nil {
@@ -180,24 +181,49 @@ func (e *Engine) CheckLocalAgentConversation(ctx context.Context, sessionID stri
 // Admission only checks ownership and snapshots the requested configuration. CLI startup,
 // configuration and prompt preparation belong to the accepted turn, just like
 // an API provider request: failures must not turn a sent message back into a draft.
-func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel) (*SubmitResult, error) {
-	if in.Kind == "system" && in.retryOfTurnID == "" {
-		return nil, ErrLocalAgentDesktop
+func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel, parentID string) (*SubmitResult, error) {
+	if strings.TrimSpace(in.Kind) == "system" && in.retryOfTurnID == "" {
+		if in.collaborationWake == nil || in.collaborationWake.Provider != resolved.providerName {
+			return nil, ErrLocalAgentDesktop
+		}
+		var previous provider.ModelConfig
+		if err := json.Unmarshal(in.collaborationWake.ModelConfig, &previous); err != nil {
+			return nil, err
+		}
+		if previous.LocalAgent == nil {
+			return nil, ErrLocalAgentDesktop
+		}
+		if previous.LocalAgent.AccountID != resolved.localAccountID {
+			return nil, codexaccount.ErrAccountChanged
+		}
 	}
-	if err := e.CheckLocalAgentConversation(ctx, sess.ID); err != nil {
+	ownerID := sess.ID
+	if parentID != "" {
+		if !IsDesktopRequest(ctx) {
+			return nil, ErrLocalAgentDesktop
+		}
+		original, err := e.dispatchedLocalAgent(ctx, sess.ID, resolved)
+		if err != nil {
+			return nil, err
+		}
+		if original == nil || !isInteractiveAgentSource(original.Source) {
+			return nil, ErrLocalAgentDesktop
+		}
+		ownerID = parentID
+	}
+	if err := e.CheckLocalAgentConversation(ctx, ownerID); err != nil {
 		return nil, err
 	}
 	if out, err := e.localDuplicate(ctx, *in); out != nil || err != nil {
 		return out, err
 	}
-	cwd, err := e.localCWD(ctx, sess)
-	if err != nil {
+	source, _ := ctx.Value(requestSourceKey{}).(string)
+	if err := e.configureLocalTurn(ctx, sess, resolved, source, in.ReasoningEffort); err != nil {
 		return nil, err
 	}
-	source, _ := ctx.Value(requestSourceKey{}).(string)
-	resolved.config.LocalAgent = &provider.LocalAgentConfig{Source: source, CWD: cwd, ReasoningEffort: activeReasoningEffort(in.ReasoningEffort, sess, resolved), AccountID: resolved.localAccountID}
-	if err = resolved.refreshConfigJSON(); err != nil {
-		return nil, err
+	// submitSystem handles idempotency and busy parents for automatic continuations.
+	if in.collaborationWake != nil {
+		return nil, nil
 	}
 	running, err := e.store.RunningTurn(ctx, sess.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -216,6 +242,15 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 	}
 	return nil, nil
 }
+func (e *Engine) configureLocalTurn(ctx context.Context, sess *store.Session, resolved *resolvedModel, source, effort string) error {
+	cwd, err := e.localCWD(ctx, sess)
+	if err != nil {
+		return err
+	}
+	resolved.config.LocalAgent = &provider.LocalAgentConfig{Source: source, CWD: cwd, ReasoningEffort: activeReasoningEffort(effort, sess, resolved), AccountID: resolved.localAccountID}
+	return resolved.refreshConfigJSON()
+}
+
 func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *resolvedModel, r *localAgentRuntime) error {
 	if err := e.auxCtx.Err(); err != nil {
 		return err
@@ -324,10 +359,14 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	}
 	return err
 }
-func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, text string, state *store.LocalAgentState) ([]acp.Content, error) {
-	parts = store.UserInputParts(text, parts)
+func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state *store.LocalAgentState) ([]acp.Content, error) {
 	out := make([]acp.Content, 0, len(parts))
 	for _, part := range parts {
+		// The form snapshot is for the transcript. Its accompanying text is
+		// the submitted answer, just as it is for API providers.
+		if part.Type == store.ContentPartFormResult {
+			continue
+		}
 		if part.Type == store.ContentPartText {
 			out = append(out, acp.Content{Type: "text", Text: part.Text})
 			continue
@@ -369,7 +408,7 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, text s
 			out = append(out, acp.Content{Type: "resource", Resource: map[string]string{"uri": "pudding-attachment:///" + part.AttachmentKey, "mimeType": part.MIME, "text": string(data)}})
 		default:
 			text := contextbuilder.AttachmentText(part, path, "")
-			text += "\nAttachment content is not included inline. Use builtin_attachment_export with the exact attachmentKey and scope=temp to obtain a readable file path, then use Pudding tools to inspect or convert it. Do not infer its contents from metadata alone."
+			text += "\nAttachment content is not included inline. Use builtin_attachment_export with the exact attachmentKey and scope=temp to obtain a readable file path, then inspect or convert the exported file with a suitable tool. Do not infer its contents from metadata alone."
 			out = append(out, acp.Content{Type: "text", Text: text})
 		}
 	}
@@ -390,7 +429,7 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 		done := false
 		for i := len(page.Turns) - 1; i >= 0; i-- {
 			turn := page.Turns[i]
-			if turn.ID == lastTurnID {
+			if turn.ID == lastTurnID || slices.ContainsFunc(turn.Messages, func(m *store.Message) bool { _, reset := store.SubagentResetFromMessage(m); return reset }) {
 				done = true
 				break
 			}
@@ -457,29 +496,44 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 }
 
 func (e *Engine) localTurnInput(ctx context.Context, id, turnID string) ([]store.ContentPart, error) {
+	if _, err := e.store.CollectChildResultsForTurn(ctx, id, turnID); err != nil {
+		return nil, err
+	}
 	turn, err := e.store.GetConversationTurn(ctx, id, turnID)
 	if err != nil {
 		return nil, err
 	}
-	var input []store.ContentPart
-	for _, msg := range turn.Messages {
-		if msg.Role == store.RoleUser || msg.Role == store.RoleSystem {
-			input = append(input, msg.Parts...)
-		}
-	}
+	var original []store.ContentPart
 	if turn.RetryOfTurnID != "" {
-		previous, err := e.store.GetConversationTurn(ctx, id, turn.RetryOfTurnID)
+		// A retry can only target the preceding failed turn. A page includes
+		// its whole retry chain in order, including any intervening steers.
+		previous, err := e.store.ListTurnsPage(ctx, id, turnID, 1)
 		if err != nil {
 			return nil, err
 		}
-		input = append(input, store.ContentPart{Type: store.ContentPartText, Text: "Original request for this retry (inspect saved results before repeating actions):"})
-		for _, message := range previous.Messages {
-			if message.Role == store.RoleUser || message.Role == store.RoleSystem {
-				input = append(input, message.Parts...)
+		original = store.TextPart("Original request for this retry (inspect saved results before repeating actions):")
+		for _, attempt := range previous.Turns {
+			for _, message := range attempt.Messages {
+				if (message.Role == store.RoleUser || message.Role == store.RoleSystem) && !localRetryInstruction(attempt, message) {
+					original = append(original, message.Parts...)
+				}
+			}
+		}
+	}
+	var input []store.ContentPart
+	for _, message := range turn.Messages {
+		if message.Role == store.RoleUser || message.Role == store.RoleSystem {
+			input = append(input, message.Parts...)
+			if localRetryInstruction(turn, message) {
+				input = append(input, original...)
 			}
 		}
 	}
 	return input, nil
+}
+
+func localRetryInstruction(turn *store.ConversationTurn, message *store.Message) bool {
+	return turn.RetryOfTurnID != "" && message.TurnIndex == 0 && message.Role == store.RoleSystem && message.Kind == store.MessageKindText
 }
 
 func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolved *resolvedModel, parts *turnPartAccumulator, active *activeTurn) (store.TurnStatus, string, store.AgentMode) {
@@ -503,7 +557,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return failed(err)
 	}
-	prompt, err := e.localPrompt(id, input, "", r.state)
+	prompt, err := e.localPrompt(id, input, r.state)
 	if err != nil {
 		return failed(err)
 	}
@@ -560,7 +614,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 			if err != nil || len(input) == 0 {
 				return nil, err
 			}
-			return e.localPrompt(id, input, "", r.state)
+			return e.localPrompt(id, input, r.state)
 		},
 		Update: func(update acp.Update) {
 			outputMu.Lock()

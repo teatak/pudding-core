@@ -21,7 +21,7 @@ import (
 
 func (e *Engine) codexInput(id string, input []store.ContentPart) ([]codexruntime.Input, error) {
 	// Share Pudding's text, UI reference and attachment resolution with the ACP path.
-	blocks, err := e.localPrompt(id, input, "", &store.LocalAgentState{Image: true, EmbeddedContext: true, Provider: codexaccount.Provider})
+	blocks, err := e.localPrompt(id, input, &store.LocalAgentState{Image: true, EmbeddedContext: true, Provider: codexaccount.Provider})
 	if err != nil {
 		return nil, err
 	}

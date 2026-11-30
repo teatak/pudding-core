@@ -139,7 +139,10 @@ func (s *Server) codexAccountAction(c *cart.Context) error {
 	result := map[string]string{}
 	switch action {
 	case "login":
-		result["authorizationURL"], e = s.codex.Start(input.ID)
+		result["authorizationURL"], e = s.codex.Start(input.ID, codexaccount.LoginPageOptions{
+			Language: c.Request.Header.Get("Accept-Language"),
+			Dev:      desktopOAuthReturnScheme() == "pudding-dev",
+		})
 	case "cancel":
 		s.codex.Cancel()
 	case "logout":

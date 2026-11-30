@@ -95,15 +95,8 @@ func (e *Engine) resetSubagent(ctx context.Context, parentID, parentTurnID, call
 			e.mu.Unlock()
 		}()
 		if in.Input != nil {
-			resolved, err := e.resolveModel(ctx, child)
+			resolved, err := e.childModel(ctx, parentID, child)
 			if err != nil {
-				return nil, err
-			}
-			resolved.mode = initialMode(child)
-			if err := resolved.applyReasoningEffort(activeReasoningEffort("", child, resolved)); err != nil {
-				return nil, err
-			}
-			if err := resolved.normalizeReasoningOptions(); err != nil {
 				return nil, err
 			}
 			in.Input.Provider, in.Input.Model = resolved.providerName, resolved.model
@@ -111,6 +104,9 @@ func (e *Engine) resetSubagent(ctx context.Context, parentID, parentTurnID, call
 		}
 		return lifecycle.ResetSubagent(ctx, in)
 	}()
+	if err == nil && !result.Duplicate {
+		e.closeLocalAgents(childID)
+	}
 	if err == nil && result.Queued && !result.Duplicate {
 		e.rememberQueuedRuntime(childID, result.ClientMessageID, plugin.RuntimeIDFromContext(ctx))
 	}
