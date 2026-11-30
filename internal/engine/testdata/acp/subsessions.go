@@ -9,13 +9,12 @@ import (
 	"time"
 )
 
-// Exercise the scoped host endpoint exactly as the ACP peer sees it. Finish
-// the dispatching turn so the first answer must wake the parent; wait in the
-// second turn so the follow-up must return through the tool itself.
+// Finish the dispatching turn so the first result is delivered with the next
+// user message. The follow-up returns through wait in that same turn.
 type fixtureCollaboration struct{ url, token, child string }
 
 func (f *fixtureCollaboration) call(tool string, args any, dest any) error {
-	raw, err := json.Marshal(map[string]any{"id": 1, "jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "pudding_call", "arguments": map[string]any{"tool": "builtin_subsession_" + tool, "arguments": args}}})
+	raw, err := json.Marshal(map[string]any{"id": 1, "jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_subsession_" + tool, "arguments": args}}})
 	if err != nil {
 		return err
 	}

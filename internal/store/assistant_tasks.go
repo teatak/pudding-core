@@ -48,4 +48,5 @@ type AssistantTaskStore interface {
 	AssignAssistantTask(context.Context, AssignAssistantTaskInput) (*AssistantTaskRun, error)
 	ListAssistantTaskRuns(context.Context, string) ([]AssistantTaskRun, error)
 	CollectAssistantTaskResults(context.Context, string) (bool, error)
+	CollectAssistantTaskResultsForTurn(context.Context, string, string) (bool, error)
 }

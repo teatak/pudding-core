@@ -127,7 +127,7 @@ func main() {
 				reply(m.ID, map[string]string{"stopReason": "end_turn"})
 				continue
 			}
-			if text == "steering-start" {
+			if len(p.Prompt) > 0 && p.Prompt[len(p.Prompt)-1].Text == "steering-start" {
 				pending = m.ID
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "steering-command", "name": "run_command", "status": "in_progress"})
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "STEERING_READY"}})
@@ -150,11 +150,11 @@ func main() {
 				pending = m.ID
 				name := "pudding_fake_native"
 				if strings.HasSuffix(text, "host-permission-tools") {
-					name = "mcp_" + hostName + "_pudding_tools"
+					name = "mcp_" + hostName + "_discover_tools"
 				} else if strings.HasSuffix(text, "host-permission-call") {
-					name = "mcp_" + hostName + "_pudding_call"
+					name = "mcp_" + hostName + "_run_tool"
 				}
-				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": "fixture-call", "title": "mcp_" + hostName + "_pudding_call", "name": name, "rawInput": map[string]string{"command": "echo fixture"}}, "options": []any{map[string]string{"optionId": "allow-this", "name": "Allow this operation", "kind": "allow_once"}, map[string]string{"optionId": "deny-this", "name": "Deny this operation", "kind": "reject_once"}}}})
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": "fixture-call", "title": "mcp_" + hostName + "_run_tool", "name": name, "rawInput": map[string]string{"command": "echo fixture"}}, "options": []any{map[string]string{"optionId": "allow-this", "name": "Allow this operation", "kind": "allow_once"}, map[string]string{"optionId": "deny-this", "name": "Deny this operation", "kind": "reject_once"}}}})
 				continue
 			}
 			if text == "crash" {

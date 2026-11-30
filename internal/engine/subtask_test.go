@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,9 +167,23 @@ func TestCollaborationWakeUsesLatestRetry(t *testing.T) {
 	if err != nil || len(page.Turns) != 1 || page.Turns[0].ClientMessageID != "collaboration_wake_child_retry_" || page.Turns[0].Status != store.TurnCompleted {
 		t.Fatalf("latest retry did not wake main: %+v %v", page, err)
 	}
+	if _, err := eng.Submit(ctx, SubmitInput{SessionID: "child", ClientMessageID: "next", Text: "revise"}); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	eng.childTurnFinished("child", store.TurnCompleted)
+	eng.Wait()
+	latest, _, err := st.LookupSubmission(ctx, "child", "next")
+	if err != nil || latest == nil {
+		t.Fatalf("missing second child result: %+v %v", latest, err)
+	}
+	page, err = st.ListTurnsPage(ctx, "root", "", 8)
+	if err != nil || len(page.Turns) != 4 || page.Turns[3].ClientMessageID != "collaboration_wake_"+latest.ID+"_" || page.Turns[3].Status != store.TurnCompleted {
+		t.Fatalf("second result did not wake the API parent exactly once: %+v %v", page, err)
+	}
 }
 
-func TestCollaborationWakesForEachNewlyFinishedChild(t *testing.T) {
+func TestAntigravityCollectsEachChildResultOnDirectUserTurn(t *testing.T) {
 	ctx := WithRequestSource(context.Background(), "desktop")
 	st := storetest.New(t)
 	if err := st.CreateSession(ctx, &store.Session{ID: "root", Provider: acp.Provider, Model: "flash"}); err != nil {
@@ -200,8 +215,16 @@ func TestCollaborationWakesForEachNewlyFinishedChild(t *testing.T) {
 		eng.childTurnFinished(id, store.TurnCompleted)
 		eng.Wait()
 		page, err := st.ListTurnsPage(ctx, "root", "", 10)
+		if err != nil || len(page.Turns) != i+1 {
+			t.Fatalf("Antigravity started a turn without a user message after %s: %+v %v", id, page, err)
+		}
+		if _, err := eng.Submit(ctx, SubmitInput{SessionID: "root", ClientMessageID: "review-" + id, Text: "review child result"}); err != nil {
+			t.Fatal(err)
+		}
+		eng.Wait()
+		page, err = st.ListTurnsPage(ctx, "root", "", 10)
 		if err != nil || len(page.Turns) != i+2 || page.Turns[i+1].Status != store.TurnCompleted {
-			t.Fatalf("expected one completed parent wake per result after %s: %+v, %v", id, page, err)
+			t.Fatalf("expected one completed manual turn after %s: %+v, %v", id, page, err)
 		}
 		msg, err := st.GetMessage(ctx, "root", "collaboration_result_"+id+"_turn")
 		if err != nil || msg.TurnID != page.Turns[i+1].ID || !strings.Contains(msg.Text, result) {
@@ -216,6 +239,108 @@ func TestCollaborationWakesForEachNewlyFinishedChild(t *testing.T) {
 		if !strings.Contains(reply, result) {
 			t.Fatalf("ACP parent did not see %q in its prompt: %s", result, reply)
 		}
+	}
+}
+
+func TestAntigravitySubsessionDispatchAndManualSelection(t *testing.T) {
+	eng, st, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"finished"})))
+	parent := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
+	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate"}); err != nil {
+		t.Fatal(err)
+	}
+	providers, err := eng.childModelChoices(ctx, "root", "*")
+	if err != nil || !slices.Contains(providers, "mock") || slices.Contains(providers, acp.Provider) {
+		t.Fatalf("delegation choices: %v %v", providers, err)
+	}
+	args := childDispatch{Title: "Review", Prompt: "review", Provider: acp.Provider, Model: "flash"}
+	if _, err := eng.dispatchChild(ctx, "root", "parent", "explicit", args, store.ModeWork); !errors.Is(err, errAntigravityInteractiveOnly) {
+		t.Fatalf("explicit Antigravity dispatch: %v", err)
+	}
+	args.Provider, args.Model = "", ""
+	child, err := eng.dispatchChild(ctx, "root", "parent", "implicit", args, store.ModeWork)
+	if err != nil || child.Provider != "mock" || child.Model != "model" {
+		t.Fatalf("inherited an ineligible model: %+v %v", child, err)
+	}
+	eng.Wait()
+	children, err := st.ListChildSessions(ctx, "root")
+	if err != nil || len(children) != 1 {
+		t.Fatalf("rejected dispatch left a child: %+v %v", children, err)
+	}
+	page, err := st.ListTurnsPage(ctx, child.ID, "", 1)
+	if err != nil || len(page.Turns) != 1 || page.Turns[0].Status != store.TurnCompleted || page.Turns[0].Provider != "mock" {
+		t.Fatalf("default API turn: %+v %v", page, err)
+	}
+	if _, err := eng.collectChildResults(ctx, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateSession(ctx, child.ID, store.SessionUpdate{Provider: &parent.providerName, Model: &parent.model}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.sendChild(ctx, "root", "parent", child.ID, "send", "follow up"); !errors.Is(err, errAntigravityInteractiveOnly) {
+		t.Fatalf("send to manually selected Antigravity: %v", err)
+	}
+	prompt := "new task"
+	if _, err := eng.resetSubagent(ctx, "root", "parent", "reset-send", child.ID, page.Turns[0].ID, &prompt, store.ModeWork); !errors.Is(err, errAntigravityInteractiveOnly) {
+		t.Fatalf("reset-and-send to Antigravity: %v", err)
+	}
+	page, err = st.ListTurnsPage(ctx, child.ID, "", 2)
+	if err != nil || len(page.Turns) != 1 || page.Turns[0].Provider != "mock" {
+		t.Fatalf("denied follow-up changed the child's history: %+v %v", page, err)
+	}
+	if err := st.DeleteProviderProfile(ctx, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.dispatchChild(ctx, "root", "parent", "no-api", args, store.ModeWork); !errors.Is(err, ErrNoModel) {
+		t.Fatalf("dispatch without an eligible default: %v", err)
+	}
+}
+
+func TestAntigravityRecoversOnlyHumanQueuedMessages(t *testing.T) {
+	ctx := context.Background()
+	st := storetest.New(t)
+	if err := st.CreateSession(ctx, &store.Session{ID: "root", Provider: acp.Provider, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "user", UserMessageID: "input", UserText: "review"}); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	config, err := json.Marshal(provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop", CWD: cwd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := store.QueueInputInput{SessionID: "child", ClientMessageID: "dispatch_parent_old", Text: "old dispatch", Provider: acp.Provider, Model: "flash", Mode: store.ModeWork, ModelConfig: config}
+	_, err = st.DispatchChild(ctx, store.DispatchChildInput{ParentSessionID: "root", ParentTurnID: "parent", CallID: "old", Child: &store.Session{ID: "child", Provider: acp.Provider, Model: "flash"}, Input: queued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued.ClientMessageID, queued.Text = "collaboration_parent_followup", "old follow-up"
+	if _, err := st.QueueChildInput(ctx, "root", "parent", queued); err != nil {
+		t.Fatal(err)
+	}
+	queued.ClientMessageID, queued.Text = "dispatch_user_note", "human follow-up"
+	if _, err := st.QueueInput(ctx, queued); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st, event.NewHub(), mapResolver{}, st, WithAttachmentHome(cwd))
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	if err := eng.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	page, err := st.ListTurnsPage(ctx, "child", "", 10)
+	if err != nil || len(page.Turns) != 3 {
+		t.Fatalf("recovered turns: %+v %v", page, err)
+	}
+	for _, turn := range page.Turns[:2] {
+		if turn.Status != store.TurnFailed || turn.Error != errAntigravityInteractiveOnly.Error() {
+			t.Fatalf("legacy delegation ran: %+v", turn)
+		}
+	}
+	if turn := page.Turns[2]; turn.ClientMessageID != queued.ClientMessageID || turn.Status != store.TurnCompleted {
+		t.Fatalf("direct user message did not run: %+v", turn)
 	}
 }
 

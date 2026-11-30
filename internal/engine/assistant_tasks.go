@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -153,9 +155,20 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 			return fail(err)
 		}
 		if create {
+			if IsSupportedLocalAgent(target.Provider) {
+				if err := e.useDefaultAPIForDelegation(ctx, target); err != nil {
+					return fail(err)
+				}
+			}
 			if err := store.NormalizeSessionProviderModel(target); err != nil {
 				return fail(err)
 			}
+		}
+		if target.Provider == acp.Provider {
+			return fail(errAntigravityInteractiveOnly)
+		}
+		if target.Provider == codexaccount.Provider {
+			return fail(errors.New("choose an API model for this assignment, or open the Codex conversation and send the message directly"))
 		}
 		resolved, err := e.resolveModel(ctx, target)
 		if err != nil {
@@ -246,7 +259,7 @@ func (e *Engine) wakeForAssistantTasks() {
 			continue
 		}
 		_, err = e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "assistant_task_wake_" + r.ResultMessageID(), Kind: "system", Text: "An assigned work execution has settled. Review its canonical assigned-work result, report the status and relevant outcome to the user with the work conversation link. Do not repeat completed work or treat the result as permission for a new task."})
-		if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) {
+		if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, ErrLocalAgentDesktop) {
 			slog.Warn("wake assistant for assigned work", "err", err)
 		}
 		return

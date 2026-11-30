@@ -34,6 +34,9 @@ func runMCP(args []string, stdin io.Reader, stdout io.Writer) error {
 	if *host {
 		return acp.ForwardHostMCP(os.Getenv("PUDDING_MCP_HOST_URL"), os.Getenv("PUDDING_MCP_HOST_TOKEN"), stdin, stdout)
 	}
+	if os.Getenv(acp.HostedProcessEnv) == "1" {
+		return acp.ServeInactiveExternalMCP(stdin, stdout)
+	}
 	dir, err := home.Resolve(*homeDir)
 	if err != nil {
 		return err

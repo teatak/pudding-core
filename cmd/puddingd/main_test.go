@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/home"
 	"github.com/teatak/pudding-core/internal/store/sqlitestore"
 )
@@ -94,6 +95,7 @@ func TestRunAgentEvalHelp(t *testing.T) {
 }
 
 func TestNativeMCPForwardsStdioToRunningDesktop(t *testing.T) {
+	t.Setenv(acp.HostedProcessEnv, "")
 	const frame = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("X-Pudding-Launcher-Pid"); got != strconv.Itoa(os.Getppid()) {
@@ -137,5 +139,45 @@ func TestNativeMCPForwardsStdioToRunningDesktop(t *testing.T) {
 	}
 	if stdout.String() != "reply\n" {
 		t.Fatalf("unexpected protocol output %q", stdout.String())
+	}
+}
+
+func TestHostedAgyExternalMCPExposesNoTools(t *testing.T) {
+	t.Setenv(acp.HostedProcessEnv, "1")
+	// No Desktop descriptor exists. The redundant launcher must answer locally.
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":"list","method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"pudding_session_call"}}`,
+	}, "\n")
+	var stdout bytes.Buffer
+	if err := runMCP([]string{"--home", t.TempDir()}, strings.NewReader(input), &stdout); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(&stdout)
+	var init struct {
+		ID     string
+		Result struct {
+			ProtocolVersion string
+			Capabilities    map[string]any
+		}
+	}
+	if err := dec.Decode(&init); err != nil || init.ID != "init" || init.Result.ProtocolVersion != "2025-06-18" || len(init.Result.Capabilities) != 0 {
+		t.Fatalf("inactive handshake: %+v, %v", init, err)
+	}
+	var list struct {
+		ID     string
+		Result struct{ Tools []any }
+	}
+	if err := dec.Decode(&list); err != nil || list.ID != "list" || list.Result.Tools == nil || len(list.Result.Tools) != 0 {
+		t.Fatalf("inactive tool list: %+v, %v", list, err)
+	}
+	var rejected struct {
+		ID    string
+		Error *acp.RPCError
+	}
+	if err := dec.Decode(&rejected); err != nil || rejected.ID != "call" || rejected.Error == nil || rejected.Error.Code != -32601 {
+		t.Fatalf("inactive tool call: %+v, %v", rejected, err)
 	}
 }

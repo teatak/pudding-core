@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"slices"
 	"testing"
 	"time"
 )
@@ -86,9 +87,34 @@ func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
 	}
 }
 
-type approvalReply struct{ bytes.Buffer }
+type rpcOutput struct{ bytes.Buffer }
 
-func (*approvalReply) Close() error { return nil }
+func (*rpcOutput) Close() error { return nil }
+
+func TestThreadEnablesHostDiscoveryAndExecution(t *testing.T) {
+	var out rpcOutput
+	c := Client{in: &out, messages: make(chan message, 1)}
+	c.messages <- message{ID: json.RawMessage("1"), Result: json.RawMessage(`{"thread":{"id":"thread-A"}}`)}
+	if _, err := c.Thread(t.Context(), "thread-A", t.TempDir(), "model", "http://127.0.0.1/local-agent-mcp"); err != nil {
+		t.Fatal(err)
+	}
+	var request struct {
+		Params struct {
+			Config map[string]map[string]struct {
+				EnabledTools []string `json:"enabled_tools"`
+			}
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &request); err != nil {
+		t.Fatal(err)
+	}
+	names := request.Params.Config["mcp_servers"][HostName].EnabledTools
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"discover_tools", "run_tool"}) {
+		t.Fatalf("enabled host tools = %v", names)
+	}
+}
+
 func TestNativeToolApprovalRouting(t *testing.T) {
 	for _, tc := range []struct {
 		thread, turn, method string
@@ -104,7 +130,7 @@ func TestNativeToolApprovalRouting(t *testing.T) {
 		if tc.cancelled {
 			cancel()
 		}
-		out := new(approvalReply)
+		out := new(rpcOutput)
 		c := Client{in: out}
 		params, _ := json.Marshal(Approval{ThreadID: tc.thread, TurnID: tc.turn, ItemID: "item-A", Command: "echo hello"})
 		asked := false

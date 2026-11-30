@@ -215,6 +215,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		if child.Provider != codexaccount.Provider || child.Model != "fixture-model" {
 			t.Fatalf("wrong model: %s/%s", child.Provider, child.Model)
 		}
+		initial, err := ms.ListTurnsPage(ctx, parent.ID, "", 4)
+		if err != nil || len(initial.Turns) != 1 || initial.Turns[0].Status != store.TurnCompleted {
+			t.Fatalf("child completion started another Antigravity turn: %+v %v", initial, err)
+		}
+		requestFrom(t, "desktop", http.MethodPost, "/sessions/"+parent.ID+"/submit", map[string]string{"clientMessageID": "review-results", "text": "Review the Codex result"}, http.StatusAccepted, nil)
+		eng.Wait()
 		page, err := ms.ListTurnsPage(ctx, child.ID, "", 3)
 		if err != nil || len(page.Turns) != 2 {
 			t.Fatalf("expected two turns in child: %+v, %v", page, err)
@@ -227,8 +233,8 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			}
 		}
 		parentPage, err := ms.ListTurnsPage(ctx, parent.ID, "", 4)
-		if err != nil || len(parentPage.Turns) != 2 {
-			t.Fatalf("expected automatic parent continuation: %+v %v", parentPage, err)
+		if err != nil || len(parentPage.Turns) != 2 || parentPage.Turns[1].ClientMessageID != "review-results" {
+			t.Fatalf("expected a user-initiated parent continuation: %+v %v", parentPage, err)
 		}
 		received := false
 		for _, msg := range parentPage.Turns[1].Messages {
@@ -314,6 +320,84 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		result, err = ms.GetConversationTurn(ctx, child.ID, retry.TurnID)
 		if err != nil || result.Status != store.TurnCompleted || result.RetryOfTurnID != failed.ID || !hasAnswer(result, "retried the original request on the resumed Codex thread") {
 			t.Fatalf("desktop retry did not resume the original child: %+v %v", result, err)
+		}
+	})
+	t.Run("Puddy opens with Codex and a desktop user switches an API child to Codex", func(t *testing.T) {
+		var opened store.AssistantSnapshot
+		requestFrom(t, "desktop", http.MethodPost, "/assistant/open", map[string]any{
+			"locale": "en", "appearance": store.AssistantAppearance{"version": 1},
+			"provider": codexaccount.Provider, "model": "fixture-model",
+		}, http.StatusOK, &opened)
+		if opened.Assistant == nil || opened.Assistant.SessionID == "" {
+			t.Fatal("Codex did not initialize Puddy's conversation")
+		}
+		const parentID, parentTurn, childID = "api-parent", "api-turn", "api-child"
+		if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "mock"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ms.CreateSession(ctx, &store.Session{ID: parentID, Provider: "mock", Model: "mock"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ms.BeginTurn(ctx, store.BeginTurnInput{SessionID: parentID, TurnID: parentTurn, ClientMessageID: "parent", UserMessageID: "parent-input", UserText: "delegate"}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ms.DispatchChild(ctx, store.DispatchChildInput{
+			ParentSessionID: parentID, ParentTurnID: parentTurn, CallID: "api",
+			Child: &store.Session{ID: childID, Provider: "mock", Model: "mock"},
+			Input: store.QueueInputInput{SessionID: childID, ClientMessageID: "dispatch_" + parentTurn + "_api", Provider: "mock", Model: "mock", Text: "first task"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.TryDrainQueued(childID)
+		eng.Wait()
+		initial, _, err := ms.LookupSubmission(ctx, childID, "dispatch_"+parentTurn+"_api")
+		if err != nil || initial == nil || initial.Status != store.TurnCompleted || initial.Provider != "mock" {
+			t.Fatalf("initial API task: %+v %v", initial, err)
+		}
+		requestFrom(t, "desktop", http.MethodPatch, "/sessions/"+childID, map[string]string{"provider": codexaccount.Provider, "model": "fixture-model"}, http.StatusOK, nil)
+		for _, id := range []string{opened.Assistant.SessionID, childID} {
+			for _, prompt := range []struct{ id, text, reply string }{
+				{"codex-start", "subsession first question", "first answer from Codex"},
+				{"codex-continue", "subsession follow-up", "second answer from resumed Codex"},
+			} {
+				requestFrom(t, "desktop", http.MethodPost, "/sessions/"+id+"/submit", map[string]string{"clientMessageID": prompt.id, "text": prompt.text}, http.StatusAccepted, nil)
+				eng.Wait()
+				turn, _, err := ms.LookupSubmission(ctx, id, prompt.id)
+				if err != nil || turn == nil || turn.Provider != codexaccount.Provider || turn.Status != store.TurnCompleted {
+					t.Fatalf("%s/%s: %+v %v", id, prompt.id, turn, err)
+				}
+				full, err := ms.GetConversationTurn(ctx, id, turn.ID)
+				if err != nil || !slices.ContainsFunc(full.Messages, func(m *store.Message) bool { return m.Role == store.RoleAssistant && m.Text == prompt.reply }) {
+					t.Fatalf("%s did not receive the Codex reply %q: %v", id, prompt.reply, err)
+				}
+			}
+			requestFrom(t, "remote", http.MethodPost, "/sessions/"+id+"/submit", map[string]string{"clientMessageID": "remote-codex", "text": "follow up"}, http.StatusForbidden, nil)
+		}
+	})
+	t.Run("user selects Antigravity for Puddy and an API-created child", func(t *testing.T) {
+		assistant, err := ms.OpenAssistant(ctx, "Puddy", "mock", "mock", store.AssistantAppearance{"version": 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ms.CreateSession(ctx, &store.Session{ID: "manual-agy-parent", Provider: "mock", Model: "mock"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ms.CreateChildSession(ctx, "manual-agy-parent", &store.Session{ID: "manual-agy-child", Provider: "mock", Model: "mock"}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{assistant.Assistant.SessionID, "manual-agy-child"} {
+			path := "/sessions/" + id
+			requestFrom(t, "desktop", http.MethodPatch, path, map[string]string{"provider": acp.Provider, "model": "flash"}, http.StatusOK, nil)
+			requestFrom(t, "desktop", http.MethodPost, path+"/submit", map[string]string{"clientMessageID": "manual", "text": "hello from user"}, http.StatusAccepted, nil)
+			eng.Wait()
+			page, err := ms.ListTurnsPage(ctx, id, "", 1)
+			if err != nil || len(page.Turns) != 1 || page.Turns[0].Provider != acp.Provider || page.Turns[0].Status != store.TurnCompleted ||
+				!slices.ContainsFunc(page.Turns[0].Messages, func(m *store.Message) bool {
+					return m.Role == store.RoleAssistant && strings.Contains(m.Text, "hello from user")
+				}) {
+				t.Fatalf("manual Antigravity conversation %s: %+v %v", id, page, err)
+			}
 		}
 	})
 	for _, source := range []string{"desktop", "remote"} {
@@ -604,8 +688,17 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if status, _ := call(testToken, "tools/list", map[string]any{}); status != 401 {
 		t.Fatal("general daemon token opened scoped host")
 	}
-	if status, out := call(secret, "tools/list", map[string]any{}); status != 200 || len(out["result"].(map[string]any)["tools"].([]any)) != 2 {
-		t.Fatal("host catalog")
+	status, catalog := call(secret, "tools/list", map[string]any{})
+	if status != http.StatusOK {
+		t.Fatalf("host catalog: %d", status)
+	}
+	var names []string
+	for _, def := range catalog["result"].(map[string]any)["tools"].([]any) {
+		names = append(names, def.(map[string]any)["name"].(string))
+	}
+	slices.Sort(names)
+	if !slices.Equal(names, []string{"discover_tools", "run_tool"}) {
+		t.Fatalf("host tools = %v", names)
 	}
 	// Wait for the user prompt to become active without sending a second prompt.
 	deadline := time.Now().Add(3 * time.Second)
@@ -622,8 +715,8 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	for _, params := range []any{
 		// Calling a known schema never requires a preliminary catalog call.
-		map[string]any{"name": "pudding_call", "arguments": map[string]any{"tool": "builtin_time_get_current", "arguments": map[string]string{"timezone": "UTC"}}},
-		map[string]any{"name": "pudding_tools", "arguments": map[string]any{"query": "builtin_time_get_current"}},
+		map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_time_get_current", "arguments": map[string]string{"timezone": "UTC"}}},
+		map[string]any{"name": "discover_tools", "arguments": map[string]any{"query": "builtin_time_get_current"}},
 	} {
 		status, out := call(secret, "tools/call", params)
 		result, ok := out["result"].(map[string]any)
@@ -649,13 +742,13 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		return text.String()
 	}
 	business := func(name string, args any) string {
-		return hostText("pudding_call", map[string]any{"tool": name, "arguments": args})
+		return hostText("run_tool", map[string]any{"tool": name, "arguments": args})
 	}
 	// Agents naturally search for "file read" before knowing builtin_file_read.
 	// All words must match, while an exact name still selects only that tool.
 	for _, query := range []string{"file read", "BuIlTiN_fIlE_rEaD", "file no-such-operation"} {
 		var catalog struct{ Matches []debugMCPTool }
-		if err := json.Unmarshal([]byte(hostText("pudding_tools", map[string]string{"query": query})), &catalog); err != nil {
+		if err := json.Unmarshal([]byte(hostText("discover_tools", map[string]string{"query": query})), &catalog); err != nil {
 			t.Fatal(err)
 		}
 		if query == "file no-such-operation" {
@@ -672,10 +765,10 @@ func TestLocalAgentHostMCP(t *testing.T) {
 			t.Fatalf("query %q did not return the required schema: %+v", query, catalog.Matches)
 		}
 	}
-	if text := hostText("pudding_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "host-refresh") {
+	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "host-refresh") {
 		t.Fatalf("initial rules or skill catalog missing: %s", text)
 	}
-	batchText := hostText("pudding_tools", map[string]any{"queries": []string{tool.FileRead, tool.FileSlice, tool.FileRead}})
+	batchText := hostText("discover_tools", map[string]any{"queries": []string{tool.FileRead, tool.FileSlice, tool.FileRead}})
 	var batchCatalog struct {
 		Matches             []debugMCPTool `json:"matches"`
 		ProjectInstructions *string        `json:"projectInstructions"`
@@ -700,7 +793,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	for i := range tooManyQueries {
 		tooManyQueries[i] = tool.FileRead
 	}
-	if status, out := call(secret, "tools/call", map[string]any{"name": "pudding_tools", "arguments": map[string]any{"queries": tooManyQueries}}); status != 200 || out["result"].(map[string]any)["isError"] != true {
+	if status, out := call(secret, "tools/call", map[string]any{"name": "discover_tools", "arguments": map[string]any{"queries": tooManyQueries}}); status != 200 || out["result"].(map[string]any)["isError"] != true {
 		t.Fatalf("expected >16 queries rejected: %d %+v", status, out)
 	} else if content, _ := json.Marshal(out["result"].(map[string]any)["content"]); !strings.Contains(string(content), "16") {
 		t.Fatalf("expected max queries error detail: %s", content)
@@ -714,17 +807,17 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	for _, text := range []string{
 		business(tool.FileList, map[string]string{"scope": "project", "path": "."}),
-		hostText("pudding_tools", map[string]any{"query": tool.FileRead}),
+		hostText("discover_tools", map[string]any{"query": tool.FileRead}),
 	} {
 		if strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "projectInstructions") || strings.Contains(text, "HOST_SKILL_V2") {
 			t.Fatalf("unchanged instructions repeated: %s", text)
 		}
 	}
-	if text := hostText("pudding_tools", map[string]any{}); strings.Contains(text, "HOST_RULE_V1") || strings.Contains(text, "HOST_SKILL_V1") || !strings.Contains(text, "HOST_RULE_V2") || strings.Count(text, "HOST_SKILL_V2") != 1 {
+	if text := hostText("discover_tools", map[string]any{}); strings.Contains(text, "HOST_RULE_V1") || strings.Contains(text, "HOST_SKILL_V1") || !strings.Contains(text, "HOST_RULE_V2") || strings.Count(text, "HOST_SKILL_V2") != 1 {
 		t.Fatalf("unfiltered catalog must keep returning latest rules: %s", text)
 	}
 	query := map[string]string{"query": tool.SkillValidate}
-	if text := hostText("pudding_tools", query); strings.Contains(text, `"name":"builtin_skill_validate"`) {
+	if text := hostText("discover_tools", query); strings.Contains(text, `"name":"builtin_skill_validate"`) {
 		t.Fatalf("unloaded plugin tool visible: %s", text)
 	}
 	loadArgs := map[string]string{"plugin_id": plugin.BuiltinSkillAuthoringID}
@@ -732,7 +825,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if err := json.Unmarshal([]byte(business(tool.PluginLoad, loadArgs)), &loaded); err != nil || loaded.Content == "" {
 		t.Fatalf("first load missing plugin document: %v", err)
 	}
-	for _, text := range []string{business(tool.PluginLoad, loadArgs), hostText("pudding_tools", query)} {
+	for _, text := range []string{business(tool.PluginLoad, loadArgs), hostText("discover_tools", query)} {
 		if strings.Contains(text, `"content":`) {
 			t.Fatalf("unchanged plugin document repeated: %s", text)
 		}
@@ -741,20 +834,27 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		var catalog struct {
 			Instructions map[string]struct{ Content string }
 		}
-		if err := json.Unmarshal([]byte(hostText("pudding_tools", map[string]any{})), &catalog); err != nil {
+		if err := json.Unmarshal([]byte(hostText("discover_tools", map[string]any{})), &catalog); err != nil {
 			t.Fatal(err)
 		}
 		if catalog.Instructions[tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID].Content != loaded.Content {
 			t.Fatal("unfiltered catalog did not restore the complete loaded plugin document")
 		}
 	}
-	if text := hostText("pudding_tools", query); !strings.Contains(text, `"name":"builtin_skill_validate"`) || !strings.Contains(text, "inputSchema") {
+	if text := hostText("discover_tools", query); !strings.Contains(text, `"name":"builtin_skill_validate"`) || !strings.Contains(text, "inputSchema") {
 		t.Fatalf("loaded plugin tool unavailable: %s", text)
+	}
+	for _, name := range []string{"pudding_session_tools", "pudding_session_call"} {
+		_, out := call(secret, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
+		result := out["result"].(map[string]any)
+		if result["isError"] != true || !strings.Contains(fmt.Sprint(result["content"]), "unknown tool") {
+			t.Fatalf("external tool %s on host: %+v", name, result)
+		}
 	}
 	// Verify strict schema separation and rejection of mixed/unknown fields.
 	for i, invalid := range []any{
-		map[string]any{"name": "pudding_tools", "arguments": map[string]any{"tool": "builtin_time_get_current"}},
-		map[string]any{"name": "pudding_call", "arguments": map[string]any{"tool": "builtin_time_get_current", "arguments": map[string]string{"timezone": "UTC"}, "query": "extra"}},
+		map[string]any{"name": "discover_tools", "arguments": map[string]any{"tool": "builtin_time_get_current"}},
+		map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_time_get_current", "arguments": map[string]string{"timezone": "UTC"}, "query": "extra"}},
 	} {
 		status, out := call(secret, "tools/call", invalid)
 		result, ok := out["result"].(map[string]any)
@@ -771,7 +871,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.Wait()
-	_, out := call(secret, "tools/call", map[string]any{"name": "pudding_call", "arguments": map[string]any{"tool": "builtin_time_get_current", "arguments": map[string]string{"timezone": "UTC"}}})
+	_, out := call(secret, "tools/call", map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_time_get_current", "arguments": map[string]string{"timezone": "UTC"}}})
 	if out["result"].(map[string]any)["isError"] != true {
 		t.Fatal("idle host executed a call")
 	}
@@ -790,7 +890,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if text := hostText("pudding_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_SKILL_V3") || strings.Contains(text, "HOST_SKILL_V2") {
+	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_SKILL_V3") || strings.Contains(text, "HOST_SKILL_V2") {
 		t.Fatalf("next turn did not refresh selected instructions: %s", text)
 	}
 	if err := eng.Cancel("host"); err != nil {

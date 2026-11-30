@@ -9,6 +9,22 @@ import (
 // not unrelated aliases or the ASR/TTS families.
 var mimoReasoningModel = regexp.MustCompile(`(?i)^(?:xiaomi/|xiaomimimo/)?mimo-v[0-9]+(?:\.[0-9]+)*(?:-(?:flash|pro)(?:-ultraspeed)?)?$`)
 
+func normalizeGeminiModelID(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "models/")
+	m = strings.TrimPrefix(m, "google/")
+	return m
+}
+
+func geminiSupportsXHigh(model string) bool {
+	switch normalizeGeminiModelID(model) {
+	case "gemini-4-neon", "gemini-4-hydrogen":
+		return true
+	default:
+		return false
+	}
+}
+
 // WireReasoningEffort translates the five product choices only when building a
 // provider request. Keep session preferences and model configuration unchanged.
 // Missing levels map to the next supported level above them, capped at the
@@ -17,8 +33,15 @@ var mimoReasoningModel = regexp.MustCompile(`(?i)^(?:xiaomi/|xiaomimimo/)?mimo-v
 // do not determine capabilities. Mimo family verified 2026-09-22.
 func WireReasoningEffort(protocol, model, effort string) string {
 	if protocol == "google" {
-		// https://ai.google.dev/gemini-api/docs/generate-content/thinking
-		switch strings.ToLower(strings.TrimSpace(effort)) {
+		// https://ai.google.dev/gemini-api/docs/thinking
+		normalized := strings.ToLower(strings.TrimSpace(effort))
+		if geminiSupportsXHigh(model) {
+			if normalized == "max" {
+				return "xhigh"
+			}
+			return effort
+		}
+		switch normalized {
 		case "xhigh", "max":
 			return "high"
 		}
@@ -29,15 +52,25 @@ func WireReasoningEffort(protocol, model, effort string) string {
 	if mimoReasoningModel.MatchString(model) && (effort == "xhigh" || effort == "max") {
 		return "high"
 	}
-	switch model {
+	switch normalizeGeminiModelID(model) {
 	// Gemini also accepts reasoning_effort through OpenAI-compatible endpoints.
 	// https://ai.google.dev/gemini-api/docs/openai#thinking
-	case "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview",
-		"gemini-3-flash-preview", "gemini-3.1-flash-lite-preview",
+	case "gemini-4-neon", "gemini-4-hydrogen":
+		if effort == "max" {
+			return "xhigh"
+		}
+		return effort
+	case "gemini-4-carbon", "gemini-4-argon",
+		"gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
+		"gemini-3.1-pro-preview", "gemini-3-flash-preview",
+		"gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite",
 		"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite":
 		if effort == "xhigh" || effort == "max" {
 			return "high"
 		}
+		return effort
+	}
+	switch model {
 	// https://platform.kimi.com/docs/guide/kimi-k3-quickstart
 	// https://github.com/zai-org/GLM-5/blob/main/README_zh.md#注意事项
 	case "kimi-k3", "glm-5.3", "glm-5.3-flash":

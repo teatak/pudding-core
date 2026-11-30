@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
@@ -212,6 +213,11 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 			child.ReasoningModelKey, child.ReasoningEffort = "", ""
 		}
 		child.Provider, child.Model = args.Provider, args.Model
+	} else if child.Provider == acp.Provider {
+		if err := e.useDefaultAPIForDelegation(ctx, child); err != nil {
+			e.collaborationMu.Unlock()
+			return nil, err
+		}
 	}
 	// Capability grants scoped only to this parent turn do not transfer.
 	for _, id := range parent.LoadedPluginIDs {
@@ -375,7 +381,7 @@ func (e *Engine) wakeForChildResults(parentID string) {
 		ctx = WithRequestSource(ctx, childOrigin(cfg))
 	}
 	_, err = e.Submit(ctx, SubmitInput{collaborationWake: origin, SessionID: parentID, ClientMessageID: "collaboration_wake_" + childTurnID + "_", Kind: "system", Text: "Child conversations have updated results. Review the latest canonical child results and continue the user's task. Do not repeat completed actions."})
-	if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) {
+	if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errAntigravityInteractiveOnly) {
 		slog.Warn("wake parent for child results", "sessionID", parentID, "err", err)
 	}
 }

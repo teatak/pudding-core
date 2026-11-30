@@ -94,7 +94,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return fail(err)
 	}
 	cancel()
-	partsIn, err := e.localTurnInput(ctx, id, turnID)
+	partsIn, err := e.localTurnInput(ctx, id, turnID, state.LastTurnID == "")
 	if err != nil {
 		return fail(err)
 	}

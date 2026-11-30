@@ -86,6 +86,95 @@ func TestLocalAgentAttachmentInputs(t *testing.T) {
 	}
 }
 
+func TestLocalAgentPuddyContext(t *testing.T) {
+	ctx := context.Background()
+	eng, db, _ := newCollaborationEngine(t, mock.New())
+	p, err := db.OpenAssistant(ctx, "小布", acp.Provider, "fixture", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := p.Assistant.SessionID
+	if _, err := db.SaveAssistant(ctx, store.SaveAssistantInput{ExpectedRevision: &p.Assistant.Revision, Name: "小星", UserName: "杨同学", Appearance: p.Assistant.Appearance, CommunicationPreference: "先给结论"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateChildSession(ctx, sid, &store.Session{ID: "child", Provider: acp.Provider, Model: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	const question = "杭州周末可以做些什么？"
+	for _, test := range []struct{ name, id string }{{"Puddy", sid}, {"child", "child"}, {"ordinary", "root"}} {
+		t.Run(test.name, func(t *testing.T) {
+			turnID := test.id + "-turn"
+			if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: test.id, TurnID: turnID, ClientMessageID: test.id + "-client", UserMessageID: test.id + "-msg", UserText: question}); err != nil {
+				t.Fatal(err)
+			}
+			if test.id == sid {
+				for _, fact := range []string{"用户居住在杭州", "用户喜欢咖啡"} {
+					if _, err := db.SaveAssistantMemory(ctx, sid, store.AssistantMemoryWrite{Content: fact, SourceTurnID: turnID}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			input, err := eng.localTurnInput(ctx, test.id, turnID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agy, err := eng.localPrompt(test.id, input, &store.LocalAgentState{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			codex, err := eng.codexInput(test.id, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var agyText, codexText []string
+			for _, b := range agy {
+				agyText = append(agyText, b.Text)
+			}
+			for _, b := range codex {
+				codexText = append(codexText, b.Text)
+			}
+			for name, blocks := range map[string][]string{"agy": agyText, "codex": codexText} {
+				wire := strings.Join(blocks, "\n")
+				if !strings.HasSuffix(wire, question) || strings.Contains(wire, "用户喜欢咖啡") {
+					t.Errorf("%s lost the current request or included an unrelated memory", name)
+				}
+				for _, marker := range []string{"小星", "杨同学", "先给结论", "用户居住在杭州", tool.AssistantTaskDispatch} {
+					if strings.Contains(wire, marker) != (test.id == sid) {
+						t.Errorf("%s: incorrect scope for %q", name, marker)
+					}
+				}
+			}
+			turn, err := db.GetConversationTurn(ctx, test.id, turnID)
+			if err != nil || len(turn.Messages) != 1 || store.TextFromParts(turn.Messages[0].Parts) != question {
+				t.Fatalf("stored user message changed: %+v, %v", turn, err)
+			}
+		})
+	}
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: sid + "-turn", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	p, err = db.GetAssistant(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SaveAssistant(ctx, store.SaveAssistantInput{ExpectedRevision: &p.Assistant.Revision, Name: "小月", Appearance: p.Assistant.Appearance}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "resume", ClientMessageID: "again", UserMessageID: "q", UserText: "咖啡"}); err != nil {
+		t.Fatal(err)
+	}
+	input, err := eng.localTurnInput(ctx, sid, "resume", false)
+	got := store.TextFromParts(input)
+	if err != nil || !strings.Contains(got, "小月") || !strings.Contains(got, "用户喜欢咖啡") {
+		t.Fatalf("resumed Puddy lost its current profile or memory: %v", err)
+	}
+	for _, stale := range []string{"小星", "杨同学", "先给结论", "用户居住在杭州", tool.AssistantTaskDispatch} {
+		if strings.Contains(got, stale) {
+			t.Errorf("resumed Puddy repeated %q", stale)
+		}
+	}
+}
+
 func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
 	ctx := context.Background()
 	eng, st, _ := newCollaborationEngine(t, mock.New())
@@ -112,7 +201,7 @@ func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
 		}
 		previous = attempt
 	}
-	input, err := eng.localTurnInput(ctx, "root", "second retry")
+	input, err := eng.localTurnInput(ctx, "root", "second retry", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,17 +916,18 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 	defer cancel()
 	host := &localAgentHost{sessionID: "session", name: "pudding_host_current", turn: &LocalHostTurn{TurnID: "turn", Context: ctx}}
 	e := &Engine{localHosts: map[string]*localAgentHost{"owned": host}}
-	permission := acp.Permission{ToolCall: acp.Update{Name: "mcp_pudding_host_current_pudding_call"}, Options: []acp.PermissionOption{{ID: "one", Kind: "allow_once"}, {ID: "forever", Kind: "allow_always"}}}
+	permission := acp.Permission{ToolCall: acp.Update{Name: "mcp_pudding_host_current_run_tool"}, Options: []acp.PermissionOption{{ID: "one", Kind: "allow_once"}, {ID: "forever", Kind: "allow_always"}}}
 	for _, tc := range []struct {
 		name, sid, tid, secret, tool string
 		want                         bool
 	}{
 		{"current gateway", "session", "turn", "owned", permission.ToolCall.Name, true},
-		{"catalog", "session", "turn", "owned", "mcp_pudding_host_current_pudding_tools", true},
+		{"catalog", "session", "turn", "owned", "mcp_pudding_host_current_discover_tools", true},
 		{"other session", "other", "turn", "owned", permission.ToolCall.Name, false},
 		{"previous turn", "session", "old", "owned", permission.ToolCall.Name, false},
 		{"revoked connection", "session", "turn", "revoked", permission.ToolCall.Name, false},
-		{"previous server", "session", "turn", "owned", "mcp_pudding_host_old_pudding_call", false},
+		{"previous server", "session", "turn", "owned", "mcp_pudding_host_old_run_tool", false},
+		{"external session gateway", "session", "turn", "owned", "mcp_pudding_pudding_session_call", false},
 		{"other tool", "session", "turn", "owned", "mcp_pudding_host_current_shell", false},
 		{"native title looks like host", "session", "turn", "owned", "run_command", false},
 		{"empty name", "session", "turn", "owned", "", false},

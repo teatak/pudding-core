@@ -34,7 +34,7 @@ func (t *codexToolTurn) update(item codexruntime.Item, raw json.RawMessage, comp
 		name = "codex.fileChange"
 		args = mustJSON(map[string]any{"changes": item.Changes})
 	case "mcpToolCall":
-		if item.Server == codexruntime.HostName && (item.Tool == "pudding_call" || item.Tool == "pudding_tools") {
+		if item.Server == codexruntime.HostName && (item.Tool == "run_tool" || item.Tool == "discover_tools") {
 			name = "codex." + item.Tool
 		} else {
 			name = "codex.mcpToolCall"

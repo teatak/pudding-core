@@ -183,6 +183,9 @@ func (e *Engine) CheckLocalAgentConversation(ctx context.Context, sessionID stri
 // an API provider request: failures must not turn a sent message back into a draft.
 func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel, parentID string) (*SubmitResult, error) {
 	if strings.TrimSpace(in.Kind) == "system" && in.retryOfTurnID == "" {
+		if resolved.providerName == acp.Provider {
+			return nil, errAntigravityInteractiveOnly
+		}
 		if in.collaborationWake == nil || in.collaborationWake.Provider != resolved.providerName {
 			return nil, ErrLocalAgentDesktop
 		}
@@ -202,12 +205,14 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 		if !IsDesktopRequest(ctx) {
 			return nil, ErrLocalAgentDesktop
 		}
-		original, err := e.dispatchedLocalAgent(ctx, sess.ID, resolved)
-		if err != nil {
-			return nil, err
-		}
-		if original == nil || !isInteractiveAgentSource(original.Source) {
-			return nil, ErrLocalAgentDesktop
+		if resolved.providerName == codexaccount.Provider {
+			registered, err := e.checkCodexChildDispatch(ctx, sess.ID, resolved.localAccountID)
+			if err != nil {
+				return nil, err
+			}
+			if !registered {
+				return nil, ErrLocalAgentDesktop
+			}
 		}
 		ownerID = parentID
 	}
@@ -495,14 +500,18 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 	return []acp.Content{{Type: "text", Text: history.String()}}, nil
 }
 
-func (e *Engine) localTurnInput(ctx context.Context, id, turnID string) ([]store.ContentPart, error) {
+func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newContext bool) ([]store.ContentPart, error) {
 	if _, err := e.store.CollectChildResultsForTurn(ctx, id, turnID); err != nil {
+		return nil, err
+	}
+	if _, err := e.store.CollectAssistantTaskResultsForTurn(ctx, id, turnID); err != nil {
 		return nil, err
 	}
 	turn, err := e.store.GetConversationTurn(ctx, id, turnID)
 	if err != nil {
 		return nil, err
 	}
+	contextMessages := turn.Messages
 	var original []store.ContentPart
 	if turn.RetryOfTurnID != "" {
 		// A retry can only target the preceding failed turn. A page includes
@@ -512,15 +521,25 @@ func (e *Engine) localTurnInput(ctx context.Context, id, turnID string) ([]store
 			return nil, err
 		}
 		original = store.TextPart("Original request for this retry (inspect saved results before repeating actions):")
+		var previousMessages []*store.Message
 		for _, attempt := range previous.Turns {
+			previousMessages = append(previousMessages, attempt.Messages...)
 			for _, message := range attempt.Messages {
 				if (message.Role == store.RoleUser || message.Role == store.RoleSystem) && !localRetryInstruction(attempt, message) {
 					original = append(original, message.Parts...)
 				}
 			}
 		}
+		contextMessages = append(previousMessages, turn.Messages...)
+	}
+	segments, err := e.builder.LocalAssistantContext(ctx, id, contextMessages, newContext)
+	if err != nil {
+		return nil, err
 	}
 	var input []store.ContentPart
+	for _, segment := range segments {
+		input = append(input, store.TextPart(segment.Content)...)
+	}
 	for _, message := range turn.Messages {
 		if message.Role == store.RoleUser || message.Role == store.RoleSystem {
 			input = append(input, message.Parts...)
@@ -553,7 +572,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return failed(err)
 	}
-	input, err := e.localTurnInput(ctx, id, turnID)
+	input, err := e.localTurnInput(ctx, id, turnID, r.state.LastTurnID == "")
 	if err != nil {
 		return failed(err)
 	}

@@ -15,6 +15,42 @@ import (
 	"sync"
 )
 
+// ServeInactiveExternalMCP completes the handshake when agy starts a user's
+// configured Pudding launcher alongside our injected host. No Desktop connection
+// or external tools are needed. Keep stdio open until agy closes it.
+func ServeInactiveExternalMCP(stdin io.Reader, stdout io.Writer) error {
+	scanner := bufio.NewScanner(stdin)
+	scanner.Buffer(make([]byte, 64*1024), 16<<20)
+	encoder := json.NewEncoder(stdout)
+	for scanner.Scan() {
+		var req message
+		reply := message{JSONRPC: "2.0"}
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			reply.ID = json.RawMessage("null")
+			reply.Error = &RPCError{Code: -32700, Message: "invalid JSON"}
+		} else {
+			if len(req.ID) == 0 {
+				continue
+			}
+			reply.ID = req.ID
+			switch req.Method {
+			case "initialize":
+				reply.Result = json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"pudding","version":"1"}}`)
+			case "ping":
+				reply.Result = json.RawMessage(`{}`)
+			case "tools/list":
+				reply.Result = json.RawMessage(`{"tools":[]}`)
+			default:
+				reply.Error = &RPCError{Code: -32601, Message: "The external Pudding connection is inactive in this hosted conversation."}
+			}
+		}
+		if err := encoder.Encode(reply); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
 // ForwardHostMCP is the installed binary's stdio transport. It never reads the
 // desktop descriptor or daemon token, and cancellation closes its HTTP request.
 func ForwardHostMCP(endpoint, secret string, stdin io.Reader, stdout io.Writer) error {

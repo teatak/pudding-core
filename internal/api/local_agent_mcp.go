@@ -12,8 +12,8 @@ import (
 )
 
 var localHostTools = []debugMCPTool{
-	{Name: "pudding_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction. Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16}},"additionalProperties":false}`)},
-	{Name: "pudding_call", Description: "Execute a Pudding tool in the current conversation and user turn. Use the exact tool name and arguments from pudding_tools. No bindingID or turnID is needed. All operations inherit the conversation's permissions. Read updated projectInstructions and instructions in results.", InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
+	{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction. Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16}},"additionalProperties":false}`)},
+	{Name: "run_tool", Description: "Execute a Pudding tool in the current conversation and user turn. Use the exact tool name and arguments from discover_tools. No bindingID or turnID is needed. All operations inherit the conversation's permissions. Read updated projectInstructions and instructions in results.", InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
 }
 
 func (s *Server) serveLocalAgentMCP(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +44,7 @@ func (s *Server) serveLocalAgentMCP(w http.ResponseWriter, r *http.Request) {
 	var result any
 	switch request.Method {
 	case "initialize":
-		result = map[string]any{"protocolVersion": debugMCPProtocolVersion, "serverInfo": map[string]string{"name": "pudding", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": "Pudding supplies new or changed instructions; call pudding_tools without arguments to recover all active instructions after compaction. Discover tools and missing schemas with pudding_tools only when needed; reuse known schemas and execute with pudding_call. No per-turn catalog call is required. The host owns the conversation and Turn. Do not connect or begin/end turns."}
+		result = map[string]any{"protocolVersion": debugMCPProtocolVersion, "serverInfo": map[string]string{"name": "pudding", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": "Pudding supplies new or changed instructions; call discover_tools without arguments to recover all active instructions after compaction. Discover tools and missing schemas with discover_tools only when needed; reuse known schemas and execute with run_tool. No per-turn catalog call is required. The host owns the conversation and Turn. Do not connect or begin/end turns."}
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
@@ -75,7 +75,7 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		args = json.RawMessage(`{}`)
 	}
 	if !debugMCPObject(args) {
-		return nil, errors.New(`arguments must be an object. Example: pudding_tools({"query":"builtin_file_read"}) or pudding_call({"tool":"builtin_file_read","arguments":{"path":"README.md"}})`)
+		return nil, errors.New(`arguments must be an object. Example: discover_tools({"query":"builtin_file_read"}) or run_tool({"tool":"builtin_file_read","arguments":{"path":"README.md"}})`)
 	}
 	var (
 		queries  []string
@@ -83,7 +83,7 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		toolArgs json.RawMessage
 	)
 	switch name {
-	case "pudding_tools":
+	case "discover_tools":
 		var in struct {
 			Query   string   `json:"query"`
 			Queries []string `json:"queries"`
@@ -91,13 +91,13 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		decode := json.NewDecoder(bytes.NewReader(args))
 		decode.DisallowUnknownFields()
 		if err := decode.Decode(&in); err != nil {
-			return nil, fmt.Errorf("invalid arguments for pudding_tools: %w. Allowed properties: query (optional string), queries (optional array of strings). Example: pudding_tools({\"query\":\"builtin_file_read\"})", err)
+			return nil, fmt.Errorf("invalid arguments for discover_tools: %w. Allowed properties: query (optional string), queries (optional array of strings). Example: discover_tools({\"query\":\"builtin_file_read\"})", err)
 		}
 		if len(in.Queries) > maxAgentCatalogQueries {
-			return nil, fmt.Errorf("invalid arguments for pudding_tools: queries accepts at most %d items", maxAgentCatalogQueries)
+			return nil, fmt.Errorf("invalid arguments for discover_tools: queries accepts at most %d items", maxAgentCatalogQueries)
 		}
 		queries = normalizeCatalogQueries(in.Query, in.Queries)
-	case "pudding_call":
+	case "run_tool":
 		var in struct {
 			Tool      string          `json:"tool"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -105,15 +105,15 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		decode := json.NewDecoder(bytes.NewReader(args))
 		decode.DisallowUnknownFields()
 		if err := decode.Decode(&in); err != nil {
-			return nil, fmt.Errorf("invalid arguments for pudding_call: %w. Required properties: tool (string), arguments (object). Example: pudding_call({\"tool\":\"builtin_file_read\",\"arguments\":{\"path\":\"README.md\"}})", err)
+			return nil, fmt.Errorf("invalid arguments for run_tool: %w. Required properties: tool (string), arguments (object). Example: run_tool({\"tool\":\"builtin_file_read\",\"arguments\":{\"path\":\"README.md\"}})", err)
 		}
 		if in.Tool == "" || !debugMCPObject(in.Arguments) {
-			return nil, errors.New(`tool must be a nonempty name and arguments an object. Example: {"tool":"builtin_file_read","arguments":{"path":"README.md"}}. Query pudding_tools for the tool's exact schema.`)
+			return nil, errors.New(`tool must be a nonempty name and arguments an object. Example: {"tool":"builtin_file_read","arguments":{"path":"README.md"}}. Query discover_tools for the tool's exact schema.`)
 		}
 		toolName = in.Tool
 		toolArgs = in.Arguments
 	default:
-		return nil, fmt.Errorf("unknown tool %q; use pudding_tools or pudding_call", name)
+		return nil, fmt.Errorf("unknown tool %q; use discover_tools or run_tool", name)
 	}
 	turn, release, err := s.engine.AcquireLocalHost(secret)
 	if err != nil {
@@ -128,7 +128,7 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 	if err != nil {
 		return nil, err
 	}
-	if name == "pudding_tools" {
+	if name == "discover_tools" {
 		catalog, err := s.sessionToolCatalog(callCtx, sess, turn.TurnID, s.engine.LocalHostMode(turn, sess.ActiveMode), queries, false)
 		if err != nil {
 			return nil, err

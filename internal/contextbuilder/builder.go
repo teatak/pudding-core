@@ -155,6 +155,60 @@ func (b *Builder) buildMessages(ctx context.Context, sess *store.Session, provid
 	return b.buildMessagesWithCooling(ctx, sess, providerName, model, mode, allowedTools, msgs, cooling, configs...)
 }
 
+// LocalAssistantContext supplies private profile data only for the bound Puddy
+// conversation. Resumed agent threads already have the detailed tool guide.
+func (b *Builder) LocalAssistantContext(ctx context.Context, sessionID string, msgs []*store.Message, newContext bool) ([]prompt.Segment, error) {
+	personal, err := b.store.IsAssistantConversation(ctx, sessionID)
+	if err != nil || !personal {
+		return nil, err
+	}
+	sess, err := b.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return b.assistantContext(ctx, sess, msgs, newContext)
+}
+
+func (b *Builder) assistantContext(ctx context.Context, sess *store.Session, msgs []*store.Message, includeToolGuide bool) ([]prompt.Segment, error) {
+	profile, err := b.store.GetAssistant(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load assistant profile: %w", err)
+	}
+	if profile.Assistant == nil || profile.Assistant.SessionID != sess.ID {
+		return nil, nil
+	}
+
+	segments := []prompt.Segment{prompt.PersonalAssistant(profile, includeToolGuide)}
+	var query string
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == store.RoleUser {
+			query = store.TextFromParts(msgs[i].Parts)
+			break
+		}
+	}
+	if text := []rune(query); len(text) > 4000 {
+		query = string(text[:4000])
+	}
+	if strings.TrimSpace(query) == "" {
+		return segments, nil
+	}
+	memories, err := b.store.SearchAssistantMemories(ctx, sess.ID, store.AssistantMemoryQuery{Query: query, Limit: 8})
+	if err != nil {
+		return nil, fmt.Errorf("retrieve assistant memories: %w", err)
+	}
+	if sess.ProjectID != "" {
+		projectMemories, err := b.store.SearchAssistantMemories(ctx, sess.ID, store.AssistantMemoryQuery{Query: query, ProjectID: sess.ProjectID, Limit: 8})
+		if err != nil {
+			return nil, fmt.Errorf("retrieve project memories: %w", err)
+		}
+		memories = append(projectMemories, memories...)
+	}
+	if segment := prompt.RelevantAssistantMemories(memories); segment.Content != "" {
+		segments = append(segments, segment)
+	}
+	return segments, nil
+}
+
 func (b *Builder) buildMessagesWithCooling(ctx context.Context, sess *store.Session, providerName, model, mode string, allowedTools map[string]struct{}, msgs []*store.Message, cooling store.ContextCooling, configs ...provider.ModelConfig) (provider.Request, error) {
 	sessionID := sess.ID
 	// Reset is a hard task-context boundary, unlike compaction. Filter both the
@@ -182,41 +236,13 @@ func (b *Builder) buildMessagesWithCooling(ctx context.Context, sess *store.Sess
 	if err != nil {
 		return provider.Request{}, err
 	}
-	profile, err := b.store.GetAssistant(ctx)
+	segments, err := b.assistantContext(ctx, sess, msgs, true)
 	if err != nil {
-		return provider.Request{}, fmt.Errorf("load assistant profile: %w", err)
+		return provider.Request{}, err
 	}
-	if profile.Assistant != nil && profile.Assistant.SessionID == sessionID {
-		segment := prompt.PersonalAssistant(profile)
+	for _, segment := range segments {
 		system.Segments = append(system.Segments, segment)
 		system.SystemInstruction = appendInstruction(system.SystemInstruction, segment.Content)
-		var query string
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == store.RoleUser {
-				query = store.TextFromParts(msgs[i].Parts)
-				break
-			}
-		}
-		if text := []rune(query); len(text) > 4000 {
-			query = string(text[:4000])
-		}
-		if strings.TrimSpace(query) != "" {
-			memories, err := b.store.SearchAssistantMemories(ctx, sessionID, store.AssistantMemoryQuery{Query: query, Limit: 8})
-			if err != nil {
-				return provider.Request{}, fmt.Errorf("retrieve assistant memories: %w", err)
-			}
-			if sess.ProjectID != "" {
-				projectMemories, err := b.store.SearchAssistantMemories(ctx, sessionID, store.AssistantMemoryQuery{Query: query, ProjectID: sess.ProjectID, Limit: 8})
-				if err != nil {
-					return provider.Request{}, fmt.Errorf("retrieve project memories: %w", err)
-				}
-				memories = append(projectMemories, memories...)
-			}
-			if memorySegment := prompt.RelevantAssistantMemories(memories); memorySegment.Content != "" {
-				system.Segments = append(system.Segments, memorySegment)
-				system.SystemInstruction = appendInstruction(system.SystemInstruction, memorySegment.Content)
-			}
-		}
 	}
 	if currentMode == store.ModeCode && !b.deferProjectContext {
 		workspace, err := sessionworkspace.Resolve(ctx, b.store, b.attachmentHome, sessionID, sessionworkspace.ScratchDisabled)

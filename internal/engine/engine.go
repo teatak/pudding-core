@@ -1530,6 +1530,16 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 		return
 	}
 
+	if res.Input.Provider == acp.Provider {
+		delegated, err := e.store.IsDelegatedInput(turnCtx, sessionID, res.Input.ClientMessageID)
+		if delegated {
+			err = errAntigravityInteractiveOnly
+		}
+		if err != nil {
+			e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, err.Error(), nil)
+			return
+		}
+	}
 	var cfg provider.ModelConfig
 	if len(res.Input.ModelConfig) > 0 {
 		if err := json.Unmarshal(res.Input.ModelConfig, &cfg); err != nil {

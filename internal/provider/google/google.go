@@ -259,7 +259,7 @@ func usesGemini3ThinkingLevel(model string) bool {
 	case "gemini-flash-latest", "gemini-pro-latest", "gemini-flash-lite-latest":
 		return true
 	default:
-		return strings.HasPrefix(m, "gemini-3")
+		return strings.HasPrefix(m, "gemini-3") || strings.HasPrefix(m, "gemini-4")
 	}
 }
 
@@ -273,6 +273,8 @@ func parseThinkingLevel(level string) string {
 		return "MEDIUM"
 	case "high":
 		return "HIGH"
+	case "xhigh":
+		return "XHIGH"
 	default:
 		return ""
 	}

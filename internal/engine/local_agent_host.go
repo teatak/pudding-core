@@ -72,9 +72,9 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	return fmt.Sprintf("You are running inside Pudding. The %s MCP server provides this conversation's tools, including access to its attachments, plugins, and widgets. "+
 		"For a requested tool test, report the specified tool's actual result or unavailability. Honor a denied operation across tools. "+
 		"Current projectInstructions are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
-		"Do not call tools for greetings or other requests that need no tools. Use pudding_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call pudding_tools with no query after context compaction to recover the catalog and latest rules. "+
-		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call pudding_call directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
-		"Other configured MCP servers may expose older Pudding tools requiring binding IDs; do not use them for this conversation.\n\nCurrent Pudding context:\n%s", hostName, current), nil
+		"Do not call tools for greetings or other requests that need no tools. Use discover_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
+		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call run_tool directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
+		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server.\n\nCurrent Pudding context:\n%s", hostName, current), nil
 }
 
 // IncludeGuide compares the selected document, not the load operation's status or account metadata.

@@ -62,7 +62,7 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 		return acp.Outcome{}, false
 	}
 	name := permission.ToolCall.Name
-	if name != "mcp_"+host.name+"_pudding_tools" && name != "mcp_"+host.name+"_pudding_call" {
+	if name != "mcp_"+host.name+"_discover_tools" && name != "mcp_"+host.name+"_run_tool" {
 		return acp.Outcome{}, false
 	}
 	for _, option := range permission.Options {

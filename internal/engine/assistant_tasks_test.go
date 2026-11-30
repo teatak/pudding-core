@@ -8,8 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
+	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -21,6 +24,151 @@ type assignmentClient struct {
 	workerRequests    []provider.Request
 	releases          [2]chan struct{}
 	taskID            string
+}
+
+func TestAssistantAntigravityUsesAPIForDelegation(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	eng, db, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"API_WORK_RESULT"})))
+	eng.attachmentHome = t.TempDir()
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	p, err := db.OpenAssistant(ctx, "Puddy", acp.Provider, "flash", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := p.Assistant.SessionID
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", Provider: acp.Provider, Model: "flash", UserText: "assign work"}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(id, name string, args map[string]string) tool.Result {
+		t.Helper()
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return eng.executeAssistantTask(ctx, sid, "assign", tool.Call{CallID: id, Name: name, Args: raw})
+	}
+	if err := db.CreateSession(ctx, &store.Session{ID: "agy-target", Provider: acp.Provider, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	denied := call("explicit", tool.AssistantTaskDispatch, map[string]string{"session_id": "agy-target", "prompt": "review"})
+	if denied.Ok || !strings.Contains(denied.Content, errAntigravityInteractiveOnly.Error()) {
+		t.Fatalf("dispatch to existing Antigravity: %+v", denied)
+	}
+	created := call("new", tool.AssistantTaskDispatch, map[string]string{"title": "API worker", "prompt": "review"})
+	var run store.AssistantTaskRun
+	if !created.Ok || json.Unmarshal([]byte(created.Content), &run) != nil {
+		t.Fatalf("new assigned task: %+v", created)
+	}
+	eng.Wait()
+	worker, err := db.GetSession(ctx, run.SessionID)
+	if err != nil || worker.Provider != "mock" || worker.Model != "model" {
+		t.Fatalf("new work session: %+v %v", worker, err)
+	}
+	agy, model := acp.Provider, "flash"
+	if _, err := db.UpdateSession(ctx, run.SessionID, store.SessionUpdate{Provider: &agy, Model: &model}); err != nil {
+		t.Fatal(err)
+	}
+	denied = call("send", tool.AssistantTaskSend, map[string]string{"task_id": run.TaskID, "prompt": "continue"})
+	if denied.Ok || !strings.Contains(denied.Content, errAntigravityInteractiveOnly.Error()) {
+		t.Fatalf("follow-up to reassigned Antigravity session: %+v", denied)
+	}
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "assign", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	eng.wakeForAssistantTasks()
+	eng.Wait()
+	page, err := db.ListTurnsPage(ctx, sid, "", 3)
+	if err != nil || len(page.Turns) != 1 {
+		t.Fatalf("work result automatically woke Antigravity: %+v %v", page, err)
+	}
+	reply, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "review", Text: "review the result"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	turn, err := db.GetConversationTurn(ctx, sid, reply.TurnID)
+	if err != nil || turn.Status != store.TurnCompleted {
+		t.Fatalf("manual review: %+v %v", turn, err)
+	}
+	for _, m := range turn.Messages {
+		if m.Role == store.RoleAssistant && strings.Contains(m.Text, "API_WORK_RESULT") {
+			return
+		}
+	}
+	t.Fatal("Antigravity did not receive the assigned API task result on the user's turn")
+}
+
+func TestCodexPuddyAssignsWorkThroughAPI(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	eng, db, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"worker reply"})))
+	p, err := db.OpenAssistant(ctx, "Puddy", codexaccount.Provider, "fixture", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := p.Assistant.SessionID
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", UserText: "assign work"}); err != nil {
+		t.Fatal(err)
+	}
+	newTask := tool.Call{CallID: "new", Name: tool.AssistantTaskDispatch, Args: json.RawMessage(`{"title":"Review","prompt":"review"}`)}
+	result := eng.executeAssistantTask(ctx, sid, "assign", newTask)
+	var run store.AssistantTaskRun
+	if !result.Ok || json.Unmarshal([]byte(result.Content), &run) != nil {
+		t.Fatalf("new API assignment: %+v", result)
+	}
+	eng.Wait()
+	turn, _, err := db.LookupSubmission(ctx, run.SessionID, run.ClientMessageID)
+	if err != nil || turn == nil || turn.Provider != "mock" || turn.Status != store.TurnCompleted {
+		t.Fatalf("expected API worker: %+v %v", turn, err)
+	}
+	codex, model := codexaccount.Provider, "fixture"
+	if _, err := db.UpdateSession(ctx, run.SessionID, store.SessionUpdate{Provider: &codex, Model: &model}); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]string{"task_id": run.TaskID, "prompt": "continue"})
+	result = eng.executeAssistantTask(ctx, sid, "assign", tool.Call{CallID: "continue", Name: tool.AssistantTaskSend, Args: args})
+	if result.Ok || !strings.Contains(result.Content, "send the message directly") {
+		t.Fatalf("automatic follow-up to a Codex target: %+v", result)
+	}
+	if runs, err := db.ListAssistantTaskRuns(ctx, sid); err != nil || len(runs) != 1 {
+		t.Fatalf("refused follow-up created work: %+v %v", runs, err)
+	}
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "assign", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	eng.wakeForAssistantTasks()
+	eng.Wait()
+	if page, err := db.ListTurnsPage(ctx, sid, "", 2); err != nil || len(page.Turns) != 1 {
+		t.Fatalf("work result automatically woke Codex: %+v %v", page, err)
+	}
+	for _, check := range []struct {
+		turnID string
+		want   int
+	}{{"review", 1}, {"later", 0}} {
+		id := check.turnID
+		if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: id, ClientMessageID: id, UserMessageID: id + "-msg", UserText: "any updates?"}); err != nil {
+			t.Fatal(err)
+		}
+		input, err := eng.localTurnInput(ctx, sid, id, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks, err := eng.codexInput(sid, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipts := 0
+		for _, block := range blocks {
+			if strings.Contains(block.Text, run.TaskID) && strings.Contains(block.Text, "worker reply") {
+				receipts++
+			}
+		}
+		if receipts != check.want {
+			t.Fatalf("%s: sent %d assigned task results to Codex, want %d", id, receipts, check.want)
+		}
+		if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: id, Status: store.TurnCompleted}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func (c *assignmentClient) Name() string { return "assignment-test" }

@@ -191,7 +191,7 @@ func (c *Client) Thread(ctx context.Context, prior, cwd, model, hostURL string) 
 	if hostURL != "" {
 		req["config"] = map[string]any{"mcp_servers": map[string]any{HostName: map[string]any{
 			"url": hostURL, "bearer_token_env_var": "PUDDING_MCP_HOST_TOKEN",
-			"enabled_tools": []string{"pudding_tools", "pudding_call"}, "default_tools_approval_mode": "approve",
+			"enabled_tools": []string{"discover_tools", "run_tool"}, "default_tools_approval_mode": "approve",
 			"required": true, "tool_timeout_sec": 3600,
 		}}}
 	}

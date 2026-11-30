@@ -20,6 +20,10 @@ import (
 
 const Provider = "local_agent:antigravity"
 
+// HostedProcessEnv lets Pudding's external MCP launcher recognize a managed agy.
+// It only suppresses the extra connection and carries no host credential.
+const HostedProcessEnv = "PUDDING_HOSTED_AGY"
+
 func IsProvider(name string) bool { return strings.HasPrefix(strings.TrimSpace(name), "local_agent:") }
 
 // Candidates prefers the standalone installation, then PATH, then the app copy.
@@ -216,6 +220,7 @@ func Open(ctx context.Context, paths []string, cwd string) (*Client, error) {
 func start(ctx context.Context, executable, cwd string) (*Client, error) {
 	cmd := exec.Command(executable, "acp")
 	cmd.Dir = cwd
+	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
 	configureProcess(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
