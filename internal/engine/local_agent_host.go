@@ -69,9 +69,8 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("You are running inside Pudding. When you need a tool to access this conversation's attachments, plugins, or widgets, use the %s MCP server. "+
-		"For other tasks, including reading or editing files and running commands, choose the most suitable tool. Prefer Pudding tools when equally suitable. "+
-		"When the user asks to use or test a specific tool, use that tool. If it fails or is unavailable, report that before trying an alternative. Honor a denied operation across tools. "+
+	return fmt.Sprintf("You are running inside Pudding. The %s MCP server provides this conversation's tools, including access to its attachments, plugins, and widgets. "+
+		"For a requested tool test, report the specified tool's actual result or unavailability. Honor a denied operation across tools. "+
 		"Current projectInstructions are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
 		"Do not call tools for greetings or other requests that need no tools. Use pudding_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call pudding_tools with no query after context compaction to recover the catalog and latest rules. "+
 		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call pudding_call directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
