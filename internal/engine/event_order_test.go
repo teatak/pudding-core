@@ -92,22 +92,32 @@ func TestSteerAndCollaborationPublishInCommitOrder(t *testing.T) {
 }
 
 func TestCancelFromCommittedTurnStartedWaitsForRegistration(t *testing.T) {
-	eng, _, hub, sid := newTestEngine(t, mock.WithDelay(5*time.Second))
+	eng, st, hub, sid := newTestEngine(t, mock.WithDelay(5*time.Second))
+	ctx := context.Background()
 	live, unsub := hub.Subscribe(sid)
 	defer unsub()
 	submitted := make(chan error, 1)
 	go func() {
-		_, err := eng.Submit(context.Background(), SubmitInput{SessionID: sid, ClientMessageID: "initial", Text: "first"})
+		_, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "initial", Text: "first"})
 		submitted <- err
 	}()
 	defer eng.Stop()
-	select {
-	case ev := <-live:
-		if ev.Kind != event.TurnStarted {
-			t.Fatalf("first event=%+v", ev)
+	// A new session can publish an unsequenced title before its first committed event.
+	var started event.Event
+	deadline := time.After(5 * time.Second)
+	for started.Seq == 0 {
+		select {
+		case ev, ok := <-live:
+			if !ok {
+				t.Fatal("live subscription closed before turn.started")
+			}
+			started = ev
+		case <-deadline:
+			t.Fatal("committed turn.started was not published")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("started event was not published")
+	}
+	if started.Kind != event.TurnStarted || started.ClientMessageID != "initial" {
+		t.Fatalf("unexpected first committed event: %+v", started)
 	}
 	if err := eng.Cancel(sid); err != nil {
 		t.Fatalf("cancel from started must wait for registration: %v", err)
@@ -116,4 +126,11 @@ func TestCancelFromCommittedTurnStartedWaitsForRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.Wait()
+	turn, err := st.GetConversationTurn(ctx, sid, started.TurnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Status != store.TurnCancelled {
+		t.Fatalf("turn %s status = %s, want %s", turn.ID, turn.Status, store.TurnCancelled)
+	}
 }
