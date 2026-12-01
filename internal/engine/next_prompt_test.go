@@ -99,7 +99,7 @@ func TestNextPromptDoesNotRequireAnotherModelRequest(t *testing.T) {
 			eng := New(ms, event.NewHub(), mapResolver{"capture": client}, ms, WithTools(runner))
 			t.Cleanup(func() { eng.Wait(); runner.Close() })
 			const sid = "next-prompt"
-			if err := ms.CreateSession(ctx, &store.Session{ID: sid, Title: "test", Provider: "capture", Model: "test"}); err != nil {
+			if err := ms.CreateSession(ctx, &store.Session{ID: sid, Provider: "capture", Model: "test"}); err != nil {
 				t.Fatal(err)
 			}
 			if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "capture", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "test", Capabilities: &store.ModelCaps{Tools: true}}}}); err != nil {
@@ -128,7 +128,18 @@ func TestNextPromptDoesNotRequireAnotherModelRequest(t *testing.T) {
 			} else if topic == nil || topic.Title != tc.topicTitle || topic.TurnID != submitted.TurnID {
 				t.Fatalf("topic marker not persisted on current turn: %+v", topic)
 			}
+			session, err := ms.GetSession(ctx, sid)
+			wantTitle := tc.topicTitle
+			if wantTitle == "" {
+				wantTitle = "完成任务"
+			}
+			if err != nil || session.Title != wantTitle {
+				t.Fatalf("session title = %+v, want %q (%v)", session, wantTitle, err)
+			}
 			requests := client.snapshot()
+			if len(requests) == 0 || !strings.Contains(requests[0].System, tool.FirstTurnTitleInstruction) {
+				t.Fatal("first request did not ask for the title")
+			}
 			if len(requests) != tc.calls {
 				t.Fatalf("model requests = %d, want %d", len(requests), tc.calls)
 			}

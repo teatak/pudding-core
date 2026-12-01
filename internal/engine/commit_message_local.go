@@ -14,6 +14,7 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/codexruntime"
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 // Drafts have their own working directory, agent context and lifetime. They
@@ -54,53 +55,44 @@ func (e *Engine) agyCommitMessage(ctx context.Context, cwd, model, prompt string
 	if len(paths) == 0 {
 		return "", ErrNoModel
 	}
-	c, err := acp.Open(ctx, paths, cwd, "--sandbox", "--include-default-customizations=false")
-	if err != nil {
-		return "", err
-	}
-	defer c.Close()
-	session, err := c.Session(ctx, cwd, "")
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = c.CloseSession(cleanup, session.SessionID)
-	}()
-	available := false
-	for _, opt := range session.ConfigOptions {
-		if opt.ID == "model" {
-			for _, m := range opt.Options {
-				if m.Value == model {
-					available = true
-					break
+	var message string
+	err := e.withTemporaryAgySession(ctx, paths, cwd, []string{"--sandbox", "--include-default-customizations=false"}, func(c *acp.Client, session acp.SessionResult) error {
+		available := false
+		for _, opt := range session.ConfigOptions {
+			if opt.ID == "model" {
+				for _, m := range opt.Options {
+					if m.Value == model {
+						available = true
+						break
+					}
 				}
 			}
 		}
-	}
-	if !available {
-		return "", ErrNoModel
-	}
-	if _, err = c.Configure(ctx, session.SessionID, model, ""); err != nil {
-		return "", err
-	}
-	var text strings.Builder
-	result, err := c.Prompt(ctx, session.SessionID, []acp.Content{{Type: "text", Text: prompt}}, acp.Handlers{Update: func(u acp.Update) {
-		if u.SessionUpdate == "agent_message_chunk" {
-			var part acp.Content
-			if json.Unmarshal(u.Content, &part) == nil && part.Type == "text" {
-				text.WriteString(part.Text)
-			}
+		if !available {
+			return ErrNoModel
 		}
-	}})
-	if err != nil {
-		return "", err
-	}
-	if result.StopReason != "end_turn" {
-		return "", fmt.Errorf("Antigravity stopped: %s", result.StopReason)
-	}
-	return text.String(), nil
+		if _, err := c.Configure(ctx, session.SessionID, model, "", ""); err != nil {
+			return err
+		}
+		var text strings.Builder
+		result, err := c.Prompt(ctx, session.SessionID, []acp.Content{{Type: "text", Text: prompt}}, acp.Handlers{Update: func(u acp.Update) {
+			if u.SessionUpdate == "agent_message_chunk" {
+				var part acp.Content
+				if json.Unmarshal(u.Content, &part) == nil && part.Type == "text" {
+					text.WriteString(part.Text)
+				}
+			}
+		}})
+		if err != nil {
+			return err
+		}
+		if result.StopReason != "end_turn" {
+			return fmt.Errorf("Antigravity stopped: %s", result.StopReason)
+		}
+		message = text.String()
+		return nil
+	})
+	return message, err
 }
 
 func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, prompt string) (string, error) {
@@ -134,7 +126,7 @@ func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, promp
 		return "", err
 	}
 	defer c.Close()
-	thread, err := c.Thread(ctx, "", cwd, model, "")
+	thread, err := c.Thread(ctx, "", cwd, model, "", store.ApprovalAsk)
 	if err != nil {
 		return "", err
 	}

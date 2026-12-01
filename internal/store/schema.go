@@ -14,4 +14,7 @@ var ExternalAgentSchema string
 //go:embed local_agent_schema.sql
 var LocalAgentSchema string
 
-var SchemaSQL = baseSchemaSQL + "\n" + ExternalAgentSchema + "\n" + LocalAgentSchema
+//go:embed agy_conversations.sql
+var AgyConversationSchema string
+
+var SchemaSQL = baseSchemaSQL + "\n" + ExternalAgentSchema + "\n" + LocalAgentSchema + "\n" + AgyConversationSchema

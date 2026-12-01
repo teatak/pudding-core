@@ -369,6 +369,7 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/tools/web").GET(s.getWebTools).PATCH(s.patchWebTools).PUT(s.patchWebTools)
 	app.Route("/desktop/about").GET(s.desktopAbout)
 	app.Route("/desktop/local-agent-catalog").GET(s.localAgentCatalog)
+	app.Route("/desktop/local-agent-quota").GET(s.localAgentQuota)
 	app.Route("/desktop/codex/account").GET(s.codexStatus)
 	app.Route("/desktop/codex/models").GET(s.codexModels)
 	app.Route("/desktop/codex/account/:action").POST(s.codexAccountAction)
@@ -958,6 +959,7 @@ func (s *Server) purgeSessionWith(ctx context.Context, id string, prepare, remov
 		s.releaseSessionResources(ctx, child.ID, true)
 		cleanupErr = errors.Join(cleanupErr, svc.DeleteSession(child.ID))
 	}
+	s.engine.NotifyAgyCleanup()
 	if cleanupErr != nil {
 		slog.Warn("remove session attachments failed; janitor will retry", "sessionID", id, "err", cleanupErr)
 	}

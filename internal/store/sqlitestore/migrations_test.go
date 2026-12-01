@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,8 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		72: "c9b060e8d80291c76b831dd0e1d8b05adcab824daa9f99a862cd4af98d4965db",
+		71: "1125edbd3e7e11541c90ce5a863de0a6fbc988a2547b00e3d55a8e49933084b2",
 		70: "8d81d6abb00480df4d826bdbf9004d14e5a4cec9b6733724682ebbc6c5d94091",
 		69: "dfb6ce4564422ad97ad1182000a38766c7c1c7d7edfe1a3aef5202236a013fd0",
 		68: "22ce0b89c421b65ad3086db3d43079f84d9be5ca2d02f25cb39145f71055eec1",
@@ -181,7 +184,8 @@ func TestLocalAgentThreadsSurviveMigrationAndSwitching(t *testing.T) {
 	if err := createCurrentSchema(db); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DROP TABLE local_agent_sessions;
+	if _, err := db.Exec(`DROP TABLE agy_conversations;
+ DROP TABLE local_agent_sessions;
  CREATE TABLE local_agent_sessions(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, state TEXT NOT NULL);
  INSERT INTO sessions(id,provider,model,created_at,updated_at,last_activity_at) VALUES('chat','local_agent:antigravity','m',1,1,1);
  INSERT INTO local_agent_sessions VALUES ('chat','{"sessionID":"chat","agentSessionID":"original-agy","lastTurnID":"agy-turn"}');
@@ -217,6 +221,22 @@ func TestLocalAgentThreadsSurviveMigrationAndSwitching(t *testing.T) {
 		if err != nil || state.AgentSessionID != tc.thread || state.LastTurnID != tc.cursor {
 			t.Fatalf("get %s / %s: %+v, %v", tc.provider, tc.account, state, err)
 		}
+	}
+	if err := st.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: "chat", Provider: "local_agent:antigravity", AgentSessionID: "replacement-agy"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ArchiveSession(ctx, "chat"); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := st.ListAgyCleanup(ctx, time.Now()); err != nil || len(ids) != 0 {
+		t.Fatalf("archived chat queued for cleanup: %v, %v", ids, err)
+	}
+	if err := st.DeleteSession(ctx, "chat"); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := st.ListAgyCleanup(ctx, time.Now())
+	if err != nil || !slices.Equal(ids, []string{"original-agy", "replacement-agy"}) {
+		t.Fatalf("permanent deletion did not queue both agy contexts: %v, %v", ids, err)
 	}
 }
 

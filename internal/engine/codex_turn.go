@@ -49,7 +49,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return store.TurnFailed, err.Error(), mode
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || !isInteractiveAgentSource(cfg.Source) || e.codexAccounts == nil {
+	if cfg == nil || (!isInteractiveAgentSource(cfg.Source) && cfg.Source != assistantResultSource) || e.codexAccounts == nil {
 		return fail(ErrLocalAgentDesktop)
 	}
 	// One process per Pudding turn. thread/resume keeps the CLI's persisted memory,
@@ -85,7 +85,12 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		}
 		state = &store.LocalAgentState{Provider: codexaccount.Provider, AccountID: cfg.AccountID, SessionID: id, CWD: cfg.CWD, Image: true, EmbeddedContext: true}
 	}
-	thread, err := cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint)
+	// The session owns the policy, including changes made while this turn was queued.
+	session, err := e.store.GetSession(prep, id)
+	if err != nil {
+		return fail(err)
+	}
+	thread, err := cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, session.ApprovalMode)
 	if err != nil {
 		return fail(err)
 	}

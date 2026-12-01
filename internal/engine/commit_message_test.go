@@ -2,9 +2,16 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -76,5 +83,95 @@ func TestGenerateCommitMessageWithMock(t *testing.T) {
 	want := "feat(project): support commit generation"
 	if got != want {
 		t.Fatalf("GenerateCommitMessage = %q, want %q", got, want)
+	}
+}
+
+func TestTemporaryAgyConversationCleanup(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	st := storetest.New(t)
+	e := New(st, event.NewHub(), nil, st, WithAttachmentHome(t.TempDir()))
+	defer e.Stop()
+	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	logPath := filepath.Join(t.TempDir(), "deleted")
+	t.Setenv("PUDDING_TEST_AGY_CLEAN_LOG", logPath)
+	t.Run("catalog", func(t *testing.T) {
+		rpcLog := filepath.Join(t.TempDir(), "rpc.log")
+		t.Setenv("PUDDING_TEST_ACP_RPC_LOG", rpcLog)
+		if _, err := e.LocalAgentCatalog(ctx); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(rpcLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var methods []string
+		var closedID string
+		for line := range strings.Lines(string(data)) {
+			var call struct {
+				Method string
+				Params struct{ SessionID string }
+			}
+			if err := json.Unmarshal([]byte(line), &call); err != nil {
+				t.Fatal(err)
+			}
+			methods = append(methods, call.Method)
+			if call.Method == "session/close" {
+				closedID = call.Params.SessionID
+			}
+		}
+		if !slices.Equal(methods, []string{"initialize", "session/new", "session/close"}) {
+			t.Fatalf("catalog made unexpected ACP calls: %v", methods)
+		}
+		pending, err := st.ListAgyCleanup(ctx, time.Now())
+		if err != nil || closedID == "" || !slices.Equal(pending, []string{closedID}) {
+			t.Fatalf("closed %q, pending cleanup %v: %v", closedID, pending, err)
+		}
+	})
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "diff", "en"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "unknown", "diff", "en"); !errors.Is(err, ErrNoModel) {
+		t.Fatalf("missing model: %v", err)
+	}
+	cancelCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	err := e.withTemporaryAgySession(cancelCtx, e.localAgentPaths, t.TempDir(), nil, func(_ *acp.Client, session acp.SessionResult) error {
+		pending, err := st.ListAgyCleanup(ctx, time.Now())
+		if err != nil || slices.Contains(pending, session.SessionID) {
+			t.Fatalf("in-use session eligible for cleanup: %v, %v", pending, err)
+		}
+		cancel()
+		return cancelCtx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled operation: %v", err)
+	}
+	now := time.Now()
+	ids, err := st.ListAgyCleanup(ctx, now)
+	if err != nil || len(ids) != 4 {
+		t.Fatalf("pending temporary conversations: %v, %v", ids, err)
+	}
+	t.Setenv("PUDDING_TEST_AGY_CLEAN_RESULT", "active")
+	e.cleanAgyConversations(ctx, now)
+	retry := now.Add(2 * time.Hour)
+	sortedIDs := slices.Sorted(slices.Values(ids))
+	if pending, err := st.ListAgyCleanup(ctx, retry); err != nil || !slices.Equal(slices.Sorted(slices.Values(pending)), sortedIDs) {
+		t.Fatalf("active sessions lost: %v, %v", pending, err)
+	}
+	t.Setenv("PUDDING_TEST_AGY_CLEAN_RESULT", "")
+	e.cleanAgyConversations(ctx, retry)
+	if pending, err := st.ListAgyCleanup(ctx, retry); err != nil || len(pending) != 0 {
+		t.Fatalf("cleanup did not finish: %v, %v", pending, err)
+	}
+	log, err := os.ReadFile(logPath)
+	if err != nil || !slices.Equal(strings.Fields(string(log)), append(slices.Clone(ids), sortedIDs...)) {
+		t.Fatalf("deleted IDs: %s, %v", log, err)
+	}
+	t.Setenv("PUDDING_TEST_AGY_CLEAN_RESULT", "missing")
+	if err := acp.CleanConversation(ctx, e.localAgentPaths, ids[0]); err != nil {
+		t.Fatalf("previously deleted ID: %v", err)
+	}
+	if err := acp.CleanConversation(ctx, e.localAgentPaths, ids[0][:8]); err == nil {
+		t.Fatal("accepted an ID prefix")
 	}
 }

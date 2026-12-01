@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/store"
@@ -39,6 +41,12 @@ func TestSubtaskArchiveAPIAndParentRetention(t *testing.T) {
 	}
 	if _, err := st.QueueInput(ctx, store.QueueInputInput{SessionID: "busy", ClientMessageID: "queued", Text: "more"}); err != nil {
 		t.Fatal(err)
+	}
+	// The parent and child have agy history even if their current model is mock.
+	for _, id := range []string{"parent", "child", "other"} {
+		if err := st.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: id, Provider: acp.Provider, AgentSessionID: id + "-agy"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	srv := New(eng, st, st, hub).WithHome(t.TempDir())
 	handler := srv.Handler(testToken, nil)
@@ -78,6 +86,9 @@ func TestSubtaskArchiveAPIAndParentRetention(t *testing.T) {
 		t.Fatal("restore failed")
 	}
 	request("/sessions/parent/children/child/archive", 200)
+	if ids, err := st.ListAgyCleanup(ctx, time.Now()); err != nil || len(ids) > 0 {
+		t.Fatalf("archiving queued agy histories: %v, %v", ids, err)
+	}
 	if err := srv.purgeExpiredSessionArchives(ctx, time.Now().Add(90*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -98,4 +109,8 @@ func TestSubtaskArchiveAPIAndParentRetention(t *testing.T) {
 	if archives, _ := st.ListSubtaskArchives(ctx, "parent"); len(archives) != 0 {
 		t.Fatal("retained orphan archive state")
 	}
+	if ids, err := st.ListAgyCleanup(ctx, time.Now()); err != nil || !slices.Equal(ids, []string{"child-agy", "parent-agy"}) {
+		t.Fatalf("wrong agy histories queued after expiry: %v, %v", ids, err)
+	}
+
 }

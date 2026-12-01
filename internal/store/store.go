@@ -44,6 +44,7 @@ var (
 const EventsRetainPerSession = 1000
 
 type Session struct {
+	PendingTitleTurnID  string `json:"-"`
 	ID                  string `json:"id"`
 	Title               string `json:"title"`
 	AssistantSessionID  string `json:"assistantSessionID,omitempty"`

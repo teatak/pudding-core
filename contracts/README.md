@@ -623,10 +623,11 @@ The three fixed-assistant-only tools `builtin_assistant_task_dispatch`,
 root work conversations; they neither create subsession relations nor transfer
 personal profiles, memories or permission grants. New work conversations use the
 assistant's configured provider/model; existing targets keep their own settings.
-Only one assignment may be active at a time. A task's status/result is derived
+Different work conversations can run assignments in parallel. Each conversation
+processes its own queued inputs in order. A task's status/result is derived
 from its own dispatched input/turn, including retries or explicit steering,
 not from the target conversation's latest unrelated reply. The sidebar shows the
-assistant avatar only while that assignment is queued/running (including waiting
+assistant avatar while any assignment in that conversation is queued/running (including waiting
 for approval/input); its persistent source link remains after settlement.
 Schema 58 stores assignment and dispatch identities. Result receipts are canonical
 assistant messages; settled results wake the assistant once, including after

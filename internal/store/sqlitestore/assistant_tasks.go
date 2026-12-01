@@ -54,6 +54,20 @@ func migrateAssistantTaskOriginV59(tx *sql.Tx) error {
 	return err
 }
 
+// Promoted queue entries retain the registration used for the original dispatch.
+func (s *Store) AssignedTaskAccount(ctx context.Context, taskID, provider string) (string, error) {
+	defer s.readLock()()
+	var account string
+	err := s.readDB.QueryRowContext(ctx, `SELECT coalesce(json_extract(q.model_config,'$.localAgent.accountID'),'')
+        FROM assistant_task_dispatches d JOIN assistant_tasks a ON a.id=d.task_id
+        JOIN queued_inputs q ON q.session_id=a.session_id AND q.client_message_id=d.client_message_id
+        WHERE d.task_id=? AND q.provider=? ORDER BY d.id LIMIT 1`, taskID, provider).Scan(&account)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return account, err
+}
+
 func (s *Store) IsAssistantCreatedSession(ctx context.Context, assistantID, sessionID string) (bool, error) {
 	defer s.readLock()()
 	var created bool
@@ -85,6 +99,7 @@ func assistantTaskRunsTx(ctx context.Context, tx *sql.Tx, sessionID string) ([]s
 		return nil, err
 	}
 	rows.Close()
+	seenTurns := make(map[string]bool)
 	for i := range out {
 		r := &out[i]
 		if r.TurnID != "" {
@@ -96,6 +111,10 @@ func assistantTaskRunsTx(ctx context.Context, tx *sql.Tx, sessionID string) ([]s
 ) SELECT id FROM attempts ORDER BY created_at DESC,position DESC LIMIT 1`, r.TurnID, r.SessionID, r.SessionID).Scan(&r.TurnID); err != nil {
 				return nil, err
 			}
+			// Explicitly steering two dispatches into one turn shares its output,
+			// but each input still needs a receipt. Keep the original turn key first.
+			r.AdditionalTurnInput = seenTurns[r.TurnID]
+			seenTurns[r.TurnID] = true
 			if err := tx.QueryRowContext(ctx, `SELECT status,error FROM turns WHERE id=?`, r.TurnID).Scan(&r.Status, &r.Summary); err != nil {
 				return nil, err
 			}
@@ -176,29 +195,13 @@ func (s *Store) AssignAssistantTask(ctx context.Context, in store.AssignAssistan
 		if turn.SessionID != in.AssistantSessionID || turn.Status != store.TurnRunning {
 			return store.ErrInvalidSessionRelation
 		}
-		runs, err := assistantTaskRunsTx(ctx, tx, in.AssistantSessionID)
-		if err != nil {
-			return err
-		}
-		latest := map[string]store.AssistantTaskRun{}
-		for _, r := range runs {
-			latest[r.TaskID] = r
-		}
-		for _, r := range latest {
-			if r.TaskID != in.TaskID && !store.SubagentSettledStatus(r.Status) {
-				return store.ErrAssistantTaskBusy
-			}
-		}
 		if in.TaskID != "" {
-			r, ok := latest[in.TaskID]
-			if !ok || r.SessionID != in.Session.ID {
-				return store.ErrNotFound
+			var matches bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM assistant_tasks WHERE id=? AND assistant_session_id=? AND session_id=?)`, in.TaskID, in.AssistantSessionID, in.Session.ID).Scan(&matches); err != nil {
+				return err
 			}
-		} else {
-			for _, r := range latest {
-				if r.SessionID == in.Session.ID {
-					return errors.New("this work conversation already has an assignment; use its task_id to follow up")
-				}
+			if !matches {
+				return store.ErrNotFound
 			}
 		}
 		if in.CreateSession {
@@ -245,7 +248,7 @@ func (s *Store) AssignAssistantTask(ctx context.Context, in store.AssignAssistan
 				return err
 			}
 		}
-		runs, err = assistantTaskRunsTx(ctx, tx, in.AssistantSessionID)
+		runs, err := assistantTaskRunsTx(ctx, tx, in.AssistantSessionID)
 		if err != nil {
 			return err
 		}

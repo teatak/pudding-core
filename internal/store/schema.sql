@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at INTEGER NOT NULL, -- unix ms
     updated_at INTEGER NOT NULL,
     last_activity_at INTEGER NOT NULL,
-    archived_at INTEGER NOT NULL DEFAULT 0
+    archived_at INTEGER NOT NULL DEFAULT 0,
+    pending_title_turn_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS sessions_archived_at

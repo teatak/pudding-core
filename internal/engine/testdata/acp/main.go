@@ -11,14 +11,46 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "conversations" {
+		if len(os.Args) != 6 || strings.Join(os.Args[2:5], " ") != "clean --yes --" {
+			os.Exit(2)
+		}
+		id := os.Args[5]
+		if logPath := os.Getenv("PUDDING_TEST_AGY_CLEAN_LOG"); logPath != "" {
+			f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+			if err != nil {
+				panic(err)
+			}
+			fmt.Fprintln(f, id)
+			f.Close()
+		}
+		switch os.Getenv("PUDDING_TEST_AGY_CLEAN_RESULT") {
+		case "active":
+			fmt.Println("Skipped 1 active conversation(s) currently open in another process.")
+		case "missing":
+			fmt.Fprintf(os.Stderr, "Error: conversation %q not found\n", id)
+			os.Exit(1)
+		default:
+			fmt.Println("Deleted 1 conversation(s), reclaimed 1 KB.")
+		}
+		return
+	}
 	enc := json.NewEncoder(os.Stdout)
 	reply := func(id any, result any) { _ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}) }
 	notify := func(id string, update any) {
 		_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": id, "update": update}})
 	}
-	log, _ := os.OpenFile("rpc.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	logPath := os.Getenv("PUDDING_TEST_ACP_RPC_LOG")
+	if logPath == "" {
+		logPath = "rpc.log"
+	}
+	log, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		panic(err)
+	}
 	defer log.Close()
 	sessionID, model, effort, hostName := "", "", "", ""
+	mode := "default"
 	configOptions := func() []any {
 		levels := []map[string]string{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}
 		if model == "pro" {
@@ -27,6 +59,7 @@ func main() {
 		return []any{
 			map[string]any{"id": "model", "type": "select", "currentValue": model, "options": []map[string]string{{"value": "flash", "name": "Flash"}, {"value": "pro", "name": "Pro"}}},
 			map[string]any{"id": "thought_level", "type": "select", "currentValue": effort, "options": levels},
+			map[string]any{"id": "mode", "type": "select", "currentValue": mode, "options": []map[string]string{{"value": "default"}, {"value": "auto"}}},
 		}
 	}
 	var collaboration fixtureCollaboration
@@ -92,17 +125,24 @@ func main() {
 			}
 			sessionID = p.SessionID
 			if sessionID == "" {
-				sessionID = fmt.Sprint("agent-", time.Now().UnixNano())
+				sessionID = fmt.Sprintf("00000000-0000-4000-8000-%012x", time.Now().UnixNano()&0xffffffffffff)
 			}
 			if m.Method == "session/load" {
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "OLD REPLAY"}})
 			}
 			model, effort = "flash", "high"
-			reply(m.ID, map[string]any{"sessionId": sessionID, "configOptions": configOptions()})
+			presets := []map[string]string{
+				{"modelId": "flash-high", "name": "Flash (High)"}, {"modelId": "flash-low", "name": "Flash (Low)"},
+				{"modelId": "pro-high", "name": "Pro (High)"}, {"modelId": "pro-low", "name": "Pro (Low)"}, {"modelId": "pro-max", "name": "Pro (Max)"},
+			}
+			reply(m.ID, map[string]any{"sessionId": sessionID, "configOptions": configOptions(), "models": map[string]any{"currentModelId": "flash-high", "availableModels": presets}})
 		case "session/set_config_option":
 			if p.Value == "invalid" {
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32602, "message": "unsupported option: invalid"}})
 				continue
+			}
+			if p.ConfigID == "mode" {
+				mode = p.Value
 			}
 			if p.ConfigID == "model" {
 				model = p.Value
@@ -121,6 +161,12 @@ func main() {
 			text := ""
 			for _, part := range p.Prompt {
 				text += part.Text
+			}
+			if strings.HasSuffix(text, "inspect-approval-settings") {
+				data, _ := json.Marshal(map[string]any{"mode": mode, "args": os.Args[2:], "pid": os.Getpid(), "session": sessionID})
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": string(data)}})
+				reply(m.ID, map[string]string{"stopReason": "end_turn"})
+				continue
 			}
 			if output, handled := collaboration.prompt(text); handled {
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": output}})

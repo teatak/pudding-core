@@ -42,19 +42,6 @@ func childOrigin(cfg provider.ModelConfig) string {
 	return cfg.ConversationSource
 }
 
-func (e *Engine) useDefaultAPIForDelegation(ctx context.Context, child *store.Session) error {
-	fallback, err := e.fallbackModel(ctx, nil)
-	if errors.Is(err, ErrNoModel) {
-		return fmt.Errorf("%w: configure an API model for delegated work", ErrNoModel)
-	}
-	if err != nil {
-		return err
-	}
-	child.Provider, child.Model = fallback.providerName, fallback.model
-	child.ReasoningModelKey, child.ReasoningEffort = "", ""
-	return nil
-}
-
 // A host MCP tool executes on the accepted parent turn. Its HTTP caller and
 // model-supplied arguments cannot grant an interactive request source.
 func (e *Engine) childLocalContext(ctx context.Context, parentID, providerName string) (context.Context, error) {

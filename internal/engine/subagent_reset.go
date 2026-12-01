@@ -73,7 +73,7 @@ func (e *Engine) resetSubagent(ctx context.Context, parentID, parentTurnID, call
 		if len(queued) != 0 {
 			return nil, store.ErrSubagentResetBusy
 		}
-		pending, err := e.childPendingUserInputs(ctx, childID)
+		pending, err := e.pendingUserInputCount(ctx, childID, "")
 		if err != nil {
 			return nil, err
 		}

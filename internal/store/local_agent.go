@@ -1,6 +1,9 @@
 package store
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // LocalAgentState is the durable link to the CLI-owned conversation. Pudding
 // keeps display history; the agent owns its inference context and compaction.
@@ -15,12 +18,12 @@ type LocalAgentState struct {
 	ProjectRulesDigest     string            `json:"projectRulesDigest,omitempty"`
 	UserInstructionsDigest string            `json:"userInstructionsDigest,omitempty"`
 	GuideDigests           map[string]string `json:"guideDigests,omitempty"`
-	LastTurnID         string            `json:"lastTurnID"`
-	ContextUsed        int               `json:"contextUsed"`
-	ContextSize        int               `json:"contextSize"`
-	Image              bool              `json:"image"`
-	Audio              bool              `json:"audio"`
-	EmbeddedContext    bool              `json:"embeddedContext"`
+	LastTurnID             string            `json:"lastTurnID"`
+	ContextUsed            int               `json:"contextUsed"`
+	ContextSize            int               `json:"contextSize"`
+	Image                  bool              `json:"image"`
+	Audio                  bool              `json:"audio"`
+	EmbeddedContext        bool              `json:"embeddedContext"`
 }
 
 // LocalAgentContext records why this turn uses a newly created ACP context.
@@ -32,5 +35,8 @@ type LocalAgentStore interface {
 	RecordLocalAgentContext(context.Context, string, string, LocalAgentContext) error
 	GetLocalAgentState(ctx context.Context, sessionID, provider, accountID string) (*LocalAgentState, error)
 	PutLocalAgentState(context.Context, *LocalAgentState) error
+	QueueAgyCleanup(ctx context.Context, agentID string, after time.Time) error
+	ListAgyCleanup(ctx context.Context, now time.Time) ([]string, error)
+	FinishAgyCleanup(ctx context.Context, agentID string) error
 	LookupSubmission(context.Context, string, string) (*Turn, *QueuedInput, error)
 }

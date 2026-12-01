@@ -9,6 +9,8 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
+const FirstTurnTitleInstruction = "On this first user turn, supply a short, specific conversation title in the user's language with builtin_set_turn_topic while answering the request."
+
 func TurnTopicDefinition() provider.ToolDef {
 	return provider.ToolDef{
 		Name:        SetTurnTopic,

@@ -25,7 +25,7 @@
 | `approval.requested` | — | — | `approvalID`, `approvalKind`(`capability`/`tool_call`), `title`, `reason`, `risk?`, `payload?` |
 | `approval.resolved` | — | — | `approvalID`, `approvalKind`(`capability`/`tool_call`), `status`, `reason?`, `payload?` |
 | `process.started/finished/stopped/removed` | — | — | `turnID?`, `callID?`, `payload`(BackgroundProcess 快照);前端刷新 REST 快照,不落库 |
-| `session.titled` | — | — | `title`;自动标题写回(provisional / LLM 各一次),不落库 |
+| `session.titled` | — | — | `title`;自动标题写回(首条消息摘要 / 首轮主题),不落库 |
 | `ping` | — | — | — |
 
 公共字段:`sessionID`(全部)、`turnID`(turn / approval 事件)。

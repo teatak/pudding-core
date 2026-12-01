@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 70
+	currentSchemaVersion       = 72
 )
 
 var (
@@ -35,6 +35,16 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 var schemaMigrations = map[int]schemaMigration{
+	72: func(tx *sql.Tx) error {
+		return addTableColumnIfMissing(tx, "sessions", "pending_title_turn_id", "TEXT NOT NULL DEFAULT ''")
+	},
+	71: func(tx *sql.Tx) error {
+		_, err := tx.Exec(store.AgyConversationSchema + `
+			INSERT OR IGNORE INTO agy_conversations(agent_session_id,session_id)
+			SELECT json_extract(state,'$.agentSessionID'),session_id FROM local_agent_sessions
+			WHERE provider='local_agent:antigravity' AND json_extract(state,'$.agentSessionID')!='';`)
+		return err
+	},
 	70: func(tx *sql.Tx) error {
 		exists, err := tableColumnExists(tx, "local_agent_sessions", "account_id")
 		if err != nil || exists {
@@ -688,6 +698,11 @@ func prepareSchemaWithHome(db *sql.DB, path, sourceHome string) error {
 					return err
 				}
 				version = currentSchemaVersion
+			} else if err := validateUnifiedSessionSchema(db, schemaV70Contract); err == nil {
+				if err := setSchemaVersion(db, 70); err != nil {
+					return err
+				}
+				version = 70
 			} else if err := validateUnifiedSessionSchema(db, schemaV69Contract); err == nil {
 				if err := setSchemaVersion(db, 69); err != nil {
 					return err
@@ -1120,9 +1135,15 @@ var schemaV69Contract = func() schemaContract {
 	return out
 }()
 
-var currentSchemaContract = func() schemaContract {
+var schemaV70Contract = func() schemaContract {
 	out := extendSchemaContract(schemaV69Contract, map[string][]string{"local_agent_sessions": {"session_id", "provider", "account_id", "state"}})
 	out.forbiddenTables = schemaV69Contract.forbiddenTables
+	return out
+}()
+
+var currentSchemaContract = func() schemaContract {
+	out := extendSchemaContract(schemaV70Contract, map[string][]string{"agy_conversations": {"agent_session_id", "session_id", "cleanup_after"}}, "idx_agy_conversations_owner")
+	out.forbiddenTables = schemaV70Contract.forbiddenTables
 	return out
 }()
 

@@ -41,12 +41,13 @@ func TestAssistantTaskLifecycleAndExactResults(t *testing.T) {
 		t.Fatal("work cannot use subsessions", err)
 	}
 	other := in
-	other.CallID = "another"
+	other.CallID = "wrong-follow-up"
+	other.TaskID = assigned.TaskID
 	other.Session = &store.Session{ID: "other-work", Provider: "mock", Model: "mock"}
 	other.Input.SessionID = "other-work"
 	other.Input.ClientMessageID = "another-input"
-	if _, err := s.AssignAssistantTask(ctx, other); !errors.Is(err, store.ErrAssistantTaskBusy) {
-		t.Fatal("single active task gate", err)
+	if _, err := s.AssignAssistantTask(ctx, other); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("follow-up accepted a different target", err)
 	}
 	if _, err := s.GetSession(ctx, "other-work"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("failed admission created a phantom session", err)
@@ -133,6 +134,90 @@ func TestAssistantTaskLifecycleAndExactResults(t *testing.T) {
 	}
 	if runs, err := s.ListAssistantTaskRuns(ctx, work.ID); err != nil || len(runs) != 0 {
 		t.Fatal("assignment metadata survived assistant deletion", runs, err)
+	}
+}
+
+func TestAssistantTaskParallelSessionsAndOrderedInputs(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+	p, err := s.OpenAssistant(ctx, "小布", "mock", "mock", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assistantID := p.Assistant.SessionID
+	beginTestTurn(t, s, assistantID, "source", "source-msg", "source-client")
+	dispatch := func(title, target string, create bool) *store.AssistantTaskRun {
+		t.Helper()
+		session := &store.Session{ID: target, Provider: "mock", Model: "mock"}
+		if !create {
+			var err error
+			if session, err = s.GetSession(ctx, target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run, err := s.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{
+			AssistantSessionID: assistantID, SourceTurnID: "source", CallID: title, Title: title,
+			Session: session, CreateSession: create,
+			Input: store.QueueInputInput{SessionID: target, ClientMessageID: title, Text: title, Provider: "mock", Model: "mock", Mode: store.ModeChat},
+		})
+		if err != nil || run.Status != "queued" {
+			t.Fatal("dispatch", title, run, err)
+		}
+		return run
+	}
+	start := func(run *store.AssistantTaskRun) {
+		t.Helper()
+		res, err := s.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: run.SessionID, TurnID: run.Title + "-turn", UserMessageID: run.Title + "-msg"})
+		if err != nil || res.Turn.ClientMessageID != run.ClientMessageID {
+			t.Fatal("wrong queue head", run.Title, res, err)
+		}
+	}
+	finish := func(run *store.AssistantTaskRun) {
+		t.Helper()
+		_, err := s.FinishTurn(ctx, store.FinishTurnInput{TurnID: run.Title + "-turn", Status: store.TurnCompleted, AssistantParts: store.TextPart(run.Title + " result")})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := dispatch("alpha", "work-a", true)
+	start(a)
+	b := dispatch("bravo", "work-b", true)
+	start(b)
+	next := dispatch("charlie", a.SessionID, false)
+	last := dispatch("delta", a.SessionID, false)
+	runs, err := s.ListAssistantTaskRuns(ctx, assistantID)
+	if err != nil || len(runs) != 4 || runs[0].Status != "running" || runs[1].Status != "running" || runs[2].Status != "queued" || runs[3].Status != "queued" {
+		t.Fatal("independent execution or queue lost", runs, err)
+	}
+	if _, err := s.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: a.SessionID, TurnID: "too-early", UserMessageID: "too-early"}); !errors.Is(err, store.ErrTurnRunning) {
+		t.Fatal("second turn started in a busy conversation", err)
+	}
+	finish(b)
+	finish(a)
+	start(next)
+	finish(next)
+	start(last)
+	steered := dispatch("echo", last.SessionID, false)
+	if _, err := s.SteerQueuedInput(ctx, store.SteerQueuedInputInput{SessionID: last.SessionID, TurnID: "delta-turn", ClientMessageID: steered.ClientMessageID, UserMessageID: "steered-msg"}); err != nil {
+		t.Fatal(err)
+	}
+	finish(last)
+	if changed, err := s.CollectAssistantTaskResults(ctx, assistantID); err != nil || !changed {
+		t.Fatal("collect", err)
+	}
+	for _, run := range []*store.AssistantTaskRun{a, b, next, last} {
+		turn := run.Title + "-turn"
+		msg, err := s.GetMessage(ctx, assistantID, "assistant_task_result_"+turn)
+		if err != nil || !strings.Contains(msg.Text, "task "+run.TaskID+",") || !strings.Contains(msg.Text, "session "+run.SessionID+", dispatched input "+run.ClientMessageID+", turn "+turn+",") || !strings.HasSuffix(msg.Text, "\n"+run.Title+" result") {
+			t.Fatal("receipt did not match its assignment", run.Title, msg, err)
+		}
+	}
+	shared, err := s.GetMessage(ctx, assistantID, "assistant_task_result_delta-turn_echo")
+	if err != nil || !strings.Contains(shared.Text, "task "+steered.TaskID+",") || !strings.Contains(shared.Text, "dispatched input echo, turn delta-turn,") || !strings.HasSuffix(shared.Text, "\ndelta result") {
+		t.Fatal("steered assignment lost its own receipt for the shared turn", shared, err)
+	}
+	if changed, err := s.CollectAssistantTaskResults(ctx, assistantID); err != nil || changed {
+		t.Fatal("duplicate receipt", err)
 	}
 }
 

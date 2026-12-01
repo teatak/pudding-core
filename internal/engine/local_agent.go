@@ -99,7 +99,17 @@ func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 	defer os.RemoveAll(cwd)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return acp.Discover(ctx, e.localAgentCandidates(), cwd)
+	paths := e.localAgentCandidates()
+	out := acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}
+	if len(paths) == 0 {
+		return out, nil
+	}
+	err = e.withTemporaryAgySession(ctx, paths, cwd, nil, func(c *acp.Client, session acp.SessionResult) error {
+		var readErr error
+		out, readErr = acp.SessionCatalog(session, c.Init.Capabilities)
+		return readErr
+	})
+	return out, err
 }
 
 type localAgentRuntime struct {
@@ -108,6 +118,7 @@ type localAgentRuntime struct {
 	state      *store.LocalAgentState
 	hostSecret string
 	hostName   string
+	fullAccess bool // process startup flags, scoped to this conversation
 }
 
 func (e *Engine) localRuntime(id string) *localAgentRuntime {
@@ -206,6 +217,7 @@ func (e *Engine) checkLocalAgentConversation(ctx context.Context, sessionID, pro
 // configuration and prompt preparation belong to the accepted turn, just like
 // an API provider request: failures must not turn a sent message back into a draft.
 func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel, parentID string) (*SubmitResult, error) {
+	accessCtx := ctx
 	source, _ := ctx.Value(requestSourceKey{}).(string)
 	if source == scheduledTaskSource && resolved.providerName == codexaccount.Provider {
 		return nil, errors.New("Codex requires a manual start for scheduled tasks")
@@ -224,6 +236,14 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 			}
 			if previous.LocalAgent == nil {
 				return nil, ErrLocalAgentDesktop
+			}
+			if source == assistantResultSource {
+				if previous.LocalAgent.Source != "desktop" {
+					return nil, ErrLocalAgentDesktop
+				}
+				// Validate the original desktop authorization. The new turn keeps its
+				// result-only source, so its tools cannot delegate further Codex work.
+				accessCtx = WithRequestSource(ctx, previous.LocalAgent.Source)
 			}
 			if previous.LocalAgent.AccountID != resolved.localAccountID {
 				return nil, codexaccount.ErrAccountChanged
@@ -246,7 +266,7 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 		}
 		ownerID = parentID
 	}
-	if err := e.checkLocalAgentConversation(ctx, ownerID, resolved.providerName); err != nil {
+	if err := e.checkLocalAgentConversation(accessCtx, ownerID, resolved.providerName); err != nil {
 		return nil, err
 	}
 	if out, err := e.localDuplicate(ctx, *in); out != nil || err != nil {
@@ -293,6 +313,13 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	if cfg == nil || resolved.providerName != acp.Provider || !agentSourceAllowed(cfg.Source, acp.Provider) {
 		return ErrLocalAgentDesktop
 	}
+	// Read the effective policy when the turn runs, including queued inputs and
+	// children whose parent changed approval mode after the input was submitted.
+	sess, err := e.store.GetSession(ctx, id)
+	if err != nil {
+		return err
+	}
+	fullAccess := sess.ApprovalMode == store.ApprovalFull
 	if r.state == nil {
 		state, err := e.store.GetLocalAgentState(ctx, id, acp.Provider, "")
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -300,13 +327,17 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		r.state = state
 	}
-	if r.client != nil && (!r.client.Alive() || (r.state != nil && r.state.CWD != cfg.CWD)) {
+	if r.client != nil && (!r.client.Alive() || r.fullAccess != fullAccess || r.state.CWD != cfg.CWD) {
 		e.revokeLocalHost(r.hostSecret)
 		r.client.Close()
 		r.client = nil
 	}
 	if r.client == nil {
-		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD)
+		var flags []string
+		if fullAccess {
+			flags = []string{"--dangerously-skip-permissions", "--sandbox=false"}
+		}
+		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD, flags...)
 		if err != nil {
 			return err
 		}
@@ -370,6 +401,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			return err
 		}
 		r.client = c
+		r.fullAccess = fullAccess
 		r.hostSecret = secret
 		if len(servers) > 0 {
 			r.hostName = servers[0].Name
@@ -381,7 +413,11 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			}
 		}
 	}
-	_, err := r.client.Configure(ctx, r.state.AgentSessionID, resolved.model, cfg.ReasoningEffort)
+	mode := "default"
+	if sess.ApprovalMode == store.ApprovalAuto {
+		mode = "auto"
+	}
+	_, err = r.client.Configure(ctx, r.state.AgentSessionID, resolved.model, cfg.ReasoningEffort, mode)
 	if err != nil {
 		e.revokeLocalHost(r.hostSecret)
 		r.client.Close()
@@ -827,19 +863,6 @@ func (e *Engine) localUsage(ctx context.Context, id, providerName, accountID str
 	out.ContextRawEstimatedTokens = state.ContextUsed
 	return out, nil
 }
-func (e *Engine) auxiliaryModel(ctx context.Context) (*resolvedModel, error) {
-	profiles, err := e.config.ListProviderProfiles(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range profiles {
-		if len(p.Models) > 0 {
-			return resolvedModelFromParts(p.ProfileID(), p.Brand, p.Protocol, p.Models[0].ID, modelConfigFromEntry(p.Models[0]))
-		}
-	}
-	return nil, ErrNoModel
-}
-
 func (e *Engine) takeLocalSteers(turnID string, parts *turnPartAccumulator, active *activeTurn, seal bool) ([]store.ContentPart, error) {
 	var steers []pendingSteer
 	if seal {

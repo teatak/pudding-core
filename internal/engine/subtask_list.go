@@ -30,7 +30,7 @@ type collaborationListItem struct {
 // Discover unresolved question identities from canonical results and live tool
 // calls, then use the existing resolver for answers (including queued answers).
 // This is model-only metadata; the desktop already presents its input requests.
-func (e *Engine) childPendingUserInputs(ctx context.Context, sessionID string) (int, error) {
+func (e *Engine) pendingUserInputCount(ctx context.Context, sessionID, turnID string) (int, error) {
 	messages, err := e.store.ListMessages(ctx, sessionID, 0)
 	if err != nil {
 		return 0, err
@@ -44,6 +44,9 @@ func (e *Engine) childPendingUserInputs(ctx context.Context, sessionID string) (
 	for _, message := range messages {
 		if id, ok := strings.CutPrefix(message.ClientMessageID, "input-flow-"); ok {
 			answered[id] = true
+		}
+		if turnID != "" && message.TurnID != turnID {
+			continue
 		}
 		for _, part := range message.Parts {
 			if part.Type != store.ContentPartToolResult || part.Name != tool.RequestUserInput {
@@ -60,7 +63,7 @@ func (e *Engine) childPendingUserInputs(ctx context.Context, sessionID string) (
 	}
 	e.mu.Lock()
 	for _, request := range e.inputRequests {
-		if request.SessionID == sessionID && needsAnswer(request.Status) {
+		if request.SessionID == sessionID && (turnID == "" || request.TurnID == turnID) && needsAnswer(request.Status) {
 			requests[request.ID] = true
 		}
 	}
@@ -158,7 +161,7 @@ func (e *Engine) ListChildSessions(ctx context.Context, parentID string) ([]Chil
 		if queued || child.Running {
 			view.ResultCollected = false
 		}
-		view.PendingUserInputs, err = e.childPendingUserInputs(ctx, child.ID)
+		view.PendingUserInputs, err = e.pendingUserInputCount(ctx, child.ID, "")
 		if err != nil {
 			return nil, err
 		}

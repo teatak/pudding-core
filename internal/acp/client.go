@@ -108,19 +108,22 @@ type Initialization struct {
 	} `json:"authMethods"`
 }
 type ConfigOption struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Category     string `json:"category"`
-	Type         string `json:"type"`
-	CurrentValue string `json:"currentValue"`
-	Options      []struct {
-		Value string `json:"value"`
-		Name  string `json:"name"`
-	} `json:"options"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Category     string   `json:"category"`
+	Type         string   `json:"type"`
+	CurrentValue string   `json:"currentValue"`
+	Options      []Choice `json:"options"`
 }
 type SessionResult struct {
 	SessionID     string         `json:"sessionId"`
 	ConfigOptions []ConfigOption `json:"configOptions"`
+	Models        struct {
+		AvailableModels []struct {
+			ID   string `json:"modelId"`
+			Name string `json:"name"`
+		} `json:"availableModels"`
+	} `json:"models"`
 }
 type Content struct {
 	Type     string `json:"type"`
@@ -501,9 +504,9 @@ func (c *Client) Session(ctx context.Context, cwd, id string, servers ...MCPServ
 	}
 	return out, err
 }
-func (c *Client) Configure(ctx context.Context, id, model, effort string) ([]ConfigOption, error) {
+func (c *Client) Configure(ctx context.Context, id, model, effort, mode string) ([]ConfigOption, error) {
 	var out SessionResult
-	for _, choice := range [][2]string{{"model", model}, {"thought_level", effort}} {
+	for _, choice := range [][2]string{{"model", model}, {"thought_level", effort}, {"mode", mode}} {
 		if choice[1] == "" {
 			continue
 		}

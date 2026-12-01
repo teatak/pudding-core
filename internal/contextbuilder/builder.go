@@ -260,6 +260,9 @@ func (b *Builder) buildMessagesWithCooling(ctx context.Context, sess *store.Sess
 		system.SystemInstruction = appendInstruction(system.SystemInstruction, noImageComputerUseGuidance)
 	}
 	if toolIncluded(allowedTools, tool.SetTurnTopic) {
+		if len(msgs) > 0 && sess.PendingTitleTurnID != "" && msgs[len(msgs)-1].TurnID == sess.PendingTitleTurnID {
+			system.SystemInstruction = appendInstruction(system.SystemInstruction, tool.FirstTurnTitleInstruction)
+		}
 		topic, err := b.store.GetCurrentTurnTopic(ctx, sessionID)
 		if err != nil {
 			return provider.Request{}, fmt.Errorf("load current conversation topic: %w", err)

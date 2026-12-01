@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"strconv"
 	"time"
+
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 type message struct {
@@ -185,9 +187,20 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 func (c *Client) reject(m message) error {
 	return c.send(message{ID: m.ID, Error: &rpcError{-32601, "This Pudding integration does not support this server request"}})
 }
-func (c *Client) Thread(ctx context.Context, prior, cwd, model, hostURL string) (string, error) {
+func (c *Client) Thread(ctx context.Context, prior, cwd, model, hostURL string, mode store.ApprovalMode) (string, error) {
+	var sandbox, approval string
+	switch mode {
+	case store.ApprovalAsk:
+		sandbox, approval = "read-only", "untrusted"
+	case store.ApprovalAuto:
+		sandbox, approval = "workspace-write", "on-request"
+	case store.ApprovalFull:
+		sandbox, approval = "danger-full-access", "never"
+	default:
+		return "", fmt.Errorf("unsupported Codex approval mode %q", mode)
+	}
 	method := "thread/start"
-	req := map[string]any{"cwd": cwd, "model": model, "sandbox": "read-only", "approvalPolicy": "untrusted", "approvalsReviewer": "user"}
+	req := map[string]any{"cwd": cwd, "model": model, "sandbox": sandbox, "approvalPolicy": approval, "approvalsReviewer": "user"}
 	if hostURL != "" {
 		req["config"] = map[string]any{"mcp_servers": map[string]any{HostName: map[string]any{
 			"url": hostURL, "bearer_token_env_var": "PUDDING_MCP_HOST_TOKEN",

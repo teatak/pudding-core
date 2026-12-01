@@ -1,10 +1,9 @@
 package acp
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"time"
+	"slices"
+	"strings"
 )
 
 type Choice struct {
@@ -27,58 +26,68 @@ type Catalog struct {
 	EmbeddedContext bool           `json:"embeddedContext"`
 }
 
-// Discover only configures a disposable session: no prompts, project files or
-// Pudding MCP credentials are sent, and live conversations are never modified.
-func Discover(ctx context.Context, paths []string, cwd string) (Catalog, error) {
-	out := Catalog{Status: "not_installed", Models: []CatalogModel{}}
-	if len(paths) == 0 {
-		return out, nil
+// SessionCatalog reads the model selector and its expanded presets from one
+// session/new or session/load reply. It never changes the selected model.
+func SessionCatalog(session SessionResult, capabilities Capabilities) (Catalog, error) {
+	out := Catalog{
+		Models: []CatalogModel{}, Image: capabilities.Prompt.Image,
+		Audio: capabilities.Prompt.Audio, EmbeddedContext: capabilities.Prompt.EmbeddedContext,
 	}
-	c, err := Open(ctx, paths, cwd)
-	if err != nil {
-		return out, err
-	}
-	defer c.Close()
-	session, err := c.Session(ctx, cwd, "")
-	if err != nil {
-		return out, err
-	}
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = c.CloseSession(closeCtx, session.SessionID)
-	}()
-	var models []Choice
-	for _, option := range session.ConfigOptions {
-		if option.ID == "model" && option.Type == "select" {
-			for _, choice := range option.Options {
-				if choice.Value == "" {
-					return out, errors.New("ACP model option has an empty value")
-				}
-				models = append(models, Choice{Value: choice.Value, Name: choice.Name})
+	var selector, thoughtLevel ConfigOption
+	for _, opt := range session.ConfigOptions {
+		if opt.Type == "select" {
+			switch opt.ID {
+			case "model":
+				selector = opt
+			case "thought_level":
+				thoughtLevel = opt
 			}
 		}
 	}
-	if len(models) == 0 {
+	if len(selector.Options) == 0 {
 		return out, errors.New("Antigravity returned no selectable models")
 	}
-	for _, model := range models {
-		options, err := c.Configure(ctx, session.SessionID, model.Value, "")
-		if err != nil {
-			return out, fmt.Errorf("read model %s: %w", model.Value, err)
+	modelIDs := make(map[string]bool, len(selector.Options))
+	for _, m := range selector.Options {
+		if m.Value == "" {
+			return out, errors.New("ACP model option has an empty value")
 		}
-		entry := CatalogModel{ID: model.Value, DisplayName: model.Name, ReasoningOptions: []Choice{}}
-		for _, option := range options {
-			if option.ID == "thought_level" && option.Type == "select" {
-				entry.DefaultReasoning = option.CurrentValue
-				for _, choice := range option.Options {
-					entry.ReasoningOptions = append(entry.ReasoningOptions, Choice{Value: choice.Value, Name: choice.Name})
+		modelIDs[m.Value] = true
+	}
+	for _, m := range selector.Options {
+		entry := CatalogModel{ID: m.Value, DisplayName: m.Name, ReasoningOptions: []Choice{}}
+		if m.Value == selector.CurrentValue {
+			entry.ReasoningOptions = append(entry.ReasoningOptions, thoughtLevel.Options...)
+			entry.DefaultReasoning = thoughtLevel.CurrentValue
+		} else {
+			for _, preset := range session.Models.AvailableModels {
+				// An exact selector ID identifies a standalone model. In particular
+				// Orchestrator (Neon) and (Argon) are siblings of (Carbon).
+				if modelIDs[preset.ID] {
+					continue
+				}
+				effort, hasID := strings.CutPrefix(preset.ID, m.Value+"-")
+				label, hasName := strings.CutPrefix(preset.Name, m.Name+" (")
+				label, closed := strings.CutSuffix(label, ")")
+				if hasID && hasName && closed && effort != "" && label != "" {
+					entry.ReasoningOptions = append(entry.ReasoningOptions, Choice{Value: effort, Name: label})
 				}
 			}
+			// The expanded presets are listed in catalog order rather than by intensity.
+			slices.SortStableFunc(entry.ReasoningOptions, func(a, b Choice) int {
+				return effortRank(a.Value) - effortRank(b.Value)
+			})
 		}
 		out.Models = append(out.Models, entry)
 	}
 	out.Status = "ready"
-	out.Image, out.Audio, out.EmbeddedContext = c.Init.Capabilities.Prompt.Image, c.Init.Capabilities.Prompt.Audio, c.Init.Capabilities.Prompt.EmbeddedContext
 	return out, nil
+}
+
+func effortRank(value string) int {
+	order := [...]string{"low", "medium", "high", "xhigh", "max"}
+	if i := slices.Index(order[:], value); i >= 0 {
+		return i
+	}
+	return len(order)
 }

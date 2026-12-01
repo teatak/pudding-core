@@ -135,7 +135,7 @@ const messageSelectColumnsAliasM = `m.id,m.session_id,m.turn_id,m.role,m.kind,m.
 
 const projectSelectColumns = `id,name,root_dirs,created_at,updated_at,last_activity_at`
 
-const sessionSelectColumnsAliasS = `s.id,s.title,s.provider,s.model,s.reasoning_effort,s.reasoning_model_key,s.approval_mode,s.active_mode,s.mode_lease,s.project_id,s.loaded_plugin_ids,s.pinned,s.pinned_order,s.created_at,s.updated_at,s.last_activity_at,s.archived_at,EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running')`
+const sessionSelectColumnsAliasS = `s.id,s.title,s.pending_title_turn_id,s.provider,s.model,s.reasoning_effort,s.reasoning_model_key,s.approval_mode,s.active_mode,s.mode_lease,s.project_id,s.loaded_plugin_ids,s.pinned,s.pinned_order,s.created_at,s.updated_at,s.last_activity_at,s.archived_at,EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running')`
 
 const sqlInBatchSize = 500
 
@@ -455,6 +455,7 @@ func (s *Store) CloneSession(ctx context.Context, in store.CloneSessionInput) (*
 		target.ID = in.TargetSessionID
 		target.ApprovalMode = store.ApprovalAuto
 		target.Title = store.CloneSessionTitle(source.Title, in.TitleSuffix)
+		target.PendingTitleTurnID = ""
 		target.LoadedPluginIDs = append([]string(nil), source.LoadedPluginIDs...)
 		target.CreatedAt = now
 		target.UpdatedAt = now
@@ -602,6 +603,7 @@ func (s *Store) UpdateSession(ctx context.Context, id string, upd store.SessionU
 		}
 		if upd.Title != nil {
 			sess.Title = *upd.Title
+			sess.PendingTitleTurnID = ""
 		}
 		modelChanged := false
 		if upd.Provider != nil {
@@ -656,8 +658,8 @@ func (s *Store) UpdateSession(ctx context.Context, id string, upd store.SessionU
 		}
 		sess.UpdatedAt = time.Now()
 		_, err = tx.ExecContext(ctx,
-			`UPDATE sessions SET title=?, provider=?, model=?, reasoning_effort=?, reasoning_model_key=?, approval_mode=?, active_mode=?, mode_lease=?, project_id=?, loaded_plugin_ids=?, pinned=?, pinned_order=?, updated_at=? WHERE id=?`,
-			sess.Title, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(sess.UpdatedAt), id,
+			`UPDATE sessions SET title=?, pending_title_turn_id=?, provider=?, model=?, reasoning_effort=?, reasoning_model_key=?, approval_mode=?, active_mode=?, mode_lease=?, project_id=?, loaded_plugin_ids=?, pinned=?, pinned_order=?, updated_at=? WHERE id=?`,
+			sess.Title, sess.PendingTitleTurnID, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(sess.UpdatedAt), id,
 		)
 		if err != nil {
 			return err
@@ -932,6 +934,9 @@ func (s *Store) BeginTurn(ctx context.Context, in store.BeginTurnInput) (*store.
 			`INSERT INTO turns(id,session_id,client_message_id,status,provider,model,mode,model_config,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			turn.ID, turn.SessionID, turn.ClientMessageID, turn.Status, turn.Provider, turn.Model, turn.Mode, string(turn.ModelConfig), turn.Error, unixMS(now), unixMS(now),
 		); err != nil {
+			return err
+		}
+		if err := startSessionTitleTx(ctx, tx, msg); err != nil {
 			return err
 		}
 		if err := insertMessageTx(ctx, tx, msg); err != nil {
@@ -1385,6 +1390,9 @@ func (s *Store) PromoteNextQueuedInput(ctx context.Context, in store.PromoteQueu
 				`INSERT INTO turns(id,session_id,client_message_id,status,provider,model,mode,model_config,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 				turn.ID, turn.SessionID, turn.ClientMessageID, turn.Status, turn.Provider, turn.Model, turn.Mode, string(turn.ModelConfig), turn.Error, unixMS(now), unixMS(now),
 			); err != nil {
+				return err
+			}
+			if err := startSessionTitleTx(ctx, tx, msg); err != nil {
 				return err
 			}
 			if err := insertMessageTx(ctx, tx, msg); err != nil {
@@ -3049,6 +3057,7 @@ func scanSession(row messageScanner) (*store.Session, error) {
 	if err := row.Scan(
 		&sess.ID,
 		&sess.Title,
+		&sess.PendingTitleTurnID,
 		&sess.Provider,
 		&sess.Model,
 		&sess.ReasoningEffort,
@@ -3408,6 +3417,9 @@ func insertMessageTx(ctx context.Context, tx *sql.Tx, msg *store.Message) error 
 		}
 	} else if msg.Role == store.RoleTool && msg.TurnID != "" {
 		if title := turnTopicTitleFromParts(msg.Parts); title != "" {
+			if err := finishSessionTitleTx(ctx, tx, msg, title); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE turns SET topic_title=? WHERE session_id=? AND id=?`, title, msg.SessionID, msg.TurnID); err != nil {
 				return err
 			}

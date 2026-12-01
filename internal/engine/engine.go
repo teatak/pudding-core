@@ -95,6 +95,8 @@ type Engine struct {
 	localMu             sync.Mutex
 	localAgents         map[string]*localAgentRuntime
 	localAgentPaths     []string
+	localQuota          localAgentQuotaCache
+	agyCleanupWake      chan struct{}
 	localHostEndpoint   string
 	localHosts          map[string]*localAgentHost
 	widgetRuns          widgetRuns
@@ -114,7 +116,7 @@ type Engine struct {
 	skills         contextbuilder.SkillSource
 	attachmentHome string
 
-	// auxCtx 是辅助 goroutine(自动标题,将来工具相关后台任务)的基 ctx;
+	// auxCtx 是辅助任务的基 ctx;
 	// Stop() 取消它,优雅退出时这些 best-effort 任务立即中断,不拖住
 	// Wait()。turn goroutine 不挂在这上面——turn 要写完 canonical 才退,
 	// 由各自 turnCtx + provider 超时兜底。
@@ -268,6 +270,7 @@ func New(s store.Store, hub *event.Hub, resolver Resolver, cfg ConfigSource, opt
 		resolver:                resolver,
 		auxCtx:                  auxCtx,
 		auxCancel:               auxCancel,
+		agyCleanupWake:          make(chan struct{}, 1),
 		running:                 make(map[string]*activeTurn),
 		approvals:               make(map[string]*pendingApproval),
 		commandGrants:           make(map[string]*commandApprovalState),
@@ -289,7 +292,7 @@ func New(s store.Store, hub *event.Hub, resolver Resolver, cfg ConfigSource, opt
 }
 
 // Stop 取消辅助 goroutine 的基 ctx(幂等);在 Wait() 前调用,
-// 让 best-effort 后台任务(自动标题等)优雅退出时立即收手。
+// 让 best-effort 后台任务优雅退出时立即收手。
 func (e *Engine) Stop() {
 	e.auxCancel()
 	e.mu.Lock()
@@ -571,12 +574,6 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 	}
 	e.running[in.SessionID] = active
 	e.mu.Unlock()
-
-	// 空标题会话:首条消息触发自动标题(provisional + 异步 LLM),
-	// 与 turn 生命周期解耦(titler.go)。
-	if sess.Title == "" && strings.TrimSpace(in.Text) != "" {
-		e.autoTitle(in.SessionID, resolved.providerName, resolved.model, resolved.protocol, resolved.config, in.Text)
-	}
 
 	e.wg.Add(1)
 	go e.runTurn(turnCtx, in.SessionID, res.Turn.ID, resolved, client, active)

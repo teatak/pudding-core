@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +16,8 @@ import (
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/credentialstore"
+	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -169,76 +176,128 @@ func TestAssistantTaskReturnsAfterSwitchingFromAPIToAntigravity(t *testing.T) {
 	t.Fatal("Antigravity did not receive the existing work result after the switch")
 }
 
-func TestCodexPuddyAssignsWorkThroughAPI(t *testing.T) {
+func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
 	ctx := WithRequestSource(context.Background(), "desktop")
-	eng, db, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"worker reply"})))
-	p, err := db.OpenAssistant(ctx, "Puddy", codexaccount.Provider, "fixture", store.AssistantAppearance{"version": 1})
+	home, bin := t.TempDir(), t.TempDir()
+	exe := "codex"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	if output, err := exec.Command("go", "build", "-o", filepath.Join(bin, exe), "./testdata/codex").CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %s %v", output, err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cipher := credentialtest.Cipher{}
+	creds := credentialstore.NewScoped(home, "codex", cipher)
+	payload, _ := json.Marshal(map[string]any{"access_token": "fixture-active-account", "deadline": time.Now().Add(time.Hour)})
+	ref, err := creds.Write("original", payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sid := p.Assistant.SessionID
-	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", UserText: "assign work"}); err != nil {
+	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	newTask := tool.Call{CallID: "new", Name: tool.AssistantTaskDispatch, Args: json.RawMessage(`{"title":"Review","prompt":"review"}`)}
-	result := eng.executeAssistantTask(ctx, sid, "assign", newTask)
-	var run store.AssistantTaskRun
-	if !result.Ok || json.Unmarshal([]byte(result.Content), &run) != nil {
-		t.Fatalf("new API assignment: %+v", result)
+	setAccount := func(active string) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]any{"active": active, "accounts": []any{map[string]any{"id": "original", "ref": ref, "planEnabled": true}, map[string]string{"id": "other"}}})
+		if err := os.WriteFile(filepath.Join(home, "config", "codex-accounts.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	eng.Wait()
-	turn, _, err := db.LookupSubmission(ctx, run.SessionID, run.ClientMessageID)
-	if err != nil || turn == nil || turn.Provider != "mock" || turn.Status != store.TurnCompleted {
-		t.Fatalf("expected API worker: %+v %v", turn, err)
-	}
-	codex, model := codexaccount.Provider, "fixture"
-	if _, err := db.UpdateSession(ctx, run.SessionID, store.SessionUpdate{Provider: &codex, Model: &model}); err != nil {
+	setAccount("original")
+	db := storetest.New(t)
+	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(codexaccount.New(home, cipher)))
+	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	assistant, err := db.OpenAssistant(ctx, "Puddy", codexaccount.Provider, "fixture-model", store.AssistantAppearance{"version": 1})
+	if err != nil {
 		t.Fatal(err)
 	}
-	args, _ := json.Marshal(map[string]string{"task_id": run.TaskID, "prompt": "continue"})
-	result = eng.executeAssistantTask(ctx, sid, "assign", tool.Call{CallID: "continue", Name: tool.AssistantTaskSend, Args: args})
-	if result.Ok || !strings.Contains(result.Content, "send the message directly") {
-		t.Fatalf("automatic follow-up to a Codex target: %+v", result)
+	sid := assistant.Assistant.SessionID
+	parent := &resolvedModel{providerName: codexaccount.Provider, model: "fixture-model", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{AccountID: "original", Source: "desktop", ReasoningEffort: "low"}}}
+	if err := parent.refreshConfigJSON(); err != nil {
+		t.Fatal(err)
 	}
-	if runs, err := db.ListAssistantTaskRuns(ctx, sid); err != nil || len(runs) != 1 {
-		t.Fatalf("refused follow-up created work: %+v %v", runs, err)
+	ctx = context.WithValue(ctx, parentTurnModelKey{}, parent)
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", UserText: "assign work", Provider: parent.providerName, Model: parent.model, ModelConfig: parent.configJSON}); err != nil {
+		t.Fatal(err)
+	}
+	call := func(id, name string, args map[string]string) tool.Result {
+		raw, _ := json.Marshal(args)
+		return eng.executeAssistantTask(ctx, sid, "assign", tool.Call{CallID: id, Name: name, Args: raw})
+	}
+	check := func(result tool.Result, want string) store.AssistantTaskRun {
+		t.Helper()
+		var run store.AssistantTaskRun
+		if !result.Ok || json.Unmarshal([]byte(result.Content), &run) != nil {
+			t.Fatalf("dispatch: %+v", result)
+		}
+		eng.Wait()
+		turn, _, err := db.LookupSubmission(ctx, run.SessionID, run.ClientMessageID)
+		if err != nil || turn == nil || turn.Status != store.TurnCompleted || turn.Provider != parent.providerName || turn.Model != parent.model {
+			t.Fatalf("worker: %+v %v", turn, err)
+		}
+		var cfg provider.ModelConfig
+		if err := json.Unmarshal(turn.ModelConfig, &cfg); err != nil || cfg.LocalAgent == nil || cfg.LocalAgent.AccountID != "original" || cfg.LocalAgent.ReasoningEffort != "low" {
+			t.Fatalf("worker config: %+v %v", cfg, err)
+		}
+		last, err := db.GetConversationTurn(ctx, run.SessionID, turn.ID)
+		if err != nil || !slices.ContainsFunc(last.Messages, func(m *store.Message) bool { return m.Role == store.RoleAssistant && m.Text == want }) {
+			t.Fatalf("worker missing %q: %+v %v", want, last, err)
+		}
+		return run
+	}
+	first := check(call("new", tool.AssistantTaskDispatch, map[string]string{"title": "Review", "prompt": "subsession first question"}), "first answer from Codex")
+	follow := map[string]string{"task_id": first.TaskID, "prompt": "subsession follow-up"}
+	second := check(call("send", tool.AssistantTaskSend, follow), "second answer from resumed Codex")
+	if first.SessionID != second.SessionID {
+		t.Fatal("follow-up switched sessions")
+	}
+	setAccount("other")
+	other := *parent
+	other.config.LocalAgent = &provider.LocalAgentConfig{AccountID: "other", Source: "desktop"}
+	ctx = context.WithValue(ctx, parentTurnModelKey{}, &other)
+	if got := call("changed", tool.AssistantTaskSend, follow); got.Ok || got.Content != codexaccount.ErrAccountChanged.Error() {
+		t.Fatalf("changed registration: %+v", got)
 	}
 	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "assign", Status: store.TurnCompleted}); err != nil {
 		t.Fatal(err)
 	}
 	eng.wakeForAssistantTasks()
 	eng.Wait()
-	if page, err := db.ListTurnsPage(ctx, sid, "", 2); err != nil || len(page.Turns) != 1 {
-		t.Fatalf("work result automatically woke Codex: %+v %v", page, err)
+	blocked, err := db.ListTurnsPage(ctx, sid, "", 5)
+	if err != nil || len(blocked.Turns) != 1 {
+		t.Fatalf("wake used a different account: %+v %v", blocked, err)
 	}
-	for _, check := range []struct {
-		turnID string
-		want   int
-	}{{"review", 1}, {"later", 0}} {
-		id := check.turnID
-		if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: id, ClientMessageID: id, UserMessageID: id + "-msg", UserText: "any updates?"}); err != nil {
-			t.Fatal(err)
-		}
-		input, err := eng.localTurnInput(ctx, sid, id, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		blocks, err := eng.codexInput(sid, input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		receipts := 0
-		for _, block := range blocks {
-			if strings.Contains(block.Text, run.TaskID) && strings.Contains(block.Text, "worker reply") {
-				receipts++
-			}
-		}
-		if receipts != check.want {
-			t.Fatalf("%s: sent %d assigned task results to Codex, want %d", id, receipts, check.want)
-		}
-		if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: id, Status: store.TurnCompleted}); err != nil {
-			t.Fatal(err)
-		}
+	setAccount("original")
+	eng.wakeForAssistantTasks()
+	eng.Wait()
+	page, err := db.ListTurnsPage(ctx, sid, "", 5)
+	if err != nil || len(page.Turns) != 2 {
+		t.Fatalf("wake: %+v %v", page, err)
+	}
+	wake := page.Turns[1]
+	if wake.Provider != parent.providerName || wake.Status != store.TurnCompleted || !slices.ContainsFunc(wake.Messages, func(m *store.Message) bool {
+		return m.Role == store.RoleAssistant && strings.Contains(m.Text, "second answer from resumed Codex")
+	}) {
+		t.Fatalf("Codex missed result: %+v", wake)
+	}
+	eng.wakeForAssistantTasks()
+	eng.Wait()
+	saved, _, err := db.LookupSubmission(ctx, sid, wake.ClientMessageID)
+	if err != nil || saved == nil {
+		t.Fatalf("missing wake: %v", err)
+	}
+	var config provider.ModelConfig
+	if err := json.Unmarshal(saved.ModelConfig, &config); err != nil {
+		t.Fatal(err)
+	}
+	wakeCtx := context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: wake.Provider, config: config})
+	if _, err := eng.childLocalContext(wakeCtx, sid, codexaccount.Provider); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("result granted fresh Codex dispatch: %v", err)
+	}
+	again, err := db.ListTurnsPage(ctx, sid, "", 5)
+	if err != nil || len(again.Turns) != 2 {
+		t.Fatalf("duplicate result: %+v %v", again, err)
 	}
 }
 

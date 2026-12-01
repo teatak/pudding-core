@@ -31,7 +31,7 @@ const (
 	ProcessFinished           Kind = "process.finished"
 	ProcessStopped            Kind = "process.stopped"
 	ProcessRemoved            Kind = "process.removed"
-	// SessionTitled:自动标题写回(provisional 与 LLM 正式标题各发一次),
+	// SessionTitled:自动标题写回(首条消息摘要或首轮主题),
 	// 前端据此刷新会话列表。不落库:标题事实源是 sessions 表,丢事件由
 	// sessions 轮询兜底。
 	SessionTitled Kind = "session.titled"

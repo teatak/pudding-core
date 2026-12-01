@@ -32,14 +32,17 @@ func (s *Server) enrichAssistantTaskSources(ctx context.Context, sessions []*sto
 	if err != nil {
 		return err
 	}
-	sources := map[string]store.AssistantTaskRun{}
+	activeBySession := make(map[string]bool)
 	for _, r := range runs {
-		sources[r.SessionID] = r
+		activeBySession[r.SessionID] = activeBySession[r.SessionID] || r.Status == "queued" || r.Status == "running"
 	}
 	for _, session := range sessions {
-		source := sources[session.ID]
-		session.AssistantSessionID = source.AssistantSessionID
-		session.AssistantTaskActive = source.Status == "queued" || source.Status == "running"
+		active, assigned := activeBySession[session.ID]
+		session.AssistantSessionID = ""
+		if assigned {
+			session.AssistantSessionID = profile.Assistant.SessionID
+		}
+		session.AssistantTaskActive = active
 	}
 	return nil
 }

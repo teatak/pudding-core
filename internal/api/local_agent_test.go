@@ -44,6 +44,7 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 	}
 	for _, test := range []struct{ method, path, body string }{
 		{"GET", "/desktop/local-agent-catalog", ""},
+		{"GET", "/desktop/local-agent-quota?refresh=1", ""},
 		{"GET", "/desktop/codex/account", ""},
 		{"GET", "/desktop/codex/models", ""},
 		{"POST", "/desktop/codex/account/login", "{}"},

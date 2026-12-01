@@ -740,6 +740,71 @@ func TestLocalAgentConversation(t *testing.T) {
 	}
 }
 
+func TestLocalAgentApprovalModes(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	db := storetest.New(t)
+	e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(t.TempDir()))
+	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	t.Cleanup(func() { e.Stop(); e.Wait() })
+	const sid = "approval"
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: acp.Provider, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	type settings struct {
+		Mode    string
+		Args    []string
+		PID     int
+		Session string
+	}
+	report := func(value store.ApprovalMode, id string) settings {
+		t.Helper()
+		if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ApprovalMode: &value}); err != nil {
+			t.Fatal(err)
+		}
+		result, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: id, Text: "inspect-approval-settings"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Wait()
+		turn, err := db.GetConversationTurn(ctx, sid, result.TurnID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if turn.Status != store.TurnCompleted {
+			t.Fatalf("%s: %s (%s)", id, turn.Status, turn.Error)
+		}
+		for _, message := range turn.Messages {
+			if message.Role == store.RoleAssistant {
+				var got settings
+				if err := json.Unmarshal([]byte(store.TextFromParts(message.Parts)), &got); err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+		}
+		t.Fatalf("%s: no agent response", id)
+		return settings{}
+	}
+	ask := report(store.ApprovalAsk, "ask")
+	auto := report(store.ApprovalAuto, "auto")
+	full := report(store.ApprovalFull, "full")
+	secondFull := report(store.ApprovalFull, "still-full")
+	back := report(store.ApprovalAuto, "back-to-auto")
+	if ask.Mode != "default" || auto.Mode != "auto" || full.Mode != "default" || back.Mode != "auto" {
+		t.Fatalf("unexpected ACP modes: %v %v %v %v", ask.Mode, auto.Mode, full.Mode, back.Mode)
+	}
+	if len(ask.Args) != 0 || len(auto.Args) != 0 || len(back.Args) != 0 ||
+		!reflect.DeepEqual(full.Args, []string{"--dangerously-skip-permissions", "--sandbox=false"}) {
+		t.Fatalf("unexpected process flags: %v %v %v %v", ask.Args, auto.Args, full.Args, back.Args)
+	}
+	if ask.PID == 0 || ask.PID != auto.PID || auto.PID == full.PID || full.PID == back.PID || !reflect.DeepEqual(full, secondFull) {
+		t.Fatal("only crossing the full-access boundary should restart the ACP process")
+	}
+	if ask.Session == "" || auto.Session != ask.Session || full.Session != ask.Session || back.Session != ask.Session {
+		t.Fatal("changing approval mode replaced the agent conversation")
+	}
+}
+
 // Host calls share a user turn, inherit its tool policy, survive normal next
 // turns, and lose access on cancellation or owned CLI shutdown.
 func TestLocalAgentHostTools(t *testing.T) {

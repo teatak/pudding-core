@@ -1,0 +1,93 @@
+package engine
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/teatak/pudding-core/internal/acp"
+)
+
+func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cwd string, flags []string, use func(*acp.Client, acp.SessionResult) error) error {
+	c, err := acp.Open(ctx, paths, cwd, flags...)
+	if err != nil {
+		return err
+	}
+	session, err := c.Session(ctx, cwd, "")
+	if err != nil {
+		c.Close()
+		return err
+	}
+	id := session.SessionID
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = c.CloseSession(closeCtx, id)
+		cancel()
+		c.Close()
+		if err := e.store.QueueAgyCleanup(context.Background(), id, time.Now()); err != nil {
+			slog.Warn("queue temporary Antigravity conversation cleanup", "sessionID", id, "err", err)
+		}
+		e.NotifyAgyCleanup()
+	}()
+	// The caller bounds the entire operation. A crash leaves a durable
+	// cleanup record that becomes eligible once the operation has expired.
+	deadline, _ := ctx.Deadline()
+	if err := e.store.QueueAgyCleanup(ctx, id, deadline.Add(10*time.Second)); err != nil {
+		return err
+	}
+	return use(c, session)
+}
+
+func (e *Engine) NotifyAgyCleanup() {
+	select {
+	case e.agyCleanupWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) StartAgyCleanup() {
+	e.wg.Go(func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			e.cleanAgyConversations(e.auxCtx, time.Now())
+			select {
+			case <-e.auxCtx.Done():
+				return
+			case <-e.agyCleanupWake:
+			case <-ticker.C:
+			}
+		}
+	})
+}
+
+func (e *Engine) cleanAgyConversations(ctx context.Context, now time.Time) {
+	ids, err := e.store.ListAgyCleanup(ctx, now)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("list Antigravity cleanup records", "err", err)
+		}
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	paths := e.localAgentCandidates()
+	for _, id := range ids {
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := acp.CleanConversation(attempt, paths, id)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			err = e.store.FinishAgyCleanup(ctx, id)
+		} else {
+			slog.Warn("Antigravity conversation cleanup will retry", "sessionID", id, "err", err)
+			err = e.store.QueueAgyCleanup(ctx, id, now.Add(time.Hour))
+		}
+		if err != nil {
+			slog.Warn("update Antigravity cleanup record", "sessionID", id, "err", err)
+		}
+	}
+}

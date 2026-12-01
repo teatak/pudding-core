@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
@@ -95,7 +97,7 @@ func TestThreadEnablesHostDiscoveryAndExecution(t *testing.T) {
 	var out rpcOutput
 	c := Client{in: &out, messages: make(chan message, 1)}
 	c.messages <- message{ID: json.RawMessage("1"), Result: json.RawMessage(`{"thread":{"id":"thread-A"}}`)}
-	if _, err := c.Thread(t.Context(), "thread-A", t.TempDir(), "model", "http://127.0.0.1/local-agent-mcp"); err != nil {
+	if _, err := c.Thread(t.Context(), "thread-A", t.TempDir(), "model", "http://127.0.0.1/local-agent-mcp", store.ApprovalAsk); err != nil {
 		t.Fatal(err)
 	}
 	var request struct {
@@ -112,6 +114,44 @@ func TestThreadEnablesHostDiscoveryAndExecution(t *testing.T) {
 	slices.Sort(names)
 	if !slices.Equal(names, []string{"discover_tools", "run_tool"}) {
 		t.Fatalf("enabled host tools = %v", names)
+	}
+}
+
+func TestThreadApprovalModes(t *testing.T) {
+	for _, policy := range []struct {
+		mode              store.ApprovalMode
+		sandbox, approval string
+	}{
+		{store.ApprovalAsk, "read-only", "untrusted"},
+		{store.ApprovalAuto, "workspace-write", "on-request"},
+		{store.ApprovalFull, "danger-full-access", "never"},
+	} {
+		for _, prior := range []string{"", "thread-A"} {
+			method := "thread/start"
+			if prior != "" {
+				method = "thread/resume"
+			}
+			t.Run(string(policy.mode)+"/"+method, func(t *testing.T) {
+				var out rpcOutput
+				c := Client{in: &out, messages: make(chan message, 1)}
+				c.messages <- message{ID: json.RawMessage("1"), Result: json.RawMessage(`{"thread":{"id":"thread-A"}}`)}
+				id, err := c.Thread(t.Context(), prior, t.TempDir(), "model", "", policy.mode)
+				if err != nil || id != "thread-A" {
+					t.Fatalf("thread = %q, err = %v", id, err)
+				}
+				var request struct {
+					Method string
+					Params struct{ ThreadID, Sandbox, ApprovalPolicy, ApprovalsReviewer string }
+				}
+				if err := json.Unmarshal(out.Bytes(), &request); err != nil {
+					t.Fatal(err)
+				}
+				p := request.Params
+				if request.Method != method || p.ThreadID != prior || p.Sandbox != policy.sandbox || p.ApprovalPolicy != policy.approval || p.ApprovalsReviewer != "user" {
+					t.Fatalf("unexpected thread request: %s", out.Bytes())
+				}
+			})
+		}
 	}
 }
 

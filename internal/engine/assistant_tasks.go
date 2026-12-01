@@ -35,13 +35,17 @@ func (e *Engine) ListAssistantTasks(ctx context.Context, sessionID string) ([]As
 		}
 		seen[r.TaskID] = true
 		view := AssistantTaskView{AssistantTaskRun: r}
-		if !store.SubagentSettledStatus(r.Status) {
-			inputs, err := e.childPendingUserInputs(ctx, r.SessionID)
+		if r.Status == string(store.TurnRunning) {
+			inputs, err := e.pendingUserInputCount(ctx, r.SessionID, r.TurnID)
 			if err != nil {
 				return nil, err
 			}
 			view.PendingUserInputs = inputs
-			view.PendingApprovals = len(e.PendingApprovals(r.SessionID))
+			for _, approval := range e.PendingApprovals(r.SessionID) {
+				if approval.TurnID == r.TurnID {
+					view.PendingApprovals++
+				}
+			}
 		}
 		out = append(out, view)
 	}
@@ -125,6 +129,10 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 					ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey,
 					ProjectID: args.ProjectID, ModeLease: store.ModeLeaseSession,
 				}
+				if running := parentTurnModel(ctx); running != nil && running.config.LocalAgent != nil {
+					target.ReasoningEffort = running.config.LocalAgent.ReasoningEffort
+					target.ReasoningModelKey = running.modelKey()
+				}
 				// Project sessions use the Store's Code default, just like UI creation.
 				if target.ProjectID == "" {
 					target.ActiveMode = store.ModeWork
@@ -155,24 +163,22 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 			return fail(err)
 		}
 		if create {
-			if target.Provider == codexaccount.Provider {
-				if err := e.useDefaultAPIForDelegation(ctx, target); err != nil {
-					return fail(err)
-				}
-			}
 			if err := store.NormalizeSessionProviderModel(target); err != nil {
 				return fail(err)
 			}
 		}
-		if target.Provider == codexaccount.Provider {
-			return fail(errors.New("choose Antigravity or an API model for this assignment, or open the Codex conversation and send the message directly"))
-		}
-		resolved, err := e.resolveModel(ctx, target)
+		resolved, err := e.childModel(ctx, sessionID, target)
 		if err != nil {
 			return fail(err)
 		}
-		if err := e.configureWorkModel(ctx, sessionID, target, resolved); err != nil {
-			return fail(err)
+		if args.TaskID != "" && resolved.providerName == codexaccount.Provider {
+			account, err := e.store.AssignedTaskAccount(ctx, args.TaskID, resolved.providerName)
+			if err != nil {
+				return fail(err)
+			}
+			if account != "" && account != resolved.localAccountID {
+				return fail(codexaccount.ErrAccountChanged)
+			}
 		}
 		createdByAssistant := create
 		if !create {
@@ -251,9 +257,14 @@ func (e *Engine) wakeForAssistantTasks() {
 		if r.ResultCollected || !store.SubagentSettledStatus(r.Status) {
 			continue
 		}
-		// An assigned-work result can continue on agy without granting a desktop origin to the next turn.
+		// Bind the result to the turn that authorized this particular assignment.
+		origin, err := e.store.GetConversationTurn(ctx, sid, r.SourceTurnID)
+		if err != nil {
+			slog.Warn("load assigned work origin", "err", err)
+			return
+		}
 		ctx = WithRequestSource(ctx, assistantResultSource)
-		err = e.submitResultWake(ctx, SubmitInput{SessionID: sid, ClientMessageID: "assistant_task_wake_" + r.ResultMessageID(), Kind: "system", Text: "An assigned work execution has settled. Review its canonical assigned-work result, report the status and relevant outcome to the user with the work conversation link. Do not repeat completed work or treat the result as permission for a new task."}, page.Turns[len(page.Turns)-1])
+		err = e.submitResultWake(ctx, SubmitInput{SessionID: sid, ClientMessageID: "assistant_task_wake_" + r.ResultMessageID(), Kind: "system", Text: "An assigned work execution has settled. Review its canonical assigned-work result, report the status and relevant outcome to the user with the work conversation link. Do not repeat completed work or treat the result as permission for a new task."}, origin)
 		if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, ErrLocalAgentDesktop) {
 			slog.Warn("wake assistant for assigned work", "err", err)
 		}

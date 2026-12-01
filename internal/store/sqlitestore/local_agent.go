@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/store"
 )
@@ -32,10 +34,54 @@ func (s *Store) PutLocalAgentState(ctx context.Context, state *store.LocalAgentS
 		return err
 	}
 	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// Keep every context owned by this chat, including contexts replaced
+		// after a working-directory change. Archiving preserves ownership.
+		if state.Provider == acp.Provider && state.AgentSessionID != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO agy_conversations(agent_session_id,session_id)
+				VALUES(?,?) ON CONFLICT(agent_session_id) DO NOTHING`, state.AgentSessionID, state.SessionID); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO local_agent_sessions(session_id,provider,account_id,state) VALUES(?,?,?,?) ON CONFLICT(session_id,provider,account_id) DO UPDATE SET state=excluded.state`, state.SessionID, state.Provider, state.AccountID, string(data))
 		return err
 	})
 }
+
+// A NULL owner means either a disposable conversation, or a chat whose
+// permanent deletion committed. Archived chats still have an owner.
+func (s *Store) QueueAgyCleanup(ctx context.Context, agentID string, after time.Time) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO agy_conversations(agent_session_id,cleanup_after) VALUES(?,?)
+			ON CONFLICT(agent_session_id) DO UPDATE SET cleanup_after=excluded.cleanup_after WHERE session_id IS NULL`, agentID, unixMS(after))
+		return err
+	})
+}
+
+func (s *Store) ListAgyCleanup(ctx context.Context, now time.Time) ([]string, error) {
+	rows, err := s.readDB.QueryContext(ctx, `SELECT agent_session_id FROM agy_conversations
+		WHERE session_id IS NULL AND cleanup_after<=? ORDER BY cleanup_after,agent_session_id`, unixMS(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) FinishAgyCleanup(ctx context.Context, agentID string) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM agy_conversations WHERE agent_session_id=? AND session_id IS NULL`, agentID)
+		return err
+	})
+}
+
 func (s *Store) LookupSubmission(ctx context.Context, sessionID, clientID string) (*store.Turn, *store.QueuedInput, error) {
 	turn, err := scanTurn(s.readDB.QueryRowContext(ctx, `SELECT id,session_id,client_message_id,status,provider,model,mode,model_config,error,created_at,updated_at,retry_of_turn_id FROM turns WHERE session_id=? AND client_message_id=?`, sessionID, clientID))
 	if err == nil {
