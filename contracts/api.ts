@@ -321,6 +321,8 @@ export const projectGitCommitRequest = projectGitRootRequest.extend({
 });
 
 export const projectGitGenerateCommitMessageRequest = projectGitRootRequest.extend({
+  provider: z.string().trim().min(1),
+  model: z.string().trim().min(1),
   language: z.string().trim().max(64).optional(),
 });
 
@@ -670,7 +672,7 @@ export const message = z
     sessionID: z.string(),
     turnID: z.string(),
     role: z.enum(["user", "assistant", "tool", "system", "summary"]),
-    kind: z.enum(["text", "thought", "tool_use", "tool_result", "summary", "collaboration_result"]),
+    kind: z.enum(["text", "thought", "tool_use", "tool_result", "summary", "collaboration_result", "assistant_task_result"]),
     text: z.string(),
     parts: z.array(contentPart),
     turnIndex: z.number().int(),

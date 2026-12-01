@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/teatak/pudding-core/internal/contextbuilder"
+	"github.com/teatak/pudding-core/internal/prompt"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/sessionworkspace"
 	"github.com/teatak/pudding-core/internal/store"
@@ -36,6 +38,13 @@ func (e *Engine) ExternalProjectRules(ctx context.Context, sess *store.Session, 
 		return "", err
 	}
 	return contextbuilder.AppendProjectContext("", dirs), nil
+}
+
+func (e *Engine) ExternalUserInstructions() (string, error) {
+	if strings.TrimSpace(e.attachmentHome) == "" {
+		return "", nil
+	}
+	return prompt.LoadUserInstruction(e.attachmentHome)
 }
 
 // Track selections, never file contents. A running turn can reuse these references

@@ -12,8 +12,9 @@ type LocalAgentState struct {
 	Executable     string `json:"executable"`
 	CWD            string `json:"cwd"`
 	// Versions of instructions delivered to this ACP session.
-	ProjectRulesDigest string            `json:"projectRulesDigest,omitempty"`
-	GuideDigests       map[string]string `json:"guideDigests,omitempty"`
+	ProjectRulesDigest     string            `json:"projectRulesDigest,omitempty"`
+	UserInstructionsDigest string            `json:"userInstructionsDigest,omitempty"`
+	GuideDigests           map[string]string `json:"guideDigests,omitempty"`
 	LastTurnID         string            `json:"lastTurnID"`
 	ContextUsed        int               `json:"contextUsed"`
 	ContextSize        int               `json:"contextSize"`

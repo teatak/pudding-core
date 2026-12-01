@@ -62,6 +62,8 @@ type projectGitCommitReq struct {
 }
 
 type projectGitGenerateCommitMessageReq struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
 	RootID   string `json:"rootID"`
 	Language string `json:"language,omitempty"`
 }
@@ -200,11 +202,13 @@ func (s *Server) generateProjectGitCommitMessage(c *cart.Context) error {
 	if err := decode(c, &req); err != nil {
 		return badRequest(c, "invalid json body")
 	}
+	if strings.TrimSpace(req.Provider) == "" || strings.TrimSpace(req.Model) == "" {
+		return badRequest(c, "select a provider and model to generate a commit message")
+	}
 	_, repo, ok := s.projectGitRepository(c, req.RootID)
 	if !ok {
 		return nil
 	}
-	sessionID, _ := c.Param("id")
 
 	status, err := projectgit.ReadStatus(c.Request.Context(), repo)
 	if err != nil {
@@ -248,7 +252,10 @@ func (s *Server) generateProjectGitCommitMessage(c *cart.Context) error {
 		return nil
 	}
 
-	message, err := s.engine.GenerateCommitMessage(c.Request.Context(), sessionID, diffText, req.Language)
+	message, err := s.engine.GenerateCommitMessage(c.Request.Context(), req.Provider, req.Model, diffText, req.Language)
+	if errors.Is(err, engine.ErrLocalAgentDesktop) {
+		return localAgentFailure(c, err)
+	}
 	if errors.Is(err, engine.ErrNoModel) {
 		c.JSON(http.StatusBadRequest, map[string]string{"error": "no_model", "detail": err.Error()})
 		return nil

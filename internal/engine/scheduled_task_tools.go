@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
-	"strings"
 )
 
 func (e *Engine) scheduledToolDefinitions(ctx context.Context, sessionID string, defs []provider.ToolDef) ([]provider.ToolDef, error) {
@@ -83,6 +85,10 @@ func (e *Engine) executeScheduledTask(ctx context.Context, sessionID, turnID str
 	case "update", "delete":
 		payload, err = e.UpdateScheduledTask(ctx, args.TaskID, store.ScheduledTaskUpdate{Revision: args.Revision, Name: args.Name, Prompt: args.Prompt, Schedule: args.Schedule, Enabled: args.Enabled, Delete: args.Action == "delete"})
 	case "run":
+		// Host tools run on the accepted turn, outside its original HTTP request.
+		if parent := parentTurnModel(ctx); parent != nil && agentSourceAllowed(childOrigin(parent.config), acp.Provider) {
+			ctx = WithRequestSource(ctx, scheduledTaskSource)
+		}
 		payload, err = e.RunScheduledTask(ctx, args.TaskID, "tool_"+turnID+"_"+call.CallID)
 	default:
 		return fail(store.ErrInvalidSchedule)

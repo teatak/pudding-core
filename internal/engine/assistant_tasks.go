@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/store"
@@ -119,9 +118,10 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 						return fail(err)
 					}
 				}
+				providerName, model := inheritedWorkModel(ctx, parent)
 				target = &store.Session{
 					ID: store.NewID("session"), Title: strings.TrimSpace(args.Title),
-					Provider: parent.Provider, Model: parent.Model,
+					Provider: providerName, Model: model,
 					ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey,
 					ProjectID: args.ProjectID, ModeLease: store.ModeLeaseSession,
 				}
@@ -155,7 +155,7 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 			return fail(err)
 		}
 		if create {
-			if IsSupportedLocalAgent(target.Provider) {
+			if target.Provider == codexaccount.Provider {
 				if err := e.useDefaultAPIForDelegation(ctx, target); err != nil {
 					return fail(err)
 				}
@@ -164,21 +164,14 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 				return fail(err)
 			}
 		}
-		if target.Provider == acp.Provider {
-			return fail(errAntigravityInteractiveOnly)
-		}
 		if target.Provider == codexaccount.Provider {
-			return fail(errors.New("choose an API model for this assignment, or open the Codex conversation and send the message directly"))
+			return fail(errors.New("choose Antigravity or an API model for this assignment, or open the Codex conversation and send the message directly"))
 		}
 		resolved, err := e.resolveModel(ctx, target)
 		if err != nil {
 			return fail(err)
 		}
-		resolved.mode = initialMode(target)
-		if err := resolved.applyReasoningEffort(activeReasoningEffort("", target, resolved)); err != nil {
-			return fail(err)
-		}
-		if err := resolved.normalizeReasoningOptions(); err != nil {
+		if err := e.configureWorkModel(ctx, sessionID, target, resolved); err != nil {
 			return fail(err)
 		}
 		createdByAssistant := create
@@ -258,7 +251,9 @@ func (e *Engine) wakeForAssistantTasks() {
 		if r.ResultCollected || !store.SubagentSettledStatus(r.Status) {
 			continue
 		}
-		_, err = e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "assistant_task_wake_" + r.ResultMessageID(), Kind: "system", Text: "An assigned work execution has settled. Review its canonical assigned-work result, report the status and relevant outcome to the user with the work conversation link. Do not repeat completed work or treat the result as permission for a new task."})
+		// An assigned-work result can continue on agy without granting a desktop origin to the next turn.
+		ctx = WithRequestSource(ctx, assistantResultSource)
+		err = e.submitResultWake(ctx, SubmitInput{SessionID: sid, ClientMessageID: "assistant_task_wake_" + r.ResultMessageID(), Kind: "system", Text: "An assigned work execution has settled. Review its canonical assigned-work result, report the status and relevant outcome to the user with the work conversation link. Do not repeat completed work or treat the result as permission for a new task."}, page.Turns[len(page.Turns)-1])
 		if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, ErrLocalAgentDesktop) {
 			slog.Warn("wake assistant for assigned work", "err", err)
 		}

@@ -198,14 +198,14 @@ type promptHandlers struct {
 	permissions int
 }
 
-func Open(ctx context.Context, paths []string, cwd string) (*Client, error) {
+func Open(ctx context.Context, paths []string, cwd string, flags ...string) (*Client, error) {
 	var failures []error
 	if len(paths) == 0 {
 		return nil, errors.New("Antigravity CLI not found; install agy or add its directory to PATH")
 	}
 	for _, p := range paths {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		c, err := start(attempt, p, cwd)
+		c, err := start(attempt, p, cwd, flags...)
 		cancel()
 		if err == nil {
 			return c, nil
@@ -217,8 +217,8 @@ func Open(ctx context.Context, paths []string, cwd string) (*Client, error) {
 	}
 	return nil, errors.Join(failures...)
 }
-func start(ctx context.Context, executable, cwd string) (*Client, error) {
-	cmd := exec.Command(executable, "acp")
+func start(ctx context.Context, executable, cwd string, flags ...string) (*Client, error) {
+	cmd := exec.Command(executable, append([]string{"acp"}, flags...)...)
 	cmd.Dir = cwd
 	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
 	configureProcess(cmd)

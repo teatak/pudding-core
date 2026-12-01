@@ -196,6 +196,42 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		return string(data)
 	}
+	t.Run("independent commit drafts use only the selected model and staged changes", func(t *testing.T) {
+		root := t.TempDir()
+		runProjectGit(t, root, "init", "--quiet")
+		for _, file := range []string{"included.txt", "unrelated.txt"} {
+			if err := os.WriteFile(filepath.Join(root, file), []byte(file), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runProjectGit(t, root, "add", "included.txt")
+		createProjectSession(t, ms, "draft-project", "draft-session", root)
+		path := "/sessions/draft-session/project/"
+		var tree struct{ Roots []projectRootView }
+		requestFrom(t, "desktop", "GET", path+"tree", nil, 200, &tree)
+		body := map[string]string{"rootID": tree.Roots[0].ID, "language": "en"}
+		path += "git/commit/draft"
+		requestFrom(t, "desktop", "POST", path, body, 400, nil)
+		for _, test := range []struct{ provider, model, prefix string }{{codexaccount.Provider, "fixture-model", "fixture reply"}, {acp.Provider, "pro", "pro/"}} {
+			body["provider"], body["model"] = test.provider, test.model
+			requestFrom(t, "remote", "POST", path, body, 403, nil)
+			var result projectGitGenerateCommitMessageResp
+			requestFrom(t, "desktop", "POST", path, body, 200, &result)
+			if !strings.HasPrefix(result.Message, test.prefix) || !strings.Contains(result.Message, "included.txt") || strings.Contains(result.Message, "unrelated.txt") {
+				t.Fatalf("wrong draft from %s: %q", test.provider, result.Message)
+			}
+			body["model"] = "removed"
+			var failure map[string]string
+			requestFrom(t, "desktop", "POST", path, body, 400, &failure)
+			if failure["error"] != "no_model" {
+				t.Fatalf("removed model: %v", failure)
+			}
+		}
+		sess, err := ms.GetSession(ctx, "draft-session")
+		if err != nil || sess.Model != "mock" || sess.Provider != "mock" {
+			t.Fatalf("draft changed session model: %+v %v", sess, err)
+		}
+	})
 	t.Run("agy delegates to Codex and follows up", func(t *testing.T) {
 		eng.SetLocalHostEndpoint(srv.URL + "/local-agent-mcp")
 		defer eng.SetLocalHostEndpoint("")
@@ -215,12 +251,6 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		if child.Provider != codexaccount.Provider || child.Model != "fixture-model" {
 			t.Fatalf("wrong model: %s/%s", child.Provider, child.Model)
 		}
-		initial, err := ms.ListTurnsPage(ctx, parent.ID, "", 4)
-		if err != nil || len(initial.Turns) != 1 || initial.Turns[0].Status != store.TurnCompleted {
-			t.Fatalf("child completion started another Antigravity turn: %+v %v", initial, err)
-		}
-		requestFrom(t, "desktop", http.MethodPost, "/sessions/"+parent.ID+"/submit", map[string]string{"clientMessageID": "review-results", "text": "Review the Codex result"}, http.StatusAccepted, nil)
-		eng.Wait()
 		page, err := ms.ListTurnsPage(ctx, child.ID, "", 3)
 		if err != nil || len(page.Turns) != 2 {
 			t.Fatalf("expected two turns in child: %+v, %v", page, err)
@@ -233,8 +263,8 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			}
 		}
 		parentPage, err := ms.ListTurnsPage(ctx, parent.ID, "", 4)
-		if err != nil || len(parentPage.Turns) != 2 || parentPage.Turns[1].ClientMessageID != "review-results" {
-			t.Fatalf("expected a user-initiated parent continuation: %+v %v", parentPage, err)
+		if err != nil || len(parentPage.Turns) != 2 || parentPage.Turns[0].Status != store.TurnCompleted || parentPage.Turns[1].Status != store.TurnCompleted || parentPage.Turns[1].ClientMessageID != "collaboration_wake_"+page.Turns[0].ID+"_" {
+			t.Fatalf("expected the Codex child result to wake its Antigravity parent: %+v %v", parentPage, err)
 		}
 		received := false
 		for _, msg := range parentPage.Turns[1].Messages {
@@ -594,7 +624,14 @@ func TestLocalAgentHostMCP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	writeUserPrompt := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "pudding.md"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	writeGuides("V1")
+	writeUserPrompt("HOST_USER_V1")
 	submit, err := eng.Submit(ctx, engine.SubmitInput{SessionID: "host", ClientMessageID: "one", Text: "hold"})
 	if err != nil {
 		t.Fatal(err)
@@ -643,8 +680,8 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatalf("ACP prompt %d not received", want)
 		return ""
 	}
-	if text := promptText(1); !strings.Contains(text, "HOST_RULE_V1") || strings.Contains(text, "HOST_SKILL_V1") {
-		t.Fatalf("prompt must supply current project rules without loading unselected Skills: %s", text)
+	if text := promptText(1); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, `"userInstructions"`) || strings.Contains(text, "HOST_SKILL_V1") {
+		t.Fatalf("prompt must supply current project and user rules without loading unselected Skills: %s", text)
 	}
 	log, err := os.ReadFile(filepath.Join(state.CWD, "rpc.log"))
 	if err != nil {
@@ -765,18 +802,19 @@ func TestLocalAgentHostMCP(t *testing.T) {
 			t.Fatalf("query %q did not return the required schema: %+v", query, catalog.Matches)
 		}
 	}
-	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "host-refresh") {
+	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, "host-refresh") {
 		t.Fatalf("initial rules or skill catalog missing: %s", text)
 	}
 	batchText := hostText("discover_tools", map[string]any{"queries": []string{tool.FileRead, tool.FileSlice, tool.FileRead}})
 	var batchCatalog struct {
 		Matches             []debugMCPTool `json:"matches"`
 		ProjectInstructions *string        `json:"projectInstructions"`
+		UserInstructions    *string        `json:"userInstructions"`
 	}
 	if err := json.Unmarshal([]byte(batchText), &batchCatalog); err != nil {
 		t.Fatal(err)
 	}
-	if len(batchCatalog.Matches) != 2 || batchCatalog.ProjectInstructions != nil || strings.Contains(batchText, "HOST_RULE_V1") {
+	if len(batchCatalog.Matches) != 2 || batchCatalog.ProjectInstructions != nil || batchCatalog.UserInstructions != nil || strings.Contains(batchText, "HOST_RULE_V1") || strings.Contains(batchText, "HOST_USER_V1") {
 		t.Fatalf("unexpected batch catalog or repeated rules: %s", batchText)
 	}
 	batchNames := map[string]bool{}
@@ -876,11 +914,12 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatal("idle host executed a call")
 	}
 	writeGuides("V3")
+	writeUserPrompt("HOST_USER_V3")
 	if _, err := eng.Submit(ctx, engine.SubmitInput{SessionID: "host", ClientMessageID: "next", Text: "hold"}); err != nil {
 		t.Fatal(err)
 	}
-	if text := promptText(2); !strings.Contains(text, "HOST_RULE_V3") || strings.Count(text, "HOST_SKILL_V3") != 1 || strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "HOST_SKILL_V2") || !strings.Contains(text, plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID) {
-		t.Fatalf("next prompt must refresh rules, selected Skills and loaded plugins: %s", text)
+	if text := promptText(2); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_USER_V3") || strings.Count(text, "HOST_SKILL_V3") != 1 || strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "HOST_USER_V1") || strings.Contains(text, "HOST_SKILL_V2") || !strings.Contains(text, plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID) {
+		t.Fatalf("next prompt must refresh rules, user instructions, selected Skills and loaded plugins: %s", text)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -890,8 +929,18 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_SKILL_V3") || strings.Contains(text, "HOST_SKILL_V2") {
+	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_USER_V3") || !strings.Contains(text, "HOST_SKILL_V3") || strings.Contains(text, "HOST_SKILL_V2") || strings.Contains(text, "HOST_USER_V1") {
 		t.Fatalf("next turn did not refresh selected instructions: %s", text)
+	}
+	writeUserPrompt("")
+	if text := hostText("discover_tools", map[string]any{"query": tool.FileRead}); !strings.Contains(text, `"userInstructions":""`) || strings.Contains(text, "HOST_USER_V3") {
+		t.Fatalf("clearing pudding.md must deliver an empty userInstructions update once: %s", text)
+	}
+	if text := hostText("discover_tools", map[string]any{"query": tool.FileRead}); strings.Contains(text, "userInstructions") {
+		t.Fatalf("cleared userInstructions repeated unexpectedly: %s", text)
+	}
+	if text := hostText("discover_tools", map[string]any{}); strings.Contains(text, "userInstructions") || strings.Contains(text, "HOST_USER_V3") {
+		t.Fatalf("unfiltered catalog must omit empty userInstructions: %s", text)
 	}
 	if err := eng.Cancel("host"); err != nil {
 		t.Fatal(err)

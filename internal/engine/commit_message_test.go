@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/teatak/pudding-core/internal/event"
@@ -46,10 +47,8 @@ func TestCleanCommitMessage(t *testing.T) {
 func TestGenerateCommitMessageWithMock(t *testing.T) {
 	st := storetest.New(t)
 	ctx := context.Background()
-	if err := st.CreateSession(ctx, &store.Session{
-		ID:       "s",
-		Provider: "mock",
-		Model:    "mock-model",
+	if err := st.PutProviderProfile(ctx, &store.ProviderProfile{
+		ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "mock-model"}, {ID: "retired", Unavailable: true}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +64,12 @@ func TestGenerateCommitMessageWithMock(t *testing.T) {
 		st,
 	)
 
-	got, err := eng.GenerateCommitMessage(ctx, "s", "diff --git a/test.txt b/test.txt\n+hello", "en")
+	for _, selection := range [][2]string{{"", ""}, {"removed", "mock-model"}, {"mock", "removed"}, {"mock", "retired"}} {
+		if _, err := eng.GenerateCommitMessage(ctx, selection[0], selection[1], "synthetic diff", "en"); !errors.Is(err, ErrNoModel) {
+			t.Fatalf("invalid selection %v: %v", selection, err)
+		}
+	}
+	got, err := eng.GenerateCommitMessage(ctx, "mock", "mock-model", "diff --git a/test.txt b/test.txt\n+hello", "en")
 	if err != nil {
 		t.Fatal(err)
 	}

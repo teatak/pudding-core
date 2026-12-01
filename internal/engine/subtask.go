@@ -11,7 +11,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
@@ -204,20 +203,13 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 		e.collaborationMu.Unlock()
 		return nil, err
 	}
-	child := &store.Session{ID: store.NewID("session"), Title: strings.TrimSpace(args.Title), Provider: parent.Provider, Model: parent.Model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
-	if running := parentTurnModel(ctx); running != nil {
-		child.Provider, child.Model = running.providerName, running.model
-	}
+	providerName, model := inheritedWorkModel(ctx, parent)
+	child := &store.Session{ID: store.NewID("session"), Title: strings.TrimSpace(args.Title), Provider: providerName, Model: model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
 	if args.Provider != "" {
 		if child.Provider != args.Provider || child.Model != args.Model {
 			child.ReasoningModelKey, child.ReasoningEffort = "", ""
 		}
 		child.Provider, child.Model = args.Provider, args.Model
-	} else if child.Provider == acp.Provider {
-		if err := e.useDefaultAPIForDelegation(ctx, child); err != nil {
-			e.collaborationMu.Unlock()
-			return nil, err
-		}
 	}
 	// Capability grants scoped only to this parent turn do not transfer.
 	for _, id := range parent.LoadedPluginIDs {
@@ -366,24 +358,30 @@ func (e *Engine) wakeForChildResults(parentID string) {
 	if err != nil || childTurnID == "" {
 		return
 	}
-	previous := page.Turns[len(page.Turns)-1]
-	origin, _, err := e.store.LookupSubmission(ctx, parentID, previous.ClientMessageID)
-	if err != nil {
-		slog.Warn("read parent turn for child results", "err", err)
-		return
-	}
-	if origin != nil && len(origin.ModelConfig) > 0 {
-		var cfg provider.ModelConfig
-		if err := json.Unmarshal(origin.ModelConfig, &cfg); err != nil {
-			slog.Warn("read parent model for child results", "err", err)
-			return
-		}
-		ctx = WithRequestSource(ctx, childOrigin(cfg))
-	}
-	_, err = e.Submit(ctx, SubmitInput{collaborationWake: origin, SessionID: parentID, ClientMessageID: "collaboration_wake_" + childTurnID + "_", Kind: "system", Text: "Child conversations have updated results. Review the latest canonical child results and continue the user's task. Do not repeat completed actions."})
-	if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, errAntigravityInteractiveOnly) {
+	in := SubmitInput{SessionID: parentID, ClientMessageID: "collaboration_wake_" + childTurnID + "_", Kind: "system", Text: "Child conversations have updated results. Review the latest canonical child results and continue the user's task. Do not repeat completed actions."}
+	err = e.submitResultWake(ctx, in, page.Turns[len(page.Turns)-1])
+	if err != nil && !errors.Is(err, ErrTurnRunning) && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, ErrLocalAgentDesktop) {
 		slog.Warn("wake parent for child results", "sessionID", parentID, "err", err)
 	}
+}
+
+func (e *Engine) submitResultWake(ctx context.Context, in SubmitInput, previous *store.ConversationTurn) error {
+	origin, _, err := e.store.LookupSubmission(ctx, in.SessionID, previous.ClientMessageID)
+	if err != nil {
+		return err
+	}
+	if origin != nil && len(origin.ModelConfig) > 0 {
+		if ctx.Value(requestSourceKey{}) == nil {
+			var cfg provider.ModelConfig
+			if err := json.Unmarshal(origin.ModelConfig, &cfg); err != nil {
+				return err
+			}
+			ctx = WithRequestSource(ctx, childOrigin(cfg))
+		}
+		in.collaborationWake = origin
+	}
+	_, err = e.Submit(ctx, in)
+	return err
 }
 
 func (e *Engine) childSlotAvailable(ctx context.Context, sessionID string) (bool, error) {

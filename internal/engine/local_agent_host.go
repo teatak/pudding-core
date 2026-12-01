@@ -23,7 +23,8 @@ type localAgentHost struct {
 	name      string
 	turn      *LocalHostTurn // protected by Engine.localMu
 
-	projectRulesDigest string // protected by Engine.localMu
+	projectRulesDigest     string // protected by Engine.localMu
+	userInstructionsDigest string // protected by Engine.localMu
 }
 type LocalHostTurn struct {
 	SessionID    string
@@ -37,7 +38,8 @@ type LocalHostTurn struct {
 	guideMu      sync.Mutex
 	guideDigests map[string]string
 
-	projectRulesDigest string
+	projectRulesDigest     string
+	userInstructionsDigest string
 }
 
 // Resolve live instructions before the model runs, so refreshing them does not
@@ -48,6 +50,10 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 		return "", err
 	}
 	rules, err := e.ExternalProjectRules(ctx, sess, turn.TurnID)
+	if err != nil {
+		return "", err
+	}
+	userInstructions, err := e.ExternalUserInstructions()
 	if err != nil {
 		return "", err
 	}
@@ -65,13 +71,16 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	if turn.SyncProjectRules(rules) {
 		contextPayload["projectInstructions"] = rules
 	}
+	if turn.SyncUserInstructions(userInstructions) {
+		contextPayload["userInstructions"] = userInstructions
+	}
 	current, err := json.Marshal(contextPayload)
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("You are running inside Pudding. The %s MCP server provides this conversation's tools, including access to its attachments, plugins, and widgets. "+
 		"For a requested tool test, report the specified tool's actual result or unavailability. Honor a denied operation across tools. "+
-		"Current projectInstructions are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
+		"Current projectInstructions and userInstructions (from <home>/pudding.md, lower priority than system/tool rules) are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
 		"Do not call tools for greetings or other requests that need no tools. Use discover_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
 		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call run_tool directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
 		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server.\n\nCurrent Pudding context:\n%s", hostName, current), nil
@@ -133,17 +142,33 @@ func (t *LocalHostTurn) SyncProjectRules(rules string) bool {
 	return true
 }
 
-func (e *Engine) localHostProjectRulesSnapshot(secret string) string {
+// SyncUserInstructions 记录本轮本地宿主已下发的最新用户个性化指令（<home>/pudding.md），并返回内容是否发生变化。
+func (t *LocalHostTurn) SyncUserInstructions(instructions string) bool {
+	t.guideMu.Lock()
+	defer t.guideMu.Unlock()
+	digest := ""
+	if instructions != "" {
+		hash := sha256.Sum256([]byte(instructions))
+		digest = hex.EncodeToString(hash[:])
+	}
+	if t.userInstructionsDigest == digest {
+		return false
+	}
+	t.userInstructionsDigest = digest
+	return true
+}
+
+func (e *Engine) localHostRulesSnapshot(secret string) (string, string) {
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	host := e.localHosts[secret]
 	if host == nil {
-		return ""
+		return "", ""
 	}
-	return host.projectRulesDigest
+	return host.projectRulesDigest, host.userInstructionsDigest
 }
 
-func (e *Engine) commitLocalHostProjectRules(secret string, turn *LocalHostTurn) {
+func (e *Engine) commitLocalHostRules(secret string, turn *LocalHostTurn) {
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	host := e.localHosts[secret]
@@ -151,6 +176,7 @@ func (e *Engine) commitLocalHostProjectRules(secret string, turn *LocalHostTurn)
 		return
 	}
 	host.projectRulesDigest = turn.projectRulesDigest
+	host.userInstructionsDigest = turn.userInstructionsDigest
 }
 
 func (e *Engine) SetLocalHostEndpoint(endpoint string) { e.localHostEndpoint = endpoint }

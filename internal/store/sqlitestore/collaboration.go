@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/event"
@@ -259,30 +258,6 @@ func (s *Store) ChildDispatchModelConfig(ctx context.Context, childID string) (s
 		return "", nil, nil
 	}
 	return provider, cfg, err
-}
-
-// Older queues contain local-agent turns admitted before delegated Antigravity
-// work was disabled. Match the originating dispatch or parent turn so ordinary
-// user messages queued on the same session can still run after a restart.
-func (s *Store) IsDelegatedInput(ctx context.Context, sessionID, clientMessageID string) (bool, error) {
-	var lookup string
-	switch {
-	case strings.HasPrefix(clientMessageID, "dispatch_"):
-		lookup = `SELECT EXISTS(SELECT 1 FROM session_dispatches WHERE child_session_id=?
-			AND 'dispatch_'||parent_turn_id||'_'||call_id=?)`
-	case strings.HasPrefix(clientMessageID, "collaboration_"):
-		lookup = `SELECT EXISTS(SELECT 1 FROM session_children c JOIN turns t ON t.session_id=c.parent_session_id
-			WHERE c.child_session_id=? AND instr(?, 'collaboration_'||t.id||'_')=1)`
-	case strings.HasPrefix(clientMessageID, "assistant_task_"):
-		lookup = `SELECT EXISTS(SELECT 1 FROM assistant_tasks a JOIN assistant_task_dispatches d ON d.task_id=a.id
-			WHERE a.session_id=? AND d.client_message_id=?)`
-	default:
-		return false, nil
-	}
-	defer s.readLock()()
-	var delegated bool
-	err := s.readDB.QueryRowContext(ctx, lookup, sessionID, clientMessageID).Scan(&delegated)
-	return delegated, err
 }
 
 func (s *Store) QueueChildInput(ctx context.Context, parentID, parentTurnID string, in store.QueueInputInput) (*store.QueueInputResult, error) {

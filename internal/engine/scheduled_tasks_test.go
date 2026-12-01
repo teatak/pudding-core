@@ -8,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -253,6 +256,88 @@ func TestScheduledTaskMissedAndAcceptedBeforeRestart(t *testing.T) {
 		if len(runs) != 1 {
 			t.Fatal("duplicate after restart")
 		}
+	}
+}
+
+func TestScheduledTaskUsesCurrentPuddyModel(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	eng.attachmentHome = t.TempDir()
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	p, err := st.OpenAssistant(ctx, "Puddy", acp.Provider, "flash", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := eng.CreateScheduledTask(ctx, store.ScheduledTaskCreate{RequestID: "agy", SessionID: p.Assistant.SessionID, Name: "Check", Prompt: "scheduled check", Schedule: store.TaskSchedule{Kind: "daily", Timezone: "UTC", Time: "09:00"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.scheduledTick(ctx, *task.NextAt, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	tasks, err := eng.ScheduledTasks(ctx, p.Assistant.SessionID, false)
+	if err != nil || len(tasks) != 1 || tasks[0].LatestRun == nil {
+		t.Fatalf("schedule history: %+v %v", tasks, err)
+	}
+	run := tasks[0].LatestRun
+	if run.Source != "scheduled" || run.Status != "completed" {
+		t.Fatalf("timer did not execute: %+v", run)
+	}
+	turn, _, err := st.LookupSubmission(ctx, run.SessionID, run.ClientMessageID)
+	if err != nil || turn == nil || turn.Provider != acp.Provider || turn.Model != "flash" {
+		t.Fatalf("scheduled model: %+v %v", turn, err)
+	}
+
+	eng.codexAccounts = codexaccount.New(t.TempDir(), nil)
+	codex, model := codexaccount.Provider, "fixture"
+	if _, err := st.UpdateSession(ctx, run.SessionID, store.SessionUpdate{Provider: &codex, Model: &model}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.scheduledTick(ctx, *tasks[0].NextAt, false); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := st.ListScheduledTaskRuns(ctx, task.ID, 2, 0)
+	if err != nil || len(runs) != 2 || runs[0].Handoff != "failed" || runs[0].Reason != "Codex requires a manual start for scheduled tasks" {
+		t.Fatalf("scheduled Codex refusal: %+v %v", runs, err)
+	}
+}
+
+func TestScheduledTaskRunToolQueuesAntigravityOnItsOwnConversation(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	eng.attachmentHome = t.TempDir()
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	agy, model := acp.Provider, "flash"
+	if _, err := st.UpdateSession(ctx, "root", store.SessionUpdate{Provider: &agy, Model: &model}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := eng.CreateScheduledTask(ctx, store.ScheduledTaskCreate{RequestID: "review", SessionID: "root", Name: "Check", Prompt: "check now", Schedule: store.TaskSchedule{Kind: "daily", Timezone: "UTC", Time: "09:00"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := &resolvedModel{providerName: agy, model: model, config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
+	if err := parent.refreshConfigJSON(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "user", UserMessageID: "input", Provider: agy, Model: model, ModelConfig: parent.configJSON, UserText: "run the existing task now"}); err != nil {
+		t.Fatal(err)
+	}
+	callCtx := context.WithValue(ctx, parentTurnModelKey{}, parent)
+	args, _ := json.Marshal(map[string]string{"action": "run", "taskID": task.ID})
+	reply := eng.executeScheduledTask(callCtx, "root", "parent", tool.Call{Name: tool.ScheduledTask, CallID: "run", Args: args})
+	var body struct{ Result ScheduledRunView }
+	if !reply.Ok || json.Unmarshal([]byte(reply.Content), &body) != nil || body.Result.Status != "queued" {
+		t.Fatalf("run now should queue behind its caller: %+v", reply)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "parent", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	eng.TryDrainQueued("root")
+	eng.Wait()
+	executed, _, err := st.LookupSubmission(ctx, "root", body.Result.ClientMessageID)
+	if err != nil || executed == nil || executed.Provider != agy || executed.Status != store.TurnCompleted {
+		t.Fatalf("queued agy task: %+v %v", executed, err)
 	}
 }
 

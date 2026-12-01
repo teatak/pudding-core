@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/provider"
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 const commitMessageSystemPromptTemplate = `You generate concise, high-quality Git commit messages based on provided git diffs and status.
@@ -59,47 +61,54 @@ const (
 	commitMessageMaxDiffBytes    = 64 * 1024
 )
 
-func (e *Engine) GenerateCommitMessage(ctx context.Context, sessionID, diffText, language string) (string, error) {
-	sess, err := e.store.GetSession(ctx, sessionID)
-	if err != nil {
-		return "", err
+func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID, diffText, language string) (string, error) {
+	if providerID == "" || modelID == "" {
+		return "", ErrNoModel
 	}
-	resolved, err := e.resolveModel(ctx, sess)
-	if err != nil {
-		return "", err
-	}
-	if acp.IsProvider(resolved.providerName) {
-		resolved, err = e.auxiliaryModel(ctx)
-		if err != nil {
-			return "", fmt.Errorf("%w: configure an API model to generate a commit message, or write it manually", err)
-		}
-	}
-	client, err := e.resolver.Resolve(ctx, resolved.providerName)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrProviderConfig, err)
-	}
-
 	trimmedDiff := strings.TrimSpace(diffText)
 	if len(trimmedDiff) > commitMessageMaxDiffBytes {
 		trimmedDiff = trimmedDiff[:commitMessageMaxDiffBytes] + "\n\n[diff truncated]"
 	}
 
+	system := fmt.Sprintf(commitMessageSystemPromptTemplate, resolveCommitMessageLanguage(language))
+	prompt := fmt.Sprintf(commitMessageUserTemplate, trimmedDiff)
+	if acp.IsProvider(providerID) {
+		if !IsDesktopRequest(ctx) {
+			return "", ErrLocalAgentDesktop
+		}
+		return e.localCommitMessage(ctx, providerID, modelID, system+"\nUse only the supplied diff. Do not call tools.\n\n"+prompt)
+	}
+	profile, err := e.config.GetProviderProfile(ctx, providerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", ErrNoModel
+	}
+	if err != nil {
+		return "", err
+	}
+	entry, ok := profile.ModelByID(modelID)
+	if !ok || entry.Unavailable {
+		return "", ErrNoModel
+	}
+	client, err := e.resolver.Resolve(ctx, providerID)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrProviderConfig, err)
+	}
 	genCtx, cancel := context.WithTimeout(ctx, commitMessageTimeout)
 	defer cancel()
 
-	cfg := commitMessageConfig(resolved.config)
+	cfg := commitMessageConfig(modelConfigFromEntry(entry))
 	req := provider.Request{
-		Model:  resolved.model,
-		System: fmt.Sprintf(commitMessageSystemPromptTemplate, resolveCommitMessageLanguage(language)),
+		Model:  modelID,
+		System: system,
 		Messages: []provider.Message{
-			{Role: provider.RoleUser, Text: fmt.Sprintf(commitMessageUserTemplate, trimmedDiff)},
+			{Role: provider.RoleUser, Text: prompt},
 		},
 		Config: cfg,
 	}
 
-	estimate, err := contextbuilder.EstimateRequest(req, resolved.protocol)
+	estimate, err := contextbuilder.EstimateRequest(req, profile.Protocol)
 	if err == nil {
-		_ = limitRequestOutput(&req, resolved.protocol, estimate.Total())
+		_ = limitRequestOutput(&req, profile.Protocol, estimate.Total())
 	}
 
 	ch, err := client.Stream(genCtx, req)

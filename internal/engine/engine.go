@@ -490,8 +490,9 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 			return out, err
 		}
 	} else {
-		if interactiveAgentRequest(ctx) && (kind != "system" || in.retryOfTurnID != "" || in.collaborationWake != nil) {
-			resolved.config.ConversationSource, _ = ctx.Value(requestSourceKey{}).(string)
+		source, _ := ctx.Value(requestSourceKey{}).(string)
+		if (isInteractiveAgentSource(source) || isTaskAgentSource(source)) && (kind != "system" || in.retryOfTurnID != "" || in.collaborationWake != nil) {
+			resolved.config.ConversationSource = source
 			if err := resolved.refreshConfigJSON(); err != nil {
 				return nil, err
 			}
@@ -1530,16 +1531,6 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 		return
 	}
 
-	if res.Input.Provider == acp.Provider {
-		delegated, err := e.store.IsDelegatedInput(turnCtx, sessionID, res.Input.ClientMessageID)
-		if delegated {
-			err = errAntigravityInteractiveOnly
-		}
-		if err != nil {
-			e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, err.Error(), nil)
-			return
-		}
-	}
 	var cfg provider.ModelConfig
 	if len(res.Input.ModelConfig) > 0 {
 		if err := json.Unmarshal(res.Input.ModelConfig, &cfg); err != nil {

@@ -12,7 +12,7 @@ import (
 )
 
 var localHostTools = []debugMCPTool{
-	{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction. Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16}},"additionalProperties":false}`)},
+	{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction. Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16}},"additionalProperties":false}`)},
 	{Name: "run_tool", Description: "Execute a Pudding tool in the current conversation and user turn. Use the exact tool name and arguments from discover_tools. No bindingID or turnID is needed. All operations inherit the conversation's permissions. Read updated projectInstructions and instructions in results.", InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
 }
 
@@ -138,6 +138,14 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 			if len(queries) > 0 && !changed {
 				delete(catalog, "projectInstructions")
 			}
+		}
+		userInstructions, err := s.engine.ExternalUserInstructions()
+		if err != nil {
+			return nil, err
+		}
+		userChanged := turn.SyncUserInstructions(userInstructions)
+		if (len(queries) == 0 && userInstructions != "") || userChanged {
+			catalog["userInstructions"] = userInstructions
 		}
 		guides := catalog["instructions"].(map[string]json.RawMessage)
 		if err := turn.FilterGuides(guides, len(queries) == 0); err != nil {

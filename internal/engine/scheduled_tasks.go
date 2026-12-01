@@ -379,6 +379,9 @@ func (e *Engine) submitScheduledRun(ctx context.Context, r *store.ScheduledTaskR
 		e.mu.Lock()
 		runtimeID := e.scheduledRuntimeIDs[r.SessionID]
 		e.mu.Unlock()
+		if r.Source == "scheduled" {
+			ctx = WithRequestSource(ctx, scheduledTaskSource)
+		}
 		_, err = e.Submit(plugin.WithRuntimeID(ctx, runtimeID), SubmitInput{SessionID: r.SessionID, ClientMessageID: r.ClientMessageID, Text: r.Prompt})
 		if err != nil {
 			if ctx.Err() != nil {

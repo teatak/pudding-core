@@ -351,8 +351,8 @@ func TestLocalAgentConversation(t *testing.T) {
 	if err != nil || usage.ContextWindow != 10000 || usage.ContextEstimatedTokens != 123 || usage.RequestCount != 1 || usage.LastPromptTokens != 20 || usage.LastOutputTokens != 10 {
 		t.Fatalf("usage: %+v %v", usage, err)
 	}
-	if _, err = e.GenerateCommitMessage(ctx, "acp", "diff", "en"); !errors.Is(err, ErrNoModel) {
-		t.Fatalf("auxiliary model: %v", err)
+	if _, err = e.GenerateCommitMessage(ctx, acp.Provider, "not-listed", "diff", "en"); !errors.Is(err, ErrNoModel) {
+		t.Fatalf("unavailable commit model: %v", err)
 	}
 	// A visible widget/browser accompanies ordinary follow-up messages. Keep
 	// the structured canonical context and send its neutral text to ACP.
@@ -1446,5 +1446,40 @@ func TestLocalAgentPendingHistoryBounds(t *testing.T) {
 	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-14", true)
 	if err != nil || len(history) != 0 {
 		t.Fatal("already acknowledged history was replayed")
+	}
+}
+
+func TestLocalHostTurnUserInstructionsSync(t *testing.T) {
+	home := t.TempDir()
+	e := &Engine{attachmentHome: home}
+	got, err := e.ExternalUserInstructions()
+	if err != nil || got != "" {
+		t.Fatalf("missing pudding.md: %q, %v", got, err)
+	}
+	turn := &LocalHostTurn{}
+	if turn.SyncUserInstructions("") {
+		t.Fatal("initial empty user instructions must be omitted")
+	}
+	if err := os.WriteFile(filepath.Join(home, "pudding.md"), []byte("  Prefer concise progress updates.  \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = e.ExternalUserInstructions()
+	if err != nil || got != "Prefer concise progress updates." {
+		t.Fatalf("loaded pudding.md: %q, %v", got, err)
+	}
+	if !turn.SyncUserInstructions(got) {
+		t.Fatal("first non-empty user instructions must be sent")
+	}
+	if turn.SyncUserInstructions(got) {
+		t.Fatal("unchanged user instructions must be skipped")
+	}
+	if !turn.SyncUserInstructions("Updated preference.") {
+		t.Fatal("changed user instructions must be sent")
+	}
+	if !turn.SyncUserInstructions("") {
+		t.Fatal("clearing non-empty user instructions must send one empty update")
+	}
+	if turn.SyncUserInstructions("") {
+		t.Fatal("subsequent empty user instructions must be skipped")
 	}
 }

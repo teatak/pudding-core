@@ -30,6 +30,10 @@ const RequestSourceHeader = "X-Pudding-Request-Source"
 
 const remoteConversationSource = "remote-conversation"
 
+// Set for a due occurrence or an accepted turn running its own scheduled task.
+const scheduledTaskSource = "scheduled-task"
+const assistantResultSource = "assistant-task-result"
+
 type requestSourceKey struct{}
 
 func WithRequestSource(ctx context.Context, source string) context.Context {
@@ -49,6 +53,14 @@ func isInteractiveAgentSource(source string) bool {
 	return source == "desktop" || source == remoteConversationSource
 }
 
+func isTaskAgentSource(source string) bool {
+	return source == scheduledTaskSource || source == assistantResultSource
+}
+
+func agentSourceAllowed(source, providerName string) bool {
+	return isInteractiveAgentSource(source) || providerName == acp.Provider && isTaskAgentSource(source)
+}
+
 func interactiveAgentRequest(ctx context.Context) bool {
 	source, _ := ctx.Value(requestSourceKey{}).(string)
 	return isInteractiveAgentSource(source)
@@ -65,6 +77,17 @@ func (e *Engine) LocalAgentCatalog(ctx context.Context) (acp.Catalog, error) {
 	if !interactiveAgentRequest(ctx) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
+	return e.antigravityCatalog(ctx)
+}
+
+func (e *Engine) localAgentCandidates() []string {
+	if e.localAgentPaths != nil {
+		return e.localAgentPaths
+	}
+	return acp.Candidates()
+}
+
+func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 	root := filepath.Join(e.attachmentHome, "local-agents")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return acp.Catalog{}, err
@@ -74,13 +97,9 @@ func (e *Engine) LocalAgentCatalog(ctx context.Context) (acp.Catalog, error) {
 		return acp.Catalog{}, err
 	}
 	defer os.RemoveAll(cwd)
-	paths := acp.Candidates()
-	if e.localAgentPaths != nil {
-		paths = e.localAgentPaths
-	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	return acp.Discover(ctx, paths, cwd)
+	return acp.Discover(ctx, e.localAgentCandidates(), cwd)
 }
 
 type localAgentRuntime struct {
@@ -156,7 +175,12 @@ func (e *Engine) localDuplicate(ctx context.Context, in SubmitInput) (*SubmitRes
 }
 
 func (e *Engine) CheckLocalAgentConversation(ctx context.Context, sessionID string) error {
-	if !interactiveAgentRequest(ctx) {
+	return e.checkLocalAgentConversation(ctx, sessionID, "")
+}
+
+func (e *Engine) checkLocalAgentConversation(ctx context.Context, sessionID, providerName string) error {
+	source, _ := ctx.Value(requestSourceKey{}).(string)
+	if !agentSourceAllowed(source, providerName) {
 		return ErrLocalAgentDesktop
 	}
 	parent, err := e.store.ParentSessionID(ctx, sessionID)
@@ -166,7 +190,7 @@ func (e *Engine) CheckLocalAgentConversation(ctx context.Context, sessionID stri
 	if parent != "" {
 		return ErrLocalAgentDesktop
 	}
-	if !IsDesktopRequest(ctx) {
+	if source == remoteConversationSource {
 		assistant, err := e.store.IsAssistantConversation(ctx, sessionID)
 		if err != nil {
 			return err
@@ -182,22 +206,28 @@ func (e *Engine) CheckLocalAgentConversation(ctx context.Context, sessionID stri
 // configuration and prompt preparation belong to the accepted turn, just like
 // an API provider request: failures must not turn a sent message back into a draft.
 func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel, parentID string) (*SubmitResult, error) {
+	source, _ := ctx.Value(requestSourceKey{}).(string)
+	if source == scheduledTaskSource && resolved.providerName == codexaccount.Provider {
+		return nil, errors.New("Codex requires a manual start for scheduled tasks")
+	}
 	if strings.TrimSpace(in.Kind) == "system" && in.retryOfTurnID == "" {
-		if resolved.providerName == acp.Provider {
-			return nil, errAntigravityInteractiveOnly
-		}
-		if in.collaborationWake == nil || in.collaborationWake.Provider != resolved.providerName {
+		if in.collaborationWake == nil {
 			return nil, ErrLocalAgentDesktop
 		}
-		var previous provider.ModelConfig
-		if err := json.Unmarshal(in.collaborationWake.ModelConfig, &previous); err != nil {
-			return nil, err
-		}
-		if previous.LocalAgent == nil {
-			return nil, ErrLocalAgentDesktop
-		}
-		if previous.LocalAgent.AccountID != resolved.localAccountID {
-			return nil, codexaccount.ErrAccountChanged
+		if resolved.providerName == codexaccount.Provider {
+			if in.collaborationWake.Provider != codexaccount.Provider {
+				return nil, ErrLocalAgentDesktop
+			}
+			var previous provider.ModelConfig
+			if err := json.Unmarshal(in.collaborationWake.ModelConfig, &previous); err != nil {
+				return nil, err
+			}
+			if previous.LocalAgent == nil {
+				return nil, ErrLocalAgentDesktop
+			}
+			if previous.LocalAgent.AccountID != resolved.localAccountID {
+				return nil, codexaccount.ErrAccountChanged
+			}
 		}
 	}
 	ownerID := sess.ID
@@ -216,13 +246,12 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 		}
 		ownerID = parentID
 	}
-	if err := e.CheckLocalAgentConversation(ctx, ownerID); err != nil {
+	if err := e.checkLocalAgentConversation(ctx, ownerID, resolved.providerName); err != nil {
 		return nil, err
 	}
 	if out, err := e.localDuplicate(ctx, *in); out != nil || err != nil {
 		return out, err
 	}
-	source, _ := ctx.Value(requestSourceKey{}).(string)
 	if err := e.configureLocalTurn(ctx, sess, resolved, source, in.ReasoningEffort); err != nil {
 		return nil, err
 	}
@@ -261,7 +290,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		return err
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || !isInteractiveAgentSource(cfg.Source) || resolved.providerName != acp.Provider {
+	if cfg == nil || resolved.providerName != acp.Provider || !agentSourceAllowed(cfg.Source, acp.Provider) {
 		return ErrLocalAgentDesktop
 	}
 	if r.state == nil {
@@ -277,11 +306,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		r.client = nil
 	}
 	if r.client == nil {
-		paths := acp.Candidates()
-		if e.localAgentPaths != nil {
-			paths = e.localAgentPaths
-		}
-		c, err := acp.Open(ctx, paths, cfg.CWD)
+		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD)
 		if err != nil {
 			return err
 		}
@@ -588,10 +613,10 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	var outputMu sync.Mutex
 	promptCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	digest := e.localHostProjectRulesSnapshot(r.hostSecret)
+	projectDigest, userDigest := e.localHostRulesSnapshot(r.hostSecret)
 	hostTurn := &LocalHostTurn{
 		SessionID: id, TurnID: turnID, Context: promptCtx, mu: &outputMu, active: active, parts: parts,
-		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: digest,
+		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: projectDigest, userInstructionsDigest: userDigest,
 	}
 	if r.hostSecret != "" {
 		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, r.hostName)
@@ -747,7 +772,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 		r.state.LastTurnID = turnID
 	}
 	if err == nil || (promptSent && ctx.Err() != nil) {
-		e.commitLocalHostProjectRules(r.hostSecret, hostTurn)
+		e.commitLocalHostRules(r.hostSecret, hostTurn)
 		r.state.GuideDigests = hostTurn.guideDigests
 	}
 	if saveErr := e.store.PutLocalAgentState(context.Background(), r.state); saveErr != nil {

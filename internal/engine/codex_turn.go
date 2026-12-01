@@ -120,6 +120,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	hostTurn := &LocalHostTurn{SessionID: id, TurnID: turnID, Context: hostCtx, mu: &outputMu, active: active, parts: parts, guideDigests: maps.Clone(state.GuideDigests)}
 	if secret != "" {
 		hostTurn.projectRulesDigest = state.ProjectRulesDigest
+		hostTurn.userInstructionsDigest = state.UserInstructionsDigest
 		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, codexruntime.HostName)
 		if err != nil {
 			return fail(err)
@@ -167,6 +168,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	if err == nil && secret != "" {
 		state.GuideDigests = hostTurn.guideDigests
 		state.ProjectRulesDigest = hostTurn.projectRulesDigest
+		state.UserInstructionsDigest = hostTurn.userInstructionsDigest
 	}
 	if session, readErr := e.store.GetSession(context.Background(), id); readErr == nil {
 		mode = e.LocalHostMode(hostTurn, session.ActiveMode)

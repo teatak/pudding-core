@@ -2409,7 +2409,6 @@ type Store interface {
 	QueueChildInput(ctx context.Context, parentSessionID, parentTurnID string, in QueueInputInput) (*QueueInputResult, error)
 	StopCollaboration(ctx context.Context, parentSessionID string) ([]event.Event, error)
 	ChildDispatchModelConfig(ctx context.Context, childID string) (string, json.RawMessage, error)
-	IsDelegatedInput(ctx context.Context, sessionID, clientMessageID string) (bool, error)
 	CollectChildResults(ctx context.Context, parentSessionID string) ([]*Message, error)
 	CollectChildResultsForTurn(ctx context.Context, parentID, turnID string) ([]*Message, error)
 	NextUncollectedChildTurnID(ctx context.Context, parentSessionID string) (string, error)

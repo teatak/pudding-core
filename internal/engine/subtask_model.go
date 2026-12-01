@@ -28,16 +28,19 @@ func parentTurnModel(ctx context.Context) *resolvedModel {
 	return resolved
 }
 
+func inheritedWorkModel(ctx context.Context, parent *store.Session) (string, string) {
+	if running := parentTurnModel(ctx); running != nil {
+		return running.providerName, running.model
+	}
+	return parent.Provider, parent.Model
+}
+
 func childOrigin(cfg provider.ModelConfig) string {
 	if cfg.LocalAgent != nil {
 		return cfg.LocalAgent.Source
 	}
 	return cfg.ConversationSource
 }
-
-// The local ACP connection reuses agy's login without selecting a billing method.
-// Only direct user turns may use it. Configured API profiles are separate targets.
-var errAntigravityInteractiveOnly = fmt.Errorf("%w: choose a configured API model for delegated work; Antigravity with the local login only accepts direct user messages", ErrLocalAgentDesktop)
 
 func (e *Engine) useDefaultAPIForDelegation(ctx context.Context, child *store.Session) error {
 	fallback, err := e.fallbackModel(ctx, nil)
@@ -54,13 +57,13 @@ func (e *Engine) useDefaultAPIForDelegation(ctx context.Context, child *store.Se
 
 // A host MCP tool executes on the accepted parent turn. Its HTTP caller and
 // model-supplied arguments cannot grant an interactive request source.
-func (e *Engine) childLocalContext(ctx context.Context, parentID string) (context.Context, error) {
+func (e *Engine) childLocalContext(ctx context.Context, parentID, providerName string) (context.Context, error) {
 	parent := parentTurnModel(ctx)
 	if parent == nil {
 		return nil, ErrLocalAgentDesktop
 	}
 	local := WithRequestSource(ctx, childOrigin(parent.config))
-	if err := e.CheckLocalAgentConversation(local, parentID); err != nil {
+	if err := e.checkLocalAgentConversation(local, parentID, providerName); err != nil {
 		return nil, err
 	}
 	return local, nil
@@ -78,8 +81,11 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 				ids = append(ids, p.ProfileID())
 			}
 		}
-		if _, err := e.childLocalContext(ctx, parentID); err == nil {
-			if e.codexAccounts != nil {
+		if local, err := e.childLocalContext(ctx, parentID, acp.Provider); err == nil {
+			if len(e.localAgentCandidates()) > 0 {
+				ids = append(ids, acp.Provider)
+			}
+			if interactiveAgentRequest(local) && e.codexAccounts != nil {
 				state, err := e.codexAccounts.Status()
 				if err != nil {
 					return nil, err
@@ -93,9 +99,6 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 		}
 		return ids, nil
 	}
-	if id == acp.Provider {
-		return nil, errAntigravityInteractiveOnly
-	}
 	if !acp.IsProvider(id) {
 		profile, err := e.config.GetProviderProfile(ctx, id)
 		if err != nil {
@@ -106,9 +109,19 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 		}
 		return ids, nil
 	}
-	local, err := e.childLocalContext(ctx, parentID)
+	local, err := e.childLocalContext(ctx, parentID, id)
 	if err != nil {
 		return nil, err
+	}
+	if id == acp.Provider {
+		catalog, err := e.antigravityCatalog(local)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range catalog.Models {
+			ids = append(ids, m.ID)
+		}
+		return ids, nil
 	}
 	if id != codexaccount.Provider {
 		return nil, fmt.Errorf("unknown local provider %q; list providers with model_provider=*", id)
@@ -148,44 +161,42 @@ func (e *Engine) validateChildSelection(ctx context.Context, parentID string, ar
 }
 
 func (e *Engine) childModel(ctx context.Context, parentID string, child *store.Session) (*resolvedModel, error) {
-	if child.Provider == acp.Provider {
-		return nil, errAntigravityInteractiveOnly
-	}
 	r, err := e.resolveSessionModel(ctx, child, true)
 	if err != nil {
 		return nil, err
 	}
+	if err := e.configureWorkModel(ctx, parentID, child, r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (e *Engine) configureWorkModel(ctx context.Context, parentID string, child *store.Session, r *resolvedModel) error {
 	r.mode = initialMode(child)
 	if acp.IsProvider(r.providerName) {
-		local, err := e.childLocalContext(ctx, parentID)
+		local, err := e.childLocalContext(ctx, parentID, r.providerName)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if r.providerName == codexaccount.Provider {
 			if r.localAccountID == "" {
-				return nil, codexaccount.ErrSignedOut
+				return codexaccount.ErrSignedOut
 			}
 			parent := parentTurnModel(ctx)
 			if parent.providerName == codexaccount.Provider && (parent.config.LocalAgent == nil || parent.config.LocalAgent.AccountID != r.localAccountID) {
-				return nil, codexaccount.ErrAccountChanged
+				return codexaccount.ErrAccountChanged
 			}
 			if _, err := e.checkCodexChildDispatch(ctx, child.ID, r.localAccountID); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		source, _ := local.Value(requestSourceKey{}).(string)
-		if err := e.configureLocalTurn(local, child, r, source, ""); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := r.applyReasoningEffort(activeReasoningEffort("", child, r)); err != nil {
-			return nil, err
-		}
-		if err := r.normalizeReasoningOptions(); err != nil {
-			return nil, err
-		}
+		return e.configureLocalTurn(local, child, r, source, "")
 	}
-	return r, nil
+	if err := r.applyReasoningEffort(activeReasoningEffort("", child, r)); err != nil {
+		return err
+	}
+	return r.normalizeReasoningOptions()
 }
 
 // A desktop user may switch a dispatched child to Codex. If it started on
