@@ -78,7 +78,7 @@ func TestBuiltinPluginDefinitionsListOwnedTools(t *testing.T) {
 
 func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 	defs := BuiltinDefinitions()
-	for _, removed := range []string{"builtin_project_inspect", "builtin_project_instructions", "builtin_plan_update"} {
+	for _, removed := range []string{"builtin_project_inspect", "builtin_project_instructions"} {
 		if HasDefinition(defs, removed) {
 			t.Fatalf("removed project helper still exposed as a tool: %s", removed)
 		}
@@ -91,7 +91,7 @@ func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 	expected := []string{
 		AssistantProject, AssistantTaskDispatch, AssistantTaskList, AssistantTaskSend, AssistantRename, AssistantMemory, AssistantUserName,
 		ScheduledTask, TimeGetCurrent, HistorySearch, HistoryGetMessage, SkillRead, WeatherGet, SetTurnTopic,
-		RequestCapability, SetNextPrompt, CommandRun, CommandSession, MediaRead,
+		RequestCapability, SetNextPrompt, PlanUpdate, CommandRun, CommandSession, MediaRead,
 		FileList, FileRead, AttachmentExport, TempWorkspace, FileStat, FileSearch, FileSlice,
 		FileWrite, FilePatch, FileDelete, FileMove, FileCopy,
 		GitStatus, GitDiff, GitLog, GitStage, GitUnstage, GitCommit,
@@ -200,11 +200,17 @@ func TestFileSearchDescriptionMatchesContextLinesLimit(t *testing.T) {
 	}
 }
 
-func TestRetiredPlanUpdateIsNotAvailable(t *testing.T) {
+func TestPlanUpdateIsAvailableInWorkAndCodeOnly(t *testing.T) {
 	defs := BuiltinDefinitions()
-	for _, mode := range []store.AgentMode{store.ModeChat, store.ModeWork, store.ModeCode} {
-		if HasDefinition(CoreDefinitionsForMode(mode, defs), "builtin_plan_update") || IsCoreTool("builtin_plan_update") {
-			t.Fatalf("retired plan update exposed in %s Core", mode)
+	if !IsCoreTool(PlanUpdate) {
+		t.Fatal("PlanUpdate must be registered as a core tool")
+	}
+	if HasDefinition(CoreDefinitionsForMode(store.ModeChat, defs), PlanUpdate) {
+		t.Fatal("PlanUpdate must not be exposed in Chat Core")
+	}
+	for _, mode := range []store.AgentMode{store.ModeWork, store.ModeCode} {
+		if !HasDefinition(CoreDefinitionsForMode(mode, defs), PlanUpdate) {
+			t.Fatalf("PlanUpdate missing from %s Core", mode)
 		}
 	}
 }
