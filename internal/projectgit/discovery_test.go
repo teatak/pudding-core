@@ -7,10 +7,36 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestIgnoredPathsUsesOwningWorktreeAndLiteralNames(t *testing.T) {
+	requireGit(t)
+	root := newRepository(t)
+	writeFile(t, root, ".gitignore", "nested/\n*.log\n")
+	writeFile(t, root, ".git/info/exclude", "cache with spaces\n")
+	writeFile(t, root, "src/notea.log", "tracked\n")
+	git(t, root, "add", "-f", "src/notea.log")
+	writeFile(t, root, "nested/.gitignore", "*.scratch\n")
+	nested := filepath.Join(root, "nested")
+	git(t, nested, "init", "--quiet")
+
+	// The literal file "note[ab].log" matches an ignore rule even when a
+	// different tracked file matches its spelling as a Git pathspec.
+	names := []string{"src/note[ab].log", "src/notea.log", "cache with spaces", "nested/temp.scratch", "nested/keep.log"}
+	ignored, err := IgnoredPaths(context.Background(), root, names)
+	slices.Sort(ignored)
+	if err != nil || !slices.Equal(ignored, []string{"cache with spaces", "nested/temp.scratch", "src/note[ab].log"}) {
+		t.Fatalf("ignored = %q, %v", ignored, err)
+	}
+	ignored, err = IgnoredPaths(context.Background(), filepath.Join(root, "src"), []string{"note[ab].log", "notea.log", "new.go"})
+	if err != nil || !slices.Equal(ignored, []string{"note[ab].log"}) {
+		t.Fatalf("project rooted below the worktree = %q, %v", ignored, err)
+	}
+}
 
 func TestDiscoverClassifiesGitFailures(t *testing.T) {
 	for _, test := range []struct {

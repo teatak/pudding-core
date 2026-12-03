@@ -335,16 +335,16 @@ func (e *Engine) ReleaseSessionResources(sessionID string) {
 	}
 }
 
-func (e *Engine) BackgroundProcesses(sessionID string) []tool.BackgroundProcessSnapshot {
+func (e *Engine) CommandProcesses(sessionID string, scope tool.CommandProcessScope) []tool.BackgroundProcessSnapshot {
 	if controller, ok := e.tools.(tool.BackgroundProcessController); ok {
-		return controller.ListBackgroundProcesses(strings.TrimSpace(sessionID))
+		return controller.ListCommandProcesses(strings.TrimSpace(sessionID), scope)
 	}
 	return []tool.BackgroundProcessSnapshot{}
 }
 
-func (e *Engine) BackgroundProcessCount(sessionID string) int {
+func (e *Engine) RunningCommandCount(sessionID string, scope tool.CommandProcessScope) int {
 	if controller, ok := e.tools.(tool.BackgroundProcessController); ok {
-		return controller.BackgroundProcessCount(strings.TrimSpace(sessionID))
+		return controller.RunningCommandCount(strings.TrimSpace(sessionID), scope)
 	}
 	return 0
 }

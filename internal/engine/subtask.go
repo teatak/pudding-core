@@ -249,7 +249,7 @@ func (e *Engine) StopCollaboration(ctx context.Context, parentID string) error {
 	}
 	for _, child := range children {
 		e.cancelOne(child.ID)
-		for _, process := range e.BackgroundProcesses(child.ID) {
+		for _, process := range e.CommandProcesses(child.ID, tool.AllCommandProcesses) {
 			if process.Running {
 				if _, err := e.StopBackgroundProcess(child.ID, process.ProcessID); err != nil {
 					slog.Warn("stop child process", "sessionID", child.ID, "err", err)

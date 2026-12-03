@@ -116,12 +116,12 @@ func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, promp
 	if !slices.ContainsFunc(models, func(m acp.CatalogModel) bool { return m.ID == model }) {
 		return "", ErrNoModel
 	}
-	ctx, token, release, err := e.codexAccounts.BeginTurn(ctx, state.Active)
+	ctx, credential, release, err := e.codexAccounts.BeginTurn(ctx, state.Active)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	c, err := codexruntime.Open(ctx, codexaccount.Executable(), home, cwd, token, "")
+	c, err := codexruntime.Open(ctx, codexaccount.Executable(), home, cwd, credential.Token, "")
 	if err != nil {
 		return "", err
 	}

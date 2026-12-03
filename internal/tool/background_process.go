@@ -236,7 +236,7 @@ func (r *BuiltinRunner) commandSession(ctx context.Context, call Call) Result {
 		if strings.TrimSpace(call.SessionID) == "" {
 			return toolJSONError(out, "session_required", "background processes require a session")
 		}
-		processes := r.processes.List(call.SessionID)
+		processes := r.processes.List(call.SessionID, AllCommandProcesses)
 		return withResultSummary(toolJSON(out, true, map[string]any{"ok": true, "processes": processes}), SummaryReturnedItems, len(processes))
 	}
 	process := r.processes.Get(call.SessionID, args.ProcessID)
@@ -468,16 +468,16 @@ func (m *backgroundProcessManager) startPrepared(sessionID, turnID, callID, cwd,
 		process.closeInput()
 		for _, finished := range evicted {
 			finished.cancelExpiry()
-			m.emit(finished.sessionID, BackgroundProcessRemoved, finished.snapshot())
+			finished.emit(BackgroundProcessRemoved)
 		}
 		return nil, err
 	}
 	m.mu.Unlock()
 	for _, finished := range evicted {
 		finished.cancelExpiry()
-		m.emit(finished.sessionID, BackgroundProcessRemoved, finished.snapshot())
+		finished.emit(BackgroundProcessRemoved)
 	}
-	m.emit(sessionID, BackgroundProcessStarted, process.snapshot())
+	process.emit(BackgroundProcessStarted)
 	if tty {
 		process.ptyReadDone = make(chan struct{})
 		go process.readPTYOutput()
@@ -496,12 +496,12 @@ func (m *backgroundProcessManager) Get(sessionID, processID string) *backgroundP
 	return process
 }
 
-func (m *backgroundProcessManager) List(sessionID string) []BackgroundProcessSnapshot {
+func (m *backgroundProcessManager) List(sessionID string, scope CommandProcessScope) []BackgroundProcessSnapshot {
 	sessionID = strings.TrimSpace(sessionID)
 	m.mu.Lock()
 	processes := make([]*backgroundProcess, 0)
 	for _, process := range m.processes {
-		if process.sessionID == sessionID {
+		if process.sessionID == sessionID && (scope == AllCommandProcesses || process.foreground == nil) {
 			processes = append(processes, process)
 		}
 	}
@@ -520,10 +520,13 @@ func (m *backgroundProcessManager) List(sessionID string) []BackgroundProcessSna
 	return items
 }
 
-func (m *backgroundProcessManager) Count(sessionID string) int {
+func (m *backgroundProcessManager) Count(sessionID string, scope CommandProcessScope) int {
 	sessionID = strings.TrimSpace(sessionID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if scope == ExplicitBackgroundProcesses {
+		return m.runningBySession[sessionID] - m.foregroundBySession[sessionID]
+	}
 	return m.runningBySession[sessionID]
 }
 
@@ -610,7 +613,7 @@ func (m *backgroundProcessManager) expireFinished(process *backgroundProcess) {
 	process.expiryTimer = nil
 	process.mu.Unlock()
 	if m.remove(process) {
-		m.emit(process.sessionID, BackgroundProcessRemoved, process.snapshot())
+		process.emit(BackgroundProcessRemoved)
 	}
 }
 
@@ -673,11 +676,12 @@ func (m *backgroundProcessManager) releaseCountLocked(process *backgroundProcess
 	}
 }
 
-func (m *backgroundProcessManager) emit(sessionID, phase string, process BackgroundProcessSnapshot) {
-	if m.events == nil {
+func (p *backgroundProcess) emit(phase string) {
+	// The desktop process panel tracks only commands started with background=true.
+	if p.foreground != nil || p.manager.events == nil {
 		return
 	}
-	m.events(BackgroundProcessEvent{SessionID: sessionID, Phase: phase, Process: process})
+	p.manager.events(BackgroundProcessEvent{SessionID: p.sessionID, Phase: phase, Process: p.snapshot()})
 }
 
 func (p *backgroundProcess) wait() {
@@ -762,7 +766,7 @@ func (p *backgroundProcess) wait() {
 	if stopped {
 		phase = BackgroundProcessStopped
 	}
-	p.manager.emit(p.sessionID, phase, p.snapshot())
+	p.emit(phase)
 }
 
 func (p *backgroundProcess) readPTYOutput() {
@@ -1255,18 +1259,18 @@ func (r *BuiltinRunner) CloseSession(sessionID string) {
 	}
 }
 
-func (r *BuiltinRunner) ListBackgroundProcesses(sessionID string) []BackgroundProcessSnapshot {
+func (r *BuiltinRunner) ListCommandProcesses(sessionID string, scope CommandProcessScope) []BackgroundProcessSnapshot {
 	if r == nil || r.processes == nil {
 		return []BackgroundProcessSnapshot{}
 	}
-	return r.processes.List(sessionID)
+	return r.processes.List(sessionID, scope)
 }
 
-func (r *BuiltinRunner) BackgroundProcessCount(sessionID string) int {
+func (r *BuiltinRunner) RunningCommandCount(sessionID string, scope CommandProcessScope) int {
 	if r == nil || r.processes == nil {
 		return 0
 	}
-	return r.processes.Count(sessionID)
+	return r.processes.Count(sessionID, scope)
 }
 
 func (r *BuiltinRunner) ReadBackgroundProcess(sessionID, processID string, offset int64, maxBytes, tailBytes int) (BackgroundProcessLogSnapshot, error) {

@@ -56,7 +56,7 @@ func checkVerificationWarningExecution(t *testing.T, command, warningCode string
 			t.Fatalf("background result lost warning: %s", result.Content)
 		}
 	}
-	if snapshot := runner.ListBackgroundProcesses("pipeline")[0]; snapshot.Running || snapshot.ExitCode == nil || *snapshot.ExitCode != 0 || string(resultJSON(snapshot.VerificationWarning)) != string(resultJSON(warning)) {
+	if snapshot := runner.ListCommandProcesses("pipeline", ExplicitBackgroundProcesses)[0]; snapshot.Running || snapshot.ExitCode == nil || *snapshot.ExitCode != 0 || string(resultJSON(snapshot.VerificationWarning)) != string(resultJSON(warning)) {
 		t.Fatalf("background snapshot changed exit facts: %+v", snapshot)
 	}
 	fields["stdout"] = strings.Repeat("long log\n", 3000)

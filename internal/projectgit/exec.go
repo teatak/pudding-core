@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"sort"
@@ -64,11 +65,16 @@ func (b *boundedBuffer) Truncated() bool {
 }
 
 func run(ctx context.Context, dir string, stdoutLimit int, args ...string) execResult {
+	return runWithInput(ctx, dir, stdoutLimit, nil, args...)
+}
+
+func runWithInput(ctx context.Context, dir string, stdoutLimit int, input io.Reader, args ...string) execResult {
 	gitArgs := []string{"--no-pager", "-c", "core.fsmonitor=false", "-c", "color.ui=false"}
 	gitArgs = append(gitArgs, args...)
 	cmd := exec.CommandContext(ctx, "git", gitArgs...)
 	cmd.Dir = dir
 	cmd.Env = gitEnvironment()
+	cmd.Stdin = input
 	stdout := newBoundedBuffer(stdoutLimit)
 	stderr := newBoundedBuffer(stderrLimitBytes)
 	cmd.Stdout = stdout

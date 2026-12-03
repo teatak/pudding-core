@@ -7,6 +7,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/store"
+	"github.com/teatak/pudding-core/internal/tool"
 )
 
 // Reset shares the collaboration admission lock with turns, queue promotion and
@@ -63,7 +64,7 @@ func (e *Engine) resetSubagent(ctx context.Context, parentID, parentTurnID, call
 		if err != nil {
 			return nil, err
 		}
-		if child.Running || e.BackgroundProcessCount(childID) != 0 || len(e.PendingApprovals(childID)) != 0 {
+		if child.Running || e.RunningCommandCount(childID, tool.AllCommandProcesses) != 0 || len(e.PendingApprovals(childID)) != 0 {
 			return nil, store.ErrSubagentResetBusy
 		}
 		queued, err := e.store.ListQueuedInputs(ctx, childID)
@@ -123,7 +124,7 @@ func (e *Engine) resetSubagent(ctx context.Context, parentID, parentTurnID, call
 func (e *Engine) subagentCanReset(child ChildSessionView) bool {
 	if child.LatestTurnID == "" || (!store.SubagentSettledStatus(child.Status) && child.Status != "idle") ||
 		child.Session.Running || child.PendingApprovals != 0 || child.PendingUserInputs != 0 ||
-		child.Session.BackgroundProcessCount != 0 || !child.ResultCollected {
+		e.RunningCommandCount(child.Session.ID, tool.AllCommandProcesses) != 0 || !child.ResultCollected {
 		return false
 	}
 	e.mu.Lock()

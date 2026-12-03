@@ -20,6 +20,7 @@ type Usage struct {
 	ModelContextWindow int
 }
 type Result struct {
+	TurnID   string
 	Status   string
 	Usage    Usage
 	HasUsage bool
@@ -60,6 +61,7 @@ func (c *Client) Run(ctx context.Context, thread, model, effort string, input []
 	if id == "" {
 		return res, errors.New("Codex did not return a turn ID")
 	}
+	res.TurnID = id
 	h.Ready()
 	// Use the returned native ID for every steer and interrupt. No request is replayed.
 	steer := func() error {

@@ -1,7 +1,9 @@
 package turnfiles
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -401,6 +403,82 @@ func TestTrackerExplicitDirectoryIncludesGeneratedResources(t *testing.T) {
 	if len(changes) != 2 || changes[0].Path != "dist/app.js" || changes[1].Path != "dist/assets/new.svg" {
 		t.Fatalf("generated resource changes = %+v", changes)
 	}
+}
+
+func TestTrackerSkipsOnlyGitIgnoredUntrackedFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	root := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+	}
+	git("init", "-q")
+	writeTestFile(t, root, ".gitignore", ".codex-tmp/\n")
+	writeTestFile(t, root, "src/.gitignore", "*.log\n!keep.log\n")
+	writeTestFile(t, root, ".codex-tmp/tracked.js", "before\n")
+	git("add", "-f", ".codex-tmp/tracked.js")
+	tracker := New()
+	temp := filepath.Join(root, ".codex-tmp")
+	if err := tracker.BeginCallWithOrigin("unpack", "command", []string{root}, []string{temp}, store.FileChangeOriginCommandObserved); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, ".codex-tmp/package/dist/adapter.js", "generated\n")
+	if err := tracker.EndCall("unpack", "command"); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := tracker.Finish("unpack")
+	if err != nil || len(changes) != 0 {
+		t.Fatalf("ignored-only turn: %+v, %v", changes, err)
+	}
+
+	ignoredTurn, err := replayTestStore(t, root, changes).GetConversationTurn(context.Background(), "session", "turn")
+	if err != nil || len(ignoredTurn.FileChanges) != 0 || ignoredTurn.FileChangeState != "" {
+		t.Fatalf("ignored-only turn has a saved change card: %+v, %v", ignoredTurn, err)
+	}
+
+	// Cross the ignore boundary in the same call as a tracked edit.
+	hidden := filepath.Join(root, ".hidden")
+	writeTestFile(t, root, ".hidden", "move me\n")
+	if err := tracker.BeginCall("mixed", "edit", []string{root}, []string{temp, hidden, filepath.Join(root, "src")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(hidden, filepath.Join(temp, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, ".codex-tmp/tracked.js", "after\n")
+	writeTestFile(t, root, "src/generated.log", "ignored\n")
+	writeTestFile(t, root, "src/keep.log", "included\n")
+	if err := tracker.EndCall("mixed", "edit"); err != nil {
+		t.Fatal(err)
+	}
+	changes, err = tracker.Finish("mixed")
+	if err != nil || len(changes) != 3 {
+		t.Fatalf("mixed turn: %+v, %v", changes, err)
+	}
+	if got := changes[0]; got.Path != ".codex-tmp/tracked.js" || got.Kind != store.FileChangeModified || got.Additions != 1 || got.Deletions != 1 {
+		t.Fatalf("force-added file: %+v", got)
+	}
+	if got := changes[1]; got.Path != ".hidden" || got.Kind != store.FileChangeDeleted || got.Deletions != 1 {
+		t.Fatalf("move into ignored directory: %+v", got)
+	}
+	if got := changes[2]; got.Path != "src/keep.log" || got.Kind != store.FileChangeAdded || got.Additions != 1 {
+		t.Fatalf("negated ignore rule: %+v", got)
+	}
+	st := replayTestStore(t, root, changes)
+	if _, err := NewReplayer(st).Apply(context.Background(), "session", "turn", ReplayUndo, []string{root}, replayTestRevision(t, st)); err != nil {
+		t.Fatal(err)
+	}
+	assertReplayTestFile(t, root, ".codex-tmp/tracked.js", []byte("before\n"))
+	assertReplayTestFile(t, root, ".codex-tmp/moved", []byte("move me\n"))
+	assertReplayTestFile(t, root, "src/generated.log", []byte("ignored\n"))
+	assertReplayTestFile(t, root, ".hidden", []byte("move me\n"))
+	assertReplayTestMissing(t, root, "src/keep.log")
 }
 
 func TestTrackerDiscardPreventsLateCallStateLeak(t *testing.T) {

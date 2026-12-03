@@ -81,9 +81,16 @@ type ResourceCloser interface {
 	Close() error
 }
 
+type CommandProcessScope uint8
+
+const (
+	AllCommandProcesses CommandProcessScope = iota
+	ExplicitBackgroundProcesses
+)
+
 type BackgroundProcessController interface {
-	ListBackgroundProcesses(sessionID string) []BackgroundProcessSnapshot
-	BackgroundProcessCount(sessionID string) int
+	ListCommandProcesses(sessionID string, scope CommandProcessScope) []BackgroundProcessSnapshot
+	RunningCommandCount(sessionID string, scope CommandProcessScope) int
 	ReadBackgroundProcess(sessionID, processID string, offset int64, maxBytes, tailBytes int) (BackgroundProcessLogSnapshot, error)
 	StopBackgroundProcess(sessionID, processID string) (BackgroundProcessSnapshot, error)
 }

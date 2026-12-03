@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -32,6 +33,7 @@ func (e *rpcError) Error() string { return fmt.Sprintf("Codex (%d): %s", e.Code,
 
 type Client struct {
 	cmd      *exec.Cmd
+	auth     *http.Server
 	in       io.WriteCloser
 	messages chan message
 	stop     chan struct{}
@@ -43,23 +45,30 @@ type Client struct {
 
 const HostName = "pudding"
 
-// Open passes credentials in the app-server environment. The MCP configuration
-// references the variable name so that the thread never stores its value.
-
-func Open(ctx context.Context, binary, home, cwd, access, hostToken string) (*Client, error) {
+// Open keeps the account helper and the MCP host on separate credentials.
+func Open(ctx context.Context, binary, home, cwd string, token func() (string, error), hostToken string) (*Client, error) {
 	if binary == "" {
 		return nil, errors.New("Codex CLI not installed")
 	}
 	if err := os.MkdirAll(home, 0700); err != nil {
 		return nil, err
 	}
+	helper, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
 	args := []string{"app-server", "--listen", "stdio://"}
 	for _, v := range []string{
 		`model_provider="openai_chatgpt_plan"`, `model_providers.openai_chatgpt_plan.name="ChatGPT plan"`,
 		`model_providers.openai_chatgpt_plan.base_url="https://api.openai.com/v1"`,
-		`model_providers.openai_chatgpt_plan.env_key="ACCESS_TOKEN"`, `model_providers.openai_chatgpt_plan.wire_api="responses"`,
-		"model_providers.openai_chatgpt_plan.requires_openai_auth=false", "model_providers.openai_chatgpt_plan.supports_websockets=false",
-		`shell_environment_policy.inherit="none"`, `shell_environment_policy.exclude=["ACCESS_TOKEN","PUDDING_MCP_HOST_TOKEN"]`,
+		"model_providers.openai_chatgpt_plan.auth.command=" + strconv.Quote(helper),
+		"model_providers.openai_chatgpt_plan.auth.args=[" + strconv.Quote(TokenCommand) + "]",
+		"model_providers.openai_chatgpt_plan.auth.cwd=" + strconv.Quote(home),
+		// Check again before the account service's one-minute renewal margin elapses.
+		"model_providers.openai_chatgpt_plan.auth.refresh_interval_ms=30000",
+		"model_providers.openai_chatgpt_plan.auth.timeout_ms=" + strconv.FormatInt(tokenCommandTimeout.Milliseconds(), 10),
+		`model_providers.openai_chatgpt_plan.wire_api="responses"`, "model_providers.openai_chatgpt_plan.supports_websockets=false",
+		`shell_environment_policy.inherit="none"`, `shell_environment_policy.exclude=["` + tokenEnv + `","ACCESS_TOKEN","PUDDING_MCP_HOST_TOKEN"]`,
 		"features.apps=false", "features.shell_snapshot=false", `web_search="disabled"`,
 	} {
 		args = append(args, "-c", v)
@@ -72,7 +81,7 @@ func Open(ctx context.Context, binary, home, cwd, access, hostToken string) (*Cl
 			cmd.Env = append(cmd.Env, key+"="+v)
 		}
 	}
-	cmd.Env = append(cmd.Env, "CODEX_HOME="+home, "ACCESS_TOKEN="+access)
+	cmd.Env = append(cmd.Env, "CODEX_HOME="+home)
 	if hostToken != "" {
 		cmd.Env = append(cmd.Env, "PUDDING_MCP_HOST_TOKEN="+hostToken)
 	}
@@ -85,12 +94,21 @@ func Open(ctx context.Context, binary, home, cwd, access, hostToken string) (*Cl
 		in.Close()
 		return nil, err
 	}
-	if err = cmd.Start(); err != nil {
+	auth, capability, err := serveAccessToken(token)
+	if err != nil {
 		in.Close()
+		out.Close()
+		return nil, err
+	}
+	cmd.Env = append(cmd.Env, tokenEnv+"="+capability)
+	if err = cmd.Start(); err != nil {
+		auth.Close()
+		in.Close()
+		out.Close()
 		return nil, err
 	}
 	cmd.Env = nil
-	c := &Client{cmd: cmd, in: in, messages: make(chan message, 32), stop: make(chan struct{}), done: make(chan struct{})}
+	c := &Client{cmd: cmd, auth: auth, in: in, messages: make(chan message, 32), stop: make(chan struct{}), done: make(chan struct{})}
 	go c.read(out)
 	err = c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "pudding", "title": "Pudding", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": false}}, nil)
 	if err == nil {
@@ -135,6 +153,7 @@ read:
 	close(c.messages)
 }
 func (c *Client) Close() {
+	_ = c.auth.Close()
 	_ = c.in.Close()
 	close(c.stop)
 	select {

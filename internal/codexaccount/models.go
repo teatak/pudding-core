@@ -104,6 +104,12 @@ func unusableRefresh(code string) bool {
 }
 
 func (s *Service) credential(ctx context.Context, d snapshot, a *registration) (tokens, error) {
+	if a == nil || a.Ref == "" {
+		return tokens{}, ErrSignedOut
+	}
+	if !a.PlanEnabled {
+		return tokens{}, ErrPlan
+	}
 	t, e := s.read(a)
 	if e != nil {
 		return t, e
@@ -166,14 +172,7 @@ func (s *Service) Models(ctx context.Context, id string) ([]acp.CatalogModel, er
 	if id != d.Active {
 		return nil, ErrAccountChanged
 	}
-	a := d.find(id)
-	if a == nil || a.Ref == "" {
-		return nil, ErrSignedOut
-	}
-	if !a.PlanEnabled {
-		return nil, ErrPlan
-	}
-	t, e := s.credential(ctx, d, a)
+	t, e := s.credential(ctx, d, d.find(id))
 	if e != nil {
 		return nil, e
 	}
@@ -224,35 +223,62 @@ func (s *Service) Models(ctx context.Context, id string) ([]acp.CatalogModel, er
 	return out, nil
 }
 
+// TurnCredential resolves credentials only for the registration that began this turn.
+type TurnCredential struct {
+	service   *Service
+	accountID string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	expiresAt time.Time // last successful lookup, guarded by service.mu
+}
+
+func (c *TurnCredential) Token() (string, error) {
+	s := c.service
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return "", err
+	}
+	d, err := s.load()
+	if err != nil {
+		return "", err
+	}
+	t, err := s.credential(c.ctx, d, d.find(c.accountID))
+	if err != nil {
+		return "", err
+	}
+	c.expiresAt = t.Deadline
+	return t.Access, nil
+}
+
+func (c *TurnCredential) ExpiresAt() time.Time {
+	c.service.mu.Lock()
+	defer c.service.mu.Unlock()
+	return c.expiresAt
+}
+
 // BeginTurn pins the queued registration and ties the process to its login lifetime.
-func (s *Service) BeginTurn(ctx context.Context, id string) (context.Context, string, func(), error) {
+func (s *Service) BeginTurn(ctx context.Context, id string) (context.Context, *TurnCredential, func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, err := s.load()
 	if err != nil {
-		return ctx, "", nil, err
+		return ctx, nil, nil, err
 	}
 	if id != "" && d.Active != id {
-		return ctx, "", nil, ErrAccountChanged
+		return ctx, nil, nil, ErrAccountChanged
 	}
-	a := d.find(id)
-	if a == nil || a.Ref == "" {
-		return ctx, "", nil, ErrSignedOut
-	}
-	if !a.PlanEnabled {
-		return ctx, "", nil, ErrPlan
-	}
-	t, err := s.credential(ctx, d, a)
+	t, err := s.credential(ctx, d, d.find(id))
 	if err != nil {
-		return ctx, "", nil, err
+		return ctx, nil, nil, err
 	}
 	run, cancel := context.WithCancel(ctx)
-	turn := &activeTurn{id, cancel}
+	turn := &TurnCredential{service: s, accountID: id, ctx: run, cancel: cancel, expiresAt: t.Deadline}
 	if s.turns == nil {
-		s.turns = make(map[*activeTurn]struct{})
+		s.turns = make(map[*TurnCredential]struct{})
 	}
 	s.turns[turn] = struct{}{}
-	return run, t.Access, func() {
+	return run, turn, func() {
 		cancel()
 		s.mu.Lock()
 		delete(s.turns, turn)

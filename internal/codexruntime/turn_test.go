@@ -6,11 +6,42 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/store"
 )
+
+func TestCredentialHelperIsScopedToItsProcess(t *testing.T) {
+	var lookups atomic.Int32
+	server, capability, err := serveAccessToken(func() (string, error) {
+		lookups.Add(1)
+		return "fixture-access", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	port, _, _ := strings.Cut(capability, ":")
+	var out bytes.Buffer
+	t.Setenv(tokenEnv, port+":wrong")
+	if err := WriteAccessToken(&out); err == nil || out.Len() != 0 || lookups.Load() != 0 {
+		t.Fatal("an unrelated helper accessed a turn credential")
+	}
+	t.Setenv(tokenEnv, capability)
+	if err := WriteAccessToken(&out); err != nil || out.String() != "fixture-access" || lookups.Load() != 1 {
+		t.Fatalf("per-turn helper failed: %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := WriteAccessToken(&out); err == nil || out.Len() != 0 {
+		t.Fatal("helper remained usable after the turn closed")
+	}
+}
 
 func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -81,7 +112,7 @@ func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
 	c.messages <- message{ID: m.ID, Result: json.RawMessage(`{}`)}
 	select {
 	case outcome := <-done:
-		if outcome.err != nil || outcome.result.Status != "interrupted" || outcome.text != "partial" {
+		if outcome.err != nil || outcome.result.TurnID != "native-B" || outcome.result.Status != "interrupted" || outcome.text != "partial" {
 			t.Fatalf("result %+v", outcome)
 		}
 	case <-time.After(3 * time.Second):

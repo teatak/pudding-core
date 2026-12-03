@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"path/filepath"
 	"sync"
@@ -52,9 +53,8 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	if cfg == nil || (!isInteractiveAgentSource(cfg.Source) && cfg.Source != assistantResultSource) || e.codexAccounts == nil {
 		return fail(ErrLocalAgentDesktop)
 	}
-	// One process per Pudding turn. thread/resume keeps the CLI's persisted memory,
-	// and the next process always receives the latest credential after refresh.
-	ctx, token, release, err := e.codexAccounts.BeginTurn(ctx, cfg.AccountID)
+	// Keep the same process and native turn while its account credential rotates.
+	ctx, credential, release, err := e.codexAccounts.BeginTurn(ctx, cfg.AccountID)
 	if err != nil {
 		return fail(err)
 	}
@@ -68,7 +68,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		secret = e.registerLocalHost(id, codexruntime.HostName)
 		defer e.revokeLocalHost(secret)
 	}
-	cli, err := codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, token, secret)
+	cli, err := codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)
 	if err != nil {
 		return fail(err)
 	}
@@ -164,6 +164,12 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 			return e.localOutputDelta(id, turnID, parts, part, text)
 		},
 	})
+	if result.Status == "failed" && ctx.Err() == nil {
+		expires := credential.ExpiresAt()
+		slog.WarnContext(ctx, "engine: Codex turn failed", "sessionID", id, "turnID", turnID,
+			"codexThreadID", thread, "codexTurnID", result.TurnID, "accessTokenExpiresAt", expires.UTC(),
+			"accessTokenExpired", !time.Now().Before(expires))
+	}
 	active.stopAcceptingSteers()
 	stopHost()
 	e.finishLocalHost(secret, hostTurn)

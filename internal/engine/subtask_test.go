@@ -525,7 +525,7 @@ func TestCollaborationBackgroundProcessAllowsProjectWork(t *testing.T) {
 	if result := collaborationResourceCall(t, eng, read); !result.Ok || !strings.Contains(result.Content, "preview ready") {
 		t.Fatalf("read preview while background process is running: %s", result.Content)
 	}
-	processes := eng.BackgroundProcesses(call.SessionID)
+	processes := eng.CommandProcesses(call.SessionID, tool.ExplicitBackgroundProcesses)
 	if len(processes) != 1 || processes[0].ProcessID != process.ProcessID || !processes[0].Running {
 		t.Fatalf("follow-up work stopped the background process: %+v", processes)
 	}

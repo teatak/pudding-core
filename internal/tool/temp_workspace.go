@@ -50,7 +50,7 @@ func (r *BuiltinRunner) tempWorkspace(call Call) Result {
 		r.scratchSessions[call.SessionID] = true
 		return toolJSON(out, true, map[string]any{"ok": true, "scope": "temp", "path": filepath.Join("session-artifacts", filepath.Base(filepath.Dir(path)), "scratch"), "absolutePath": path, "cleanup": "clear_or_session_release"})
 	case "clear":
-		if r.BackgroundProcessCount(call.SessionID) > 0 {
+		if r.RunningCommandCount(call.SessionID, AllCommandProcesses) > 0 {
 			return toolJSONError(out, "workspace_in_use", "Stop background processes before clearing the workspace")
 		}
 		if err := home.RemoveSessionScratch(r.homeDir, call.SessionID); err != nil {

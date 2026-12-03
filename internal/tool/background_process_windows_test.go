@@ -126,7 +126,7 @@ func TestWindowsCommandCompletionCleansDescendants(t *testing.T) {
 				} else if result.process.Running || result.process.ExitCode == nil || *result.process.ExitCode != 0 || result.process.Reason != "exited" || result.process.Error != "" {
 					t.Fatalf("normal session completion changed: %+v", result.process)
 				}
-				if count := runner.processes.Count(sessionID); count != 0 {
+				if count := runner.processes.Count(sessionID, AllCommandProcesses); count != 0 {
 					t.Fatalf("completed command retained quota: %d", count)
 				}
 				status, err := windows.WaitForSingleObject(child, 1000)

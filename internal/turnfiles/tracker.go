@@ -2,10 +2,12 @@ package turnfiles
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/sergi/go-diff/diffmatchpatch"
 
+	"github.com/teatak/pudding-core/internal/projectgit"
 	"github.com/teatak/pudding-core/internal/projectpath"
 	"github.com/teatak/pudding-core/internal/store"
 )
@@ -241,6 +244,23 @@ func (t *Tracker) Finish(turnID string) ([]store.TurnFileChangeInput, error) {
 	t.mu.Unlock()
 	if tracked == nil || len(tracked.touched) == 0 {
 		return nil, nil
+	}
+	// Use one Git decision for both endpoints before pairing renames or
+	// computing line counts. Undo and Redo consume this same saved set.
+	byRoot := make(map[string][]string)
+	for key := range tracked.touched {
+		byRoot[key.root] = append(byRoot[key.root], key.path)
+	}
+	for root, paths := range byRoot {
+		ignored, err := projectgit.IgnoredPaths(context.Background(), root, paths)
+		if err != nil {
+			slog.Warn("turn file changes: could not check Git ignore rules", "root", root, "err", err)
+		}
+		for _, path := range ignored {
+			key := fileKey{root: root, path: path}
+			delete(tracked.initial, key)
+			delete(tracked.final, key)
+		}
 	}
 	changes := compareSnapshots(tracked.initial, tracked.final)
 	for i := range changes {

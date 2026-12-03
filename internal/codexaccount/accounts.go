@@ -62,13 +62,8 @@ type State struct {
 	Notice    string    `json:"notice,omitempty"`
 }
 
-type activeTurn struct {
-	accountID string
-	cancel    context.CancelFunc
-}
-
 type Service struct {
-	turns            map[*activeTurn]struct{}
+	turns            map[*TurnCredential]struct{}
 	mu               sync.Mutex
 	path             string
 	creds            *credentialstore.Store
@@ -191,14 +186,7 @@ func (s *Service) Select(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	a := d.find(id)
-	if a == nil || a.Ref == "" {
-		return ErrSignedOut
-	}
-	if !a.PlanEnabled {
-		return ErrPlan
-	}
-	if _, err := s.credential(ctx, d, a); err != nil {
+	if _, err := s.credential(ctx, d, d.find(id)); err != nil {
 		return err
 	}
 	if d.Active == id {

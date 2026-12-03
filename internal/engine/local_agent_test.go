@@ -534,18 +534,18 @@ func TestLocalAgentConversation(t *testing.T) {
 	}
 
 	// Queued sends snapshot CWD/model, but decide context reuse when executed.
-	// First queued turn creates the context and fails configuration; the second
-	// must restore that same context and still carry both old and failed history.
+	// A failed configuration in the new directory must leave the original
+	// conversation and its acknowledgement cursor available to the next turn.
 	held = submit("before-directory-change", "hold")
 	project := &store.Project{ID: "other", Name: "Other", RootDirs: []string{t.TempDir()}}
 	if err = ms.CreateProject(ctx, project); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = ms.UpdateSession(ctx, "acp", store.SessionUpdate{Model: &bad, ProjectID: &project.ID})
-	failedHandoff := submit("new-directory-bad-config", "Remember DIRECTORY_HISTORY_842")
+	failedConfig := submit("new-directory-bad-config", "Remember DIRECTORY_HISTORY_842")
 	_, _ = ms.UpdateSession(ctx, "acp", store.SessionUpdate{Model: &good})
 	confirmed := submit("new-directory-followup", "continue from recent history")
-	if !failedHandoff.Queued || !confirmed.Queued {
+	if !failedConfig.Queued || !confirmed.Queued {
 		t.Fatal("directory changes must queue normally")
 	}
 	if err = e.Cancel("acp"); err != nil {
@@ -559,16 +559,57 @@ func TestLocalAgentConversation(t *testing.T) {
 	}
 	checkTurn(failedTurn.ID, store.TurnFailed, "DIRECTORY_HISTORY_842")
 	checkTurn(confirmedTurn.ID, store.TurnCompleted, "continue from recent history")
-	if !strings.Contains(assistantText(confirmedTurn.ID), "DIRECTORY_HISTORY_842") || !strings.Contains(assistantText(confirmedTurn.ID), "only this latest request") {
-		t.Fatal("new context configuration failure lost earlier history")
+	text := assistantText(confirmedTurn.ID)
+	if !strings.Contains(text, "DIRECTORY_HISTORY_842") || strings.Contains(text, "only this latest request") {
+		t.Fatal("changing directory lost a pending input or replayed acknowledged history")
 	}
 	state, _ = ms.GetLocalAgentState(ctx, "acp", "local_agent:antigravity", "")
-	if state.AgentSessionID == originalID || state.CWD != project.RootDirs[0] || state.LastTurnID != confirmedTurn.ID || len(state.GuideDigests) != 0 {
+	if state.AgentSessionID != originalID || state.CWD != project.RootDirs[0] || state.LastTurnID != confirmedTurn.ID || !reflect.DeepEqual(state.GuideDigests, saved.GuideDigests) {
 		t.Fatalf("new directory state: %+v", state)
 	}
-	log, _ := os.ReadFile(filepath.Join(state.CWD, "rpc.log"))
-	if strings.Count(string(log), `"method":"session/new"`) != 1 {
-		t.Fatal("queued messages created multiple contexts")
+	if !strings.Contains(text, fmt.Sprintf("%q", state.CWD)) {
+		t.Fatal("the restored agent did not receive the new working directory in its prompt")
+	}
+	log, err := os.ReadFile(filepath.Join(state.CWD, "rpc.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	restores := 0
+	for line := range strings.Lines(string(log)) {
+		var call struct {
+			Method string
+			Params struct{ CWD, SessionID string }
+		}
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatal(err)
+		}
+		switch call.Method {
+		case "session/new":
+			t.Fatal("changing directory created a second conversation")
+		case "session/resume":
+			if call.Params.CWD != state.CWD || call.Params.SessionID != originalID {
+				t.Fatalf("restored the wrong conversation or directory: %+v", call.Params)
+			}
+			restores++
+		}
+	}
+	if restores != 2 {
+		t.Fatalf("expected both queued turns to restore the original conversation, got %d", restores)
+	}
+	for id, userText := range map[string]string{
+		failedTurn.ID:    "Remember DIRECTORY_HISTORY_842",
+		confirmedTurn.ID: "continue from recent history",
+	} {
+		turn, err := ms.GetConversationTurn(ctx, "acp", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if turn.LocalAgentContext != nil {
+			t.Fatalf("changing directory recorded a new context: %+v", turn.LocalAgentContext)
+		}
+		if store.TextFromParts(turn.Messages[0].Parts) != userText {
+			t.Fatal("changing directory modified the saved user message")
+		}
 	}
 	assertNotice := func(id, reason, userText string) {
 		t.Helper()
@@ -589,11 +630,6 @@ func TestLocalAgentConversation(t *testing.T) {
 			}
 		}
 		t.Fatal("missing durable context event")
-	}
-	assertNotice(failedTurn.ID, "directory_changed", "Remember DIRECTORY_HISTORY_842")
-	continuedTurn, _ := ms.GetConversationTurn(ctx, "acp", confirmedTurn.ID)
-	if continuedTurn.LocalAgentContext != nil {
-		t.Fatal("restoring the new context repeated the creation notice")
 	}
 
 	// agy 1.5.17 can require load after resume fails to read the saved session.

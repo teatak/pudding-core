@@ -539,7 +539,8 @@ func decodeCommandPayload(t *testing.T, res Result) commandPayload {
 
 func TestForegroundCommandYieldAndCompletion(t *testing.T) {
 	root := t.TempDir()
-	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	events := make(chan BackgroundProcessEvent, 4)
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()), WithBackgroundProcessEvents(func(event BackgroundProcessEvent) { events <- event }))
 	t.Cleanup(func() { _ = runner.Close() })
 	call := Call{SessionID: "foreground", TurnID: "turn", CallID: "run", Name: CommandRun, ProjectDirs: []string{root}, Args: resultJSON(map[string]any{"scope": "project", "command": commandHelperCommand("foreground-once"), "yield_ms": 0})}
 	started := runner.Call(context.Background(), call)
@@ -550,6 +551,9 @@ func TestForegroundCommandYieldAndCompletion(t *testing.T) {
 	}
 	if _, exists := payload["exitCode"]; exists {
 		t.Fatal("running command claimed an exit code")
+	}
+	if items, count := runner.ListCommandProcesses(call.SessionID, ExplicitBackgroundProcesses), runner.RunningCommandCount(call.SessionID, ExplicitBackgroundProcesses); len(items) != 0 || count != 0 {
+		t.Fatalf("yielded foreground command entered the background panel: list=%+v count=%d", items, count)
 	}
 	foreign := runner.Call(context.Background(), Call{SessionID: "other", Name: CommandSession, Args: resultJSON(map[string]any{"action": "poll", "process_id": id})})
 	if foreign.Ok {
@@ -564,8 +568,20 @@ func TestForegroundCommandYieldAndCompletion(t *testing.T) {
 	if err != nil || string(data) != "started\n" {
 		t.Fatalf("command restarted: %q %v", data, err)
 	}
-	if runner.BackgroundProcessCount(call.SessionID) != 0 {
+	if runner.RunningCommandCount(call.SessionID, AllCommandProcesses) != 0 {
 		t.Fatal("completion retained running quota")
+	}
+	if items := runner.ListCommandProcesses(call.SessionID, ExplicitBackgroundProcesses); len(items) != 0 {
+		t.Fatalf("yielded foreground command entered recent background commands: %+v", items)
+	}
+	list := runner.Call(context.Background(), Call{SessionID: call.SessionID, Name: CommandSession, Args: resultJSON(map[string]any{"action": "list"})})
+	if items := decodeBackgroundProcessList(t, list); len(items) != 1 || items[0].ProcessID != id || items[0].Running {
+		t.Fatalf("model lost the yielded command handle: %+v", items)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("yielded foreground command published a panel event: %+v", event)
+	default:
 	}
 }
 
@@ -606,13 +622,34 @@ func TestForegroundCommandDeadlineCancelAndTurnFinish(t *testing.T) {
 }
 
 func TestForegroundCommandFinishedResultAndYieldValidation(t *testing.T) {
-	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	events := make(chan BackgroundProcessEvent, 8)
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()), WithBackgroundProcessEvents(func(event BackgroundProcessEvent) { events <- event }))
 	t.Cleanup(func() { _ = runner.Close() })
-	call := Call{SessionID: "short", Name: CommandRun, ProjectDirs: []string{t.TempDir()}, Args: resultJSON(map[string]any{"scope": "project", "command": commandHelperCommand("exit", "3"), "yield_ms": 5000})}
-	result := runner.Call(context.Background(), call)
-	payload := decodeCommandPayload(t, result)
-	if !result.Ok || payload.ExitCode != 3 || payload.Reason != "non_zero_exit" {
-		t.Fatalf("short result contract changed: %s", result.Content)
+	call := Call{SessionID: "short", Name: CommandRun, ProjectDirs: []string{t.TempDir()}}
+	ctx := WithCommandCompletion(context.Background(), func() {
+		if items, count := runner.ListCommandProcesses(call.SessionID, ExplicitBackgroundProcesses), runner.RunningCommandCount(call.SessionID, ExplicitBackgroundProcesses); len(items) != 0 || count != 0 {
+			t.Errorf("foreground command listed before yielding: list=%+v count=%d", items, count)
+		}
+	})
+	for _, exit := range []int{0, 3} {
+		args := map[string]any{"scope": "project", "command": commandHelperCommand("exit", strconv.Itoa(exit))}
+		if exit != 0 {
+			args["yield_ms"] = 5000
+		}
+		call.Args = resultJSON(args)
+		result := runner.Call(ctx, call)
+		payload := decodeCommandPayload(t, result)
+		if !result.Ok || payload.ExitCode != exit || (exit != 0 && payload.Reason != "non_zero_exit") || !strings.Contains(payload.Stderr, fmt.Sprintf("exit %d", exit)) {
+			t.Fatalf("short result contract changed: %s", result.Content)
+		}
+		if items := runner.ListCommandProcesses(call.SessionID, ExplicitBackgroundProcesses); len(items) != 0 {
+			t.Fatalf("short command retained in recent commands: %+v", items)
+		}
+		select {
+		case event := <-events:
+			t.Fatalf("short foreground command published a process event: %+v", event)
+		default:
+		}
 	}
 	for _, raw := range []string{`{"scope":"project","command":"echo x","yield_ms":-1}`, `{"scope":"project","command":"echo x","yield_ms":60001}`, `{"scope":"project","command":"echo x","yield_ms":0,"background":true}`} {
 		if _, err := decodeCommandRunArgs(json.RawMessage(raw)); err == nil {
@@ -657,7 +694,7 @@ func TestForegroundCommandCompletionCanInspectProcess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	observed := make(chan int, 1)
-	ctx = WithCommandCompletion(ctx, func() { observed <- len(runner.ListBackgroundProcesses("completion")) })
+	ctx = WithCommandCompletion(ctx, func() { observed <- len(runner.ListCommandProcesses("completion", AllCommandProcesses)) })
 	result := runner.Call(ctx, Call{SessionID: "completion", Name: CommandRun, ProjectDirs: []string{t.TempDir()}, Args: resultJSON(map[string]any{"scope": "project", "command": commandHelperCommand("report"), "yield_ms": 0})})
 	payload := decodeToolResult(t, result)
 	if id, _ := payload["processID"].(string); id != "" {

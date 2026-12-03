@@ -20,6 +20,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/agenteval"
 	"github.com/teatak/pudding-core/internal/applog"
+	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/daemon"
 	"github.com/teatak/pudding-core/internal/home"
@@ -40,6 +41,8 @@ func main() {
 func run() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case codexruntime.TokenCommand:
+			return codexruntime.WriteAccessToken(os.Stdout)
 		case "mcp":
 			return runMCP(os.Args[2:], os.Stdin, os.Stdout)
 		case "prompt":

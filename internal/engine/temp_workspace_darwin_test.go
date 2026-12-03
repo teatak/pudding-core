@@ -65,7 +65,7 @@ func TestScratchVerificationNeedsNoApprovalOrProjectDiff(t *testing.T) {
 	if blocked.Ok || !strings.Contains(blocked.Content, "workspace_in_use") {
 		t.Fatalf("cleared active background workspace: %+v", blocked)
 	}
-	processes := runner.ListBackgroundProcesses("session")
+	processes := runner.ListCommandProcesses("session", tool.ExplicitBackgroundProcesses)
 	if len(processes) != 1 {
 		t.Fatalf("processes=%+v", processes)
 	}

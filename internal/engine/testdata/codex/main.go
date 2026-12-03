@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+
+	"github.com/teatak/pudding-core/internal/codexruntime"
 )
 
 func main() {
-	if os.Getenv("ACCESS_TOKEN") != "fixture-active-account" {
+	var access strings.Builder
+	if os.Getenv("ACCESS_TOKEN") != "" || codexruntime.WriteAccessToken(&access) != nil || access.String() != "fixture-active-account" {
 		os.Exit(2)
 	}
 	const thread, turn = "fixture-thread", "fixture-turn"

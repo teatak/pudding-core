@@ -15,7 +15,7 @@ func (s *Server) enrichSessionProcesses(session *store.Session) {
 	if session == nil {
 		return
 	}
-	session.BackgroundProcessCount = s.engine.BackgroundProcessCount(session.ID)
+	session.BackgroundProcessCount = s.engine.RunningCommandCount(session.ID, tool.ExplicitBackgroundProcesses)
 }
 
 func (s *Server) listBackgroundProcesses(c *cart.Context) error {
@@ -23,7 +23,7 @@ func (s *Server) listBackgroundProcesses(c *cart.Context) error {
 	if _, err := s.store.GetSession(c.Request.Context(), sessionID); err != nil {
 		return s.fail(c, err)
 	}
-	c.JSON(http.StatusOK, map[string]any{"processes": s.engine.BackgroundProcesses(sessionID)})
+	c.JSON(http.StatusOK, map[string]any{"processes": s.engine.CommandProcesses(sessionID, tool.ExplicitBackgroundProcesses)})
 	return nil
 }
 

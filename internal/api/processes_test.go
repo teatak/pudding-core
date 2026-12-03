@@ -65,6 +65,21 @@ func TestBackgroundProcessAPIListsAndStopsSessionProcess(t *testing.T) {
 		t.Fatalf("decode start payload: content=%s err=%v", started.Content, err)
 	}
 
+	// Keep a yielded foreground command running alongside the background task
+	// so both the initial list and the count after stopping the task are checked.
+	foregroundArgs, _ := json.Marshal(map[string]any{
+		"scope": "project", "command": command, "yield_ms": 0,
+		"env": map[string]string{"PUDDING_API_BACKGROUND_HELPER": "1"},
+	})
+	foreground := runner.Call(ctx, tool.Call{SessionID: "sess_process", CallID: "foreground", Name: tool.CommandRun, Args: foregroundArgs, ProjectDirs: []string{root}})
+	var handle struct {
+		Yielded   bool   `json:"yielded"`
+		ProcessID string `json:"processID"`
+	}
+	if err := json.Unmarshal([]byte(foreground.Content), &handle); err != nil || !foreground.Ok || !handle.Yielded || handle.ProcessID == "" {
+		t.Fatalf("expected a pollable foreground command: %s (%v)", foreground.Content, err)
+	}
+
 	type processList struct {
 		Processes []tool.BackgroundProcessSnapshot `json:"processes"`
 	}

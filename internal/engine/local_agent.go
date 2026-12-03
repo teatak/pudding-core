@@ -113,12 +113,13 @@ func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 }
 
 type localAgentRuntime struct {
-	mu         sync.Mutex // preparation and the active prompt share a single ACP session
-	client     *acp.Client
-	state      *store.LocalAgentState
-	hostSecret string
-	hostName   string
-	fullAccess bool // process startup flags, scoped to this conversation
+	mu                   sync.Mutex // preparation and the active prompt share a single ACP session
+	client               *acp.Client
+	state                *store.LocalAgentState
+	hostSecret           string
+	hostName             string
+	fullAccess           bool // process startup flags, scoped to this conversation
+	sendWorkingDirectory bool // first prompt after restoring an existing agy conversation
 }
 
 func (e *Engine) localRuntime(id string) *localAgentRuntime {
@@ -343,10 +344,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		agentID := ""
 		reason := "first_use"
-		if r.state != nil && r.state.CWD != cfg.CWD {
-			reason = "directory_changed"
-		}
-		if r.state != nil && r.state.CWD == cfg.CWD {
+		if r.state != nil {
 			agentID = r.state.AgentSessionID
 		}
 		secret, servers, err := e.newLocalHost(id)
@@ -402,6 +400,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		r.client = c
 		r.fullAccess = fullAccess
+		r.sendWorkingDirectory = agentID != ""
 		r.hostSecret = secret
 		if len(servers) > 0 {
 			r.hostName = servers[0].Name
@@ -641,11 +640,16 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return failed(err)
 	}
-	history, err := e.localPendingHistory(ctx, id, turnID, r.state.LastTurnID, true)
+	contextBlocks, err := e.localPendingHistory(ctx, id, turnID, r.state.LastTurnID, true)
 	if err != nil {
 		return failed(err)
 	}
-	prompt = append(history, prompt...)
+	if r.sendWorkingDirectory {
+		// agy can retain the original workspace in the model's context even
+		// after successfully restoring the session in a new working directory.
+		contextBlocks = append(contextBlocks, acp.Content{Type: "text", Text: fmt.Sprintf("Current Pudding working directory: %q. Use it as the default for relative paths and commands.\n", r.state.CWD)})
+	}
+	prompt = append(contextBlocks, prompt...)
 	var outputMu sync.Mutex
 	promptCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -806,6 +810,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	// those turns in the next prompt as labelled history, never as fresh actions.
 	if err == nil {
 		r.state.LastTurnID = turnID
+		r.sendWorkingDirectory = false
 	}
 	if err == nil || (promptSent && ctx.Err() != nil) {
 		e.commitLocalHostRules(r.hostSecret, hostTurn)

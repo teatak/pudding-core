@@ -37,7 +37,7 @@ func TestBackgroundProcessReturnsSignalInPollAndSnapshot(t *testing.T) {
 	if payload.Running || payload.ExitCode == nil || *payload.ExitCode != -1 || payload.Signal != "terminated" || payload.Reason != "non_zero_exit" || !strings.Contains(payload.Error, "signal: terminated") {
 		t.Fatalf("background signal exit facts lost: %s", result.Content)
 	}
-	items := runner.processes.List("signal")
+	items := runner.processes.List("signal", ExplicitBackgroundProcesses)
 	if len(items) != 1 || items[0].Signal != payload.Signal || items[0].Error != payload.Error || items[0].Reason != payload.Reason {
 		t.Fatalf("snapshot disagrees with poll: %+v", items)
 	}

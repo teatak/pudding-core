@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +48,51 @@ func TestSelectAccountWithoutRefreshToken(t *testing.T) {
 				t.Fatalf("expired grant: %+v %v", state, err)
 			}
 		})
+	}
+}
+
+func TestRunningTurnsShareRenewedCredential(t *testing.T) {
+	s := New(t.TempDir(), credentialtest.Cipher{})
+	var refreshes atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/accounts/oauth/token" || r.FormValue("grant_type") != "refresh_token" ||
+			r.FormValue("client_id") != "account" || r.FormValue("refresh_token") != "original-refresh" {
+			t.Error("unexpected refresh request")
+		}
+		refreshes.Add(1)
+		json.NewEncoder(w).Encode(tokens{Access: "renewed", Refresh: "rotated-refresh", Expires: 3600})
+	}))
+	defer upstream.Close()
+	s.issuer = upstream.URL
+	d := snapshot{Active: "account", Accounts: []registration{{ID: "account"}}}
+	original := tokens{Access: "original", Refresh: "original-refresh", Scope: direct, Deadline: time.Now().Add(time.Hour)}
+	if err := s.put(d, &d.Accounts[0], original); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var running []*TurnCredential
+	for range 2 {
+		_, credential, release, err := s.BeginTurn(ctx, d.Active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if token, err := credential.Token(); err != nil || token != original.Access {
+			t.Fatal("turn did not begin with the current credential")
+		}
+		running = append(running, credential)
+	}
+	original.Deadline = time.Now().Add(-time.Second)
+	if err := s.put(d, &d.Accounts[0], original); err != nil {
+		t.Fatal(err)
+	}
+	for _, credential := range running {
+		if token, err := credential.Token(); err != nil || token != "renewed" || !credential.ExpiresAt().After(time.Now()) {
+			t.Fatal("active turn did not receive the renewed credential")
+		}
+	}
+	if n := refreshes.Load(); n != 1 {
+		t.Fatalf("got %d OAuth exchanges, want one", n)
 	}
 }
 
@@ -240,16 +286,31 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 		t.Fatalf("queued turn switched registrations: %v", err)
 	}
 	grant = "refresh_token"
-	runB, _, releaseB, err := s.BeginTurn(ctx, "client-B")
+	runB, credentialB, releaseB, err := s.BeginTurn(ctx, "client-B")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer releaseB()
+	savedAccounts, err := s.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedB, err := s.read(savedAccounts.find("client-B"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accessB, err := credentialB.Token()
+	if err != nil || accessB != "rotated-client-B" || savedB.Deadline.IsZero() || !credentialB.ExpiresAt().Equal(savedB.Deadline) {
+		t.Fatal("turn did not receive the renewed access token and its expiry")
+	}
 	if e = s.Select(ctx, "client-A"); e != nil {
 		t.Fatal(e)
 	}
 	if saved, err := startService().Status(); err != nil || saved.Active != "client-A" || runB.Err() != nil {
 		t.Fatalf("selection must persist and keep the other account's running turn: %v %v", saved, err)
+	}
+	if token, err := credentialB.Token(); err != nil || token != accessB {
+		t.Fatal("running turn did not keep its original account")
 	}
 	if e = s.Select(ctx, "client-B"); e != nil {
 		t.Fatal(e)
@@ -268,7 +329,7 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 	if _, e = s.Models(ctx, issued); e != nil {
 		t.Fatal(e)
 	}
-	runA, _, releaseA, err := s.BeginTurn(ctx, issued)
+	runA, credentialA, releaseA, err := s.BeginTurn(ctx, issued)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,6 +339,9 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 	}
 	if runA.Err() != context.Canceled || runB.Err() != nil {
 		t.Fatal("logout must cancel only the signed-out registration's turn")
+	}
+	if token, err := credentialA.Token(); token != "" || !errors.Is(err, context.Canceled) {
+		t.Fatal("the signed-out turn could still fetch a credential")
 	}
 	state, _ = s.Status()
 	raw, _ := json.Marshal(state)

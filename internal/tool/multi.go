@@ -44,21 +44,21 @@ func (r *MultiRunner) FinishForegroundCommands(sessionID, turnID, reason string)
 	return errors.Join(errs...)
 }
 
-func (r *MultiRunner) ListBackgroundProcesses(sessionID string) []BackgroundProcessSnapshot {
+func (r *MultiRunner) ListCommandProcesses(sessionID string, scope CommandProcessScope) []BackgroundProcessSnapshot {
 	items := make([]BackgroundProcessSnapshot, 0)
 	for _, runner := range r.runners {
 		if controller, ok := runner.(BackgroundProcessController); ok {
-			items = append(items, controller.ListBackgroundProcesses(sessionID)...)
+			items = append(items, controller.ListCommandProcesses(sessionID, scope)...)
 		}
 	}
 	return items
 }
 
-func (r *MultiRunner) BackgroundProcessCount(sessionID string) int {
+func (r *MultiRunner) RunningCommandCount(sessionID string, scope CommandProcessScope) int {
 	count := 0
 	for _, runner := range r.runners {
 		if controller, ok := runner.(BackgroundProcessController); ok {
-			count += controller.BackgroundProcessCount(sessionID)
+			count += controller.RunningCommandCount(sessionID, scope)
 		}
 	}
 	return count

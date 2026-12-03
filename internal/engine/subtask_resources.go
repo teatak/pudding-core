@@ -18,7 +18,7 @@ func (e *Engine) acquireToolResources(ctx context.Context, call tool.Call) (func
 	// The process registry protects scratch lifetime without giving persistent
 	// background services exclusive ownership of the project or its artifacts.
 	// Check before waiting; the runner checks again after the lock is acquired.
-	if call.Name == tool.TempWorkspace && e.BackgroundProcessCount(call.SessionID) > 0 {
+	if call.Name == tool.TempWorkspace && e.RunningCommandCount(call.SessionID, tool.AllCommandProcesses) > 0 {
 		var args struct {
 			Action string `json:"action"`
 		}
@@ -92,7 +92,7 @@ func (e *Engine) releaseToolResources(ctx context.Context, call tool.Call, relea
 		return
 	}
 	var ids []string
-	for _, process := range e.BackgroundProcesses(call.SessionID) {
+	for _, process := range e.CommandProcesses(call.SessionID, tool.AllCommandProcesses) {
 		if process.Running && process.CallID == call.CallID && process.TurnID == call.TurnID {
 			if ctx.Err() != nil {
 				_, _ = e.StopBackgroundProcess(call.SessionID, process.ProcessID)
@@ -116,7 +116,7 @@ func (e *Engine) releaseToolResources(ctx context.Context, call tool.Call, relea
 		defer ticker.Stop()
 		for {
 			running := false
-			for _, process := range e.BackgroundProcesses(call.SessionID) {
+			for _, process := range e.CommandProcesses(call.SessionID, tool.AllCommandProcesses) {
 				if process.Running {
 					for _, id := range ids {
 						if id == process.ProcessID {

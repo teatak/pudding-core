@@ -16,7 +16,7 @@ type archiveBackgroundRunner struct {
 	tool.BackgroundProcessController
 }
 
-func (*archiveBackgroundRunner) BackgroundProcessCount(id string) int {
+func (*archiveBackgroundRunner) RunningCommandCount(id string, _ tool.CommandProcessScope) int {
 	if id == "background" {
 		return 1
 	}
