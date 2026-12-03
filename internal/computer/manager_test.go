@@ -1178,6 +1178,31 @@ func TestKeyboardRejectsMixedTargetsBeforeDispatch(t *testing.T) {
 	}
 }
 
+func TestPasteWithEditorIDUsesTargetedActionAndChecksTheReturnedID(t *testing.T) {
+	value := "草稿🙂"
+	windowID := uint32(42)
+	observed, err := validateObservation("com.example.App", windowID, Observation{
+		AppID: "com.example.App", WindowID: &windowID, Truncated: true,
+		Elements: []Element{{ElementID: "editor_observed", WindowID: &windowID, Actions: []string{ActionPaste}}},
+	})
+	if err != nil || len(observed.Elements) != 1 || len(observed.Elements[0].Actions) != 1 || observed.Elements[0].Actions[0] != ActionPaste {
+		t.Fatalf("targeted paste missing from the model observation: %+v, err=%v", observed, err)
+	}
+	for _, id := range []string{observed.Elements[0].ElementID, ""} {
+		action := ActionInput{Type: ActionPaste, ElementID: id, Value: &value}
+		service := &fakeService{}
+		result, err := NewManager(service).Act(context.Background(), "session", "com.example.App", 42, []ActionInput{action})
+		if err != nil || result.Failure != nil || result.CompletedCount != 1 || result.Actions[0].ElementID != id || service.actions != 1 {
+			t.Fatalf("paste target %q: result=%+v, err=%v", id, result, err)
+		}
+		wrong := result.Actions[0]
+		wrong.ElementID = "different"
+		if matchesActionResult(wrong, "com.example.App", action) {
+			t.Fatal("accepted a paste confirmation for a different editor")
+		}
+	}
+}
+
 func TestKeyboardRejectsUnsupportedKeysBeforeExecutingBatchPrefix(t *testing.T) {
 	for _, key := range []string{"f13", "return", "command+v", "🙂", "aa", " ", "!"} {
 		t.Run(key, func(t *testing.T) {

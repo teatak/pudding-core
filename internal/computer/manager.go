@@ -268,7 +268,7 @@ func (m *Manager) Act(ctx context.Context, sessionID, appID string, windowID uin
 			// A dispatched native action can finish while cancellation drains it.
 			// Keep that result, but do not dispatch another item in the batch.
 			actionErr = &OperationError{Code: "computer_action_cancelled", Message: "Computer Use actions cancelled", Outcome: "not_started", Cause: err}
-		} else if isSemanticAction(action.Type) {
+		} else if action.ElementID != "" {
 			native, actionErr = m.service.Act(ctx, sessionID, appID, windowID, action.ElementID, action.Type, action.Value)
 		} else if isKeyboardAction(action.Type) {
 			native, actionErr = m.service.Keyboard(ctx, sessionID, appID, windowID, action)
@@ -417,11 +417,11 @@ func pointerInput(action ActionInput) PointerInput {
 }
 
 func matchesActionResult(native NativeAction, appID string, action ActionInput) bool {
+	if action.ElementID != "" {
+		return native.Completed && native.AppID == appID && native.ElementID == action.ElementID && native.Action == action.Type
+	}
 	if isKeyboardAction(action.Type) {
 		return native.Completed && native.AppID == appID && native.ElementID == "" && native.Action == action.Type && native.Key == action.Key && slices.Equal(native.Modifiers, action.Modifiers)
-	}
-	if isSemanticAction(action.Type) {
-		return native.Completed && native.AppID == appID && native.ElementID == action.ElementID && native.Action == action.Type
 	}
 	return matchesPointerResult(native, appID, pointerInput(action))
 }
@@ -623,7 +623,7 @@ func validateObservation(appID string, windowID uint32, snapshot Observation) (O
 
 func validAction(action string) bool {
 	switch action {
-	case ActionPress, ActionSetValue, ActionSelect, ActionSubmit, ActionFocus, ActionSelectText, ActionInsertText:
+	case ActionPress, ActionSetValue, ActionSelect, ActionSubmit, ActionFocus, ActionSelectText, ActionInsertText, ActionPaste:
 		return true
 	default:
 		return false
@@ -687,8 +687,8 @@ func isKeyboardAction(kind string) bool {
 }
 
 func normalizeKeyboard(action ActionInput) (ActionInput, error) {
-	if action.ElementID != "" || hasPointerFields(action) {
-		return action, invalid("keyboard actions operate the focused control; omit elementID and coordinates")
+	if (action.ElementID != "" && action.Type != ActionPaste) || hasPointerFields(action) {
+		return action, invalid("only paste accepts an editor elementID; keyboard input does not accept pointer fields")
 	}
 	if action.Type == ActionPressKey {
 		action.Key = strings.ToLower(action.Key)

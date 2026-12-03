@@ -272,8 +272,10 @@ func TestElectronBridgeRoutesAtomicObserveCapture(t *testing.T) {
 			t.Fatalf("unexpected request: %#v", request)
 		}
 		writeJSON(w, map[string]any{
-			"observation": map[string]any{"bundleID": "com.example.App", "windowID": 7, "pid": 42, "elements": []any{}, "windows": []any{}},
-			"capture":     map[string]any{"windowID": 7, "output": "/tmp/window.png", "width": 100, "height": 80, "scaleFactor": 2},
+			"observation": map[string]any{"bundleID": "com.example.App", "windowID": 7, "pid": 42, "elements": []any{
+				map[string]any{"elementID": "window", "index": 0}, map[string]any{"elementID": "field", "index": 1, "parentIndex": 0},
+			}, "windows": []any{}},
+			"capture": map[string]any{"windowID": 7, "output": "/tmp/window.png", "width": 100, "height": 80, "scaleFactor": 2},
 		})
 	}))
 	defer server.Close()
@@ -284,6 +286,35 @@ func TestElectronBridgeRoutesAtomicObserveCapture(t *testing.T) {
 	result, err := service.ObserveCapture(context.Background(), "session_a", "com.example.App", 7, 50, "/tmp/window.png", true)
 	if err != nil || result.Observation.PID != 42 || result.Capture == nil || result.Capture.Width != 100 {
 		t.Fatalf("unexpected observe-capture: %#v err=%v", result, err)
+	}
+	elements := result.Observation.Elements
+	if len(elements) != 2 || elements[0].Index == nil || *elements[0].Index != 0 || elements[0].ParentIndex != nil ||
+		elements[1].Index == nil || *elements[1].Index != 1 || elements[1].ParentIndex == nil || *elements[1].ParentIndex != 0 {
+		t.Fatalf("parent index did not survive the bridge: %#v", elements)
+	}
+}
+
+func TestElectronBridgeReturnsFocusAfterPressAndClick(t *testing.T) {
+	want := FocusState{WindowID: 9, WindowTitle: "Search", ElementID: "query", Role: "AXTextField"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Action, ElementID string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		writeJSON(w, map[string]any{"action": req.Action, "elementID": req.ElementID, "completed": true, "focusAfter": want})
+	}))
+	defer server.Close()
+	service, err := NewElectronBridgeService(ElectronBridgeConfig{URL: server.URL, Token: "bridge-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	press, err := service.Act(context.Background(), "s", "com.example.App", 7, "button", ActionPress, nil)
+	if err != nil || press.ElementID != "button" || press.FocusAfter == nil || *press.FocusAfter != want {
+		t.Fatalf("press lost the focused target: %+v err=%v", press, err)
+	}
+	click, err := service.Pointer(context.Background(), "s", "com.example.App", 7, PointerInput{Action: ActionClick, X: 0.5, Y: 0.5})
+	if err != nil || click.FocusAfter == nil || *click.FocusAfter != want {
+		t.Fatalf("click lost the focused target: %+v err=%v", click, err)
 	}
 }
 

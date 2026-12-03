@@ -68,21 +68,22 @@ type bridgeObservationCapture struct {
 }
 
 type bridgeNativeAction struct {
-	Delivery   string   `json:"delivery,omitempty"`
-	Key        string   `json:"key,omitempty"`
-	Modifiers  []string `json:"modifiers,omitempty"`
-	BundleID   string   `json:"bundleID"`
-	ElementID  string   `json:"elementID"`
-	Action     string   `json:"action"`
-	Completed  bool     `json:"completed"`
-	X          *float64 `json:"x,omitempty"`
-	Y          *float64 `json:"y,omitempty"`
-	ToX        *float64 `json:"toX,omitempty"`
-	ToY        *float64 `json:"toY,omitempty"`
-	Button     string   `json:"button,omitempty"`
-	ClickCount int      `json:"clickCount,omitempty"`
-	DeltaX     *int     `json:"deltaX,omitempty"`
-	DeltaY     *int     `json:"deltaY,omitempty"`
+	FocusAfter *FocusState `json:"focusAfter,omitempty"`
+	Delivery   string      `json:"delivery,omitempty"`
+	Key        string      `json:"key,omitempty"`
+	Modifiers  []string    `json:"modifiers,omitempty"`
+	BundleID   string      `json:"bundleID"`
+	ElementID  string      `json:"elementID"`
+	Action     string      `json:"action"`
+	Completed  bool        `json:"completed"`
+	X          *float64    `json:"x,omitempty"`
+	Y          *float64    `json:"y,omitempty"`
+	ToX        *float64    `json:"toX,omitempty"`
+	ToY        *float64    `json:"toY,omitempty"`
+	Button     string      `json:"button,omitempty"`
+	ClickCount int         `json:"clickCount,omitempty"`
+	DeltaX     *int        `json:"deltaX,omitempty"`
+	DeltaY     *int        `json:"deltaY,omitempty"`
 }
 
 type bridgeNativeUse struct {
@@ -233,7 +234,7 @@ func (s *ElectronBridgeService) Act(ctx context.Context, sessionID, appID string
 	if err := s.request(ctx, http.MethodPost, "/computer/act", body, &raw, "unknown"); err != nil {
 		return NativeAction{}, err
 	}
-	return NativeAction{AppID: raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed, X: raw.X, Y: raw.Y}, nil
+	return NativeAction{AppID: raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed, X: raw.X, Y: raw.Y, FocusAfter: raw.FocusAfter}, nil
 }
 
 func (s *ElectronBridgeService) Pointer(ctx context.Context, sessionID, appID string, windowID uint32, pointer PointerInput) (NativeAction, error) {
@@ -258,8 +259,9 @@ func (s *ElectronBridgeService) Pointer(ctx context.Context, sessionID, appID st
 		return NativeAction{}, err
 	}
 	return NativeAction{
-		Delivery: raw.Delivery,
-		AppID:    raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed,
+		FocusAfter: raw.FocusAfter,
+		Delivery:   raw.Delivery,
+		AppID:      raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed,
 		X: raw.X, Y: raw.Y, ToX: raw.ToX, ToY: raw.ToY, Button: raw.Button,
 		ClickCount: raw.ClickCount, DeltaX: raw.DeltaX, DeltaY: raw.DeltaY,
 	}, nil

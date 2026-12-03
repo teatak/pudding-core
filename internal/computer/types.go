@@ -121,6 +121,8 @@ type QuitResult struct {
 
 type Element struct {
 	ElementID      string   `json:"elementID"`
+	Index          *int     `json:"index,omitempty"`
+	ParentIndex    *int     `json:"parentIndex,omitempty"`
 	WindowIndex    int      `json:"windowIndex"`
 	WindowID       *uint32  `json:"windowID,omitempty"`
 	Role           *string  `json:"role,omitempty"`
@@ -163,22 +165,32 @@ type NativeObservationCapture struct {
 	Capture          *Capture     `json:"capture,omitempty"`
 }
 
+type FocusState struct {
+	AppActive   bool   `json:"appActive"`
+	WindowID    uint32 `json:"windowID,omitempty"`
+	WindowTitle string `json:"windowTitle,omitempty"`
+	ElementID   string `json:"elementID,omitempty"`
+	Role        string `json:"role,omitempty"`
+	Label       string `json:"label,omitempty"`
+}
+
 type NativeAction struct {
-	Delivery   string   `json:"delivery,omitempty"`
-	Key        string   `json:"key,omitempty"`
-	Modifiers  []string `json:"modifiers,omitempty"`
-	AppID      string   `json:"appID"`
-	ElementID  string   `json:"elementID"`
-	Action     string   `json:"type"`
-	Completed  bool     `json:"completed"`
-	X          *float64 `json:"x,omitempty"`
-	Y          *float64 `json:"y,omitempty"`
-	ToX        *float64 `json:"toX,omitempty"`
-	ToY        *float64 `json:"toY,omitempty"`
-	Button     string   `json:"button,omitempty"`
-	ClickCount int      `json:"clickCount,omitempty"`
-	DeltaX     *int     `json:"deltaX,omitempty"`
-	DeltaY     *int     `json:"deltaY,omitempty"`
+	FocusAfter *FocusState `json:"focusAfter,omitempty"`
+	Delivery   string      `json:"delivery,omitempty"`
+	Key        string      `json:"key,omitempty"`
+	Modifiers  []string    `json:"modifiers,omitempty"`
+	AppID      string      `json:"appID"`
+	ElementID  string      `json:"elementID"`
+	Action     string      `json:"type"`
+	Completed  bool        `json:"completed"`
+	X          *float64    `json:"x,omitempty"`
+	Y          *float64    `json:"y,omitempty"`
+	ToX        *float64    `json:"toX,omitempty"`
+	ToY        *float64    `json:"toY,omitempty"`
+	Button     string      `json:"button,omitempty"`
+	ClickCount int         `json:"clickCount,omitempty"`
+	DeltaX     *int        `json:"deltaX,omitempty"`
+	DeltaY     *int        `json:"deltaY,omitempty"`
 }
 
 type PointerInput struct {
