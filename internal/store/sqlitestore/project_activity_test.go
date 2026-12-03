@@ -72,7 +72,23 @@ func TestProjectActivityContract(t *testing.T) {
 		_, err := st.SteerQueuedInput(ctx, store.SteerQueuedInputInput{SessionID: "s", TurnID: "t", ClientMessageID: "q", UserMessageID: "qm"})
 		return err
 	})
-	advance("append output", func() error {
+	keepStable := func(label string, fn func() error) {
+		t.Helper()
+		before := activity("p")
+		time.Sleep(2 * time.Millisecond)
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		assertActivity("p", before)
+		sess, err := st.GetSession(ctx, "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.LastActivityAt.UnixMilli() != before.UnixMilli() {
+			t.Fatalf("%s changed session activity: got %v, want %v", label, sess.LastActivityAt, before)
+		}
+	}
+	keepStable("append output", func() error {
 		_, err := st.AppendTurnOutput(ctx, store.AppendTurnOutputInput{TurnID: "t", Parts: store.TextPart("reply")})
 		return err
 	})
@@ -80,7 +96,7 @@ func TestProjectActivityContract(t *testing.T) {
 		_, err := st.AppendTurnSteer(ctx, store.AppendTurnSteerInput{SessionID: "s", TurnID: "t", UserMessageID: "steer", ClientMessageID: "steer", UserText: "clarification"})
 		return err
 	})
-	advance("finish", func() error {
+	keepStable("finish", func() error {
 		_, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "t", Status: store.TurnCompleted})
 		return err
 	})

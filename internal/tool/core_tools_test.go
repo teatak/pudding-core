@@ -1,11 +1,13 @@
 package tool
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
@@ -92,7 +94,7 @@ func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 		AssistantProject, AssistantTaskDispatch, AssistantTaskList, AssistantTaskSend, AssistantRename, AssistantMemory, AssistantUserName,
 		ScheduledTask, TimeGetCurrent, HistorySearch, HistoryGetMessage, SkillRead, WeatherGet, SetTurnTopic,
 		RequestCapability, SetNextPrompt, PlanUpdate, CommandRun, CommandSession, MediaRead,
-		FileList, FileRead, AttachmentExport, TempWorkspace, FileStat, FileSearch, FileSlice,
+		FileList, FileRead, AttachmentExport, AttachmentPresent, TempWorkspace, FileStat, FileSearch, FileSlice,
 		FileWrite, FilePatch, FileDelete, FileMove, FileCopy,
 		GitStatus, GitDiff, GitLog, GitStage, GitUnstage, GitCommit,
 		CodeSymbols, CodeDefinition, CodeReferences, CodeDiagnostics, CodeRename,
@@ -240,6 +242,42 @@ func TestMediaReadSchemaExposesFileSourceOnlyInCode(t *testing.T) {
 	def := definitionByName(t, CoreDefinitionsForMode(store.ModeCode, defs), MediaRead)
 	if !strings.Contains(string(def.InputSchema), `"file"`) || !strings.Contains(string(def.InputSchema), `"scope"`) {
 		t.Fatalf("Code media schema is missing file access: %s", def.InputSchema)
+	}
+}
+
+func TestAttachmentPresentAdvertisesOnlyCallableScopes(t *testing.T) {
+	ctx := context.Background()
+	host := acp.WithArtifactSession(ctx, "00000000-0000-4000-8000-000000000001")
+	runner := NewBuiltinRunner()
+	for _, tc := range []struct {
+		ctx  context.Context
+		mode store.AgentMode
+		want []string
+	}{
+		{ctx, store.ModeChat, nil}, {ctx, store.ModeWork, nil}, {ctx, store.ModeCode, []string{"project", "temp"}},
+		{host, store.ModeChat, []string{"antigravity"}}, {host, store.ModeWork, []string{"antigravity"}},
+		{host, store.ModeCode, []string{"project", "temp", "antigravity"}},
+	} {
+		defs, err := runner.Definitions(tc.ctx, "session")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defs = CoreDefinitionsForMode(tc.mode, defs)
+		if tc.want == nil {
+			if HasDefinition(defs, AttachmentPresent) {
+				t.Fatalf("unbound %s session offers image delivery", tc.mode)
+			}
+			continue
+		}
+		var schema struct {
+			Properties struct{ Scope struct{ Enum []string } }
+		}
+		if err := json.Unmarshal(definitionByName(t, defs, AttachmentPresent).InputSchema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(schema.Properties.Scope.Enum, tc.want) {
+			t.Fatalf("%s scopes = %v, want %v", tc.mode, schema.Properties.Scope.Enum, tc.want)
+		}
 	}
 }
 

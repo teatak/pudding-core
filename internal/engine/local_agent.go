@@ -655,7 +655,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	defer stop()
 	projectDigest, userDigest := e.localHostRulesSnapshot(r.hostSecret)
 	hostTurn := &LocalHostTurn{
-		SessionID: id, TurnID: turnID, Context: promptCtx, mu: &outputMu, active: active, parts: parts,
+		SessionID: id, TurnID: turnID, Context: acp.WithArtifactSession(promptCtx, r.state.AgentSessionID), mu: &outputMu, active: active, parts: parts,
 		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: projectDigest, userInstructionsDigest: userDigest,
 	}
 	if r.hostSecret != "" {

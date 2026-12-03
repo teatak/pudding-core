@@ -22,7 +22,7 @@ var chatCoreTools = map[string]bool{
 	ScheduledTask:         true,
 	TimeGetCurrent:        true,
 	HistorySearch:         true, HistoryGetMessage: true, SkillRead: true,
-	MediaRead: true, WeatherGet: true,
+	MediaRead: true, AttachmentPresent: true, WeatherGet: true,
 }
 
 var workCoreTools = map[string]bool{
@@ -70,6 +70,9 @@ func CoreDefinitionsForMode(mode store.AgentMode, defs []provider.ToolDef) []pro
 			}
 			if name == MediaRead && mode != store.ModeCode {
 				def = attachmentOnlyMediaReadDefinition(def)
+			}
+			if name == AttachmentPresent && mode != store.ModeCode {
+				def = attachmentPresentDefinition(mode, true)
 			}
 			seen[name] = true
 			out = append(out, def)

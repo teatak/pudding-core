@@ -54,7 +54,8 @@ func (s *Server) debugMCPToolResult(sessionID string, result tool.Result) (debug
 	}
 	// Browser and plugin MCP runners also persist their raw images as both
 	// attachment types. The original MCP content already carries those bytes.
-	if !hasImage {
+	// A presented image is for the user; its receipt is sufficient for the model.
+	if !hasImage && result.Name != tool.AttachmentPresent {
 		seen := make(map[string]bool)
 		items := append(append([]store.Attachment(nil), result.Attachments...), result.ContextAttachments...)
 		for _, item := range items {

@@ -1533,9 +1533,6 @@ func (s *Store) FinishTurn(ctx context.Context, in store.FinishTurnInput) (*stor
 		if err := insertEventTx(ctx, tx, &ev); err != nil {
 			return err
 		}
-		if err := touchSessionActivityTx(ctx, tx, turn.SessionID, now); err != nil {
-			return err
-		}
 		parentID, err := parentSessionIDTx(ctx, tx, turn.SessionID)
 		if err != nil {
 			return err
@@ -1600,9 +1597,6 @@ func (s *Store) AppendTurnOutput(ctx context.Context, in store.AppendTurnOutputI
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE turns SET updated_at=? WHERE id=?`, unixMS(now), turn.ID); err != nil {
-			return err
-		}
-		if err := touchSessionActivityTx(ctx, tx, turn.SessionID, now); err != nil {
 			return err
 		}
 		out = &store.AppendTurnOutputResult{Messages: messages}

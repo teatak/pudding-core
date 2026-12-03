@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/browser"
 	"github.com/teatak/pudding-core/internal/computer"
 	"github.com/teatak/pudding-core/internal/lsp"
@@ -37,6 +38,7 @@ const (
 	FileList          = "builtin_file_list"
 	FileRead          = "builtin_file_read"
 	MediaRead         = "builtin_media_read"
+	AttachmentPresent = "builtin_attachment_present"
 	AttachmentExport  = "builtin_attachment_export"
 	FileStat          = "builtin_file_stat"
 	FileSearch        = "builtin_file_search"
@@ -474,6 +476,7 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 			Capability:  store.ModeChat,
 		},
 		tempWorkspaceDefinition(),
+		attachmentPresentDefinition(store.ModeCode, false),
 		{
 			Name:        AttachmentExport,
 			Description: "Export one session attachment. Use scope=temp for command analysis: the tool allocates a unique file in the current session artifact directory and returns scope/path for file tools plus absolutePath for sandboxed commands. Omit path and overwrite for temp. Use scope=project with an explicit path to save into an authorized project. Use the exact attachmentKey; never guess the attachment's internal filesystem path.",
@@ -783,10 +786,13 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 	}
 }
 
-func (r *BuiltinRunner) Definitions(context.Context, string) ([]provider.ToolDef, error) {
+func (r *BuiltinRunner) Definitions(ctx context.Context, _ string) ([]provider.ToolDef, error) {
 	defs := BuiltinDefinitions()
 	out := defs[:0]
 	for _, def := range defs {
+		if def.Name == AttachmentPresent && acp.ArtifactSession(ctx) != "" {
+			def = attachmentPresentDefinition(store.ModeCode, true)
+		}
 		if r.ToolAvailable(def.Name) {
 			out = append(out, def)
 		}
@@ -845,6 +851,8 @@ func (r *BuiltinRunner) Call(ctx context.Context, call Call) (result Result) {
 		return r.fileRead(call)
 	case MediaRead:
 		return r.mediaRead(call)
+	case AttachmentPresent:
+		return r.attachmentPresent(ctx, call)
 	case TempWorkspace:
 		return r.tempWorkspace(call)
 	case AttachmentExport:

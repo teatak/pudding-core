@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -781,6 +783,82 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	business := func(name string, args any) string {
 		return hostText("run_tool", map[string]any{"tool": name, "arguments": args})
+	}
+	// Deliver a native artifact through the bound host. Only its receipt travels
+	// back over MCP, while the transcript and HTTP attachment keep the image.
+	brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	artifacts := filepath.Join(brain, state.AgentSessionID)
+	other := filepath.Join(brain, "00000000-0000-4000-8000-000000000001")
+	var imageData bytes.Buffer
+	if err := png.Encode(&imageData, image.NewGray(image.Rect(0, 0, 2, 3))); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{artifacts, other} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cat.png"), imageData.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	present := func(path string) map[string]any {
+		t.Helper()
+		status, out := call(secret, "tools/call", map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": tool.AttachmentPresent, "arguments": map[string]string{"scope": "antigravity", "path": path}}})
+		if status != http.StatusOK {
+			t.Fatalf("host delivery HTTP status: %d", status)
+		}
+		return out["result"].(map[string]any)
+	}
+	result := present("cat.png")
+	blocks := result["content"].([]any)
+	if result["isError"] == true || len(blocks) != 1 || blocks[0].(map[string]any)["type"] != "text" {
+		t.Fatalf("expected a text-only image receipt: %+v", result)
+	}
+	var receipt struct{ URL, AttachmentKey string }
+	if err := json.Unmarshal([]byte(blocks[0].(map[string]any)["text"].(string)), &receipt); err != nil || receipt.URL == "" {
+		t.Fatalf("missing delivery receipt: %v %+v", err, receipt)
+	}
+	savedTurn, err := ms.GetConversationTurn(ctx, "host", submit.TurnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved []store.Attachment
+	for _, msg := range savedTurn.Messages {
+		saved = append(saved, store.AttachmentsFromParts(msg.Parts)...)
+	}
+	if len(saved) != 1 || saved[0].AttachmentKey != receipt.AttachmentKey || saved[0].URL != receipt.URL {
+		t.Fatalf("unexpected persisted attachments: %+v", saved)
+	}
+	req, _ := http.NewRequest("GET", srv.URL+receipt.URL, nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/png" || !bytes.Equal(blob, imageData.Bytes()) {
+		t.Fatalf("could not open delivered image: status=%d err=%v", resp.StatusCode, err)
+	}
+	for _, path := range []string{filepath.Join(other, "cat.png"), "../" + filepath.Base(other) + "/cat.png"} {
+		if result := present(path); result["isError"] != true {
+			t.Fatalf("cross-session path accepted: %q", path)
+		}
+	}
+	if err := os.Symlink(filepath.Join(other, "cat.png"), filepath.Join(artifacts, "link.png")); err != nil {
+		t.Fatal(err)
+	}
+	if result := present("link.png"); result["isError"] != true {
+		t.Fatal("image symlink delivered a different session's artifact")
+	}
+	if err := os.Rename(artifacts, artifacts+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, artifacts); err != nil {
+		t.Fatal(err)
+	}
+	if result := present("cat.png"); result["isError"] != true {
+		t.Fatal("symlinked session directory delivered a different session's artifact")
 	}
 	// Agents naturally search for "file read" before knowing builtin_file_read.
 	// All words must match, while an exact name still selects only that tool.

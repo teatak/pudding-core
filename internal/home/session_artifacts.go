@@ -102,6 +102,23 @@ func sessionTempBase(dir, area string, create bool) (*os.Root, string, error) {
 	return base, filepath.Join(TempPath(resolvedHome), area), err
 }
 
+// OpenExistingArtifactRoot pins each named directory without following symlinks.
+func OpenExistingArtifactRoot(base string, components ...string) (*os.Root, error) {
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range components {
+		child, err := openArtifactDirectory(root, name, false)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		root = child
+	}
+	return root, nil
+}
+
 // Validate each managed component before opening it. Root-relative operations
 // keep creation and cleanup confined if a path is replaced concurrently.
 func openArtifactDirectory(parent *os.Root, name string, create bool) (*os.Root, error) {

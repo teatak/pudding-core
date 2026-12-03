@@ -17,7 +17,7 @@ const TempWorkspace = "builtin_temp_workspace"
 
 func tempWorkspaceDefinition() provider.ToolDef {
 	return provider.ToolDef{Name: TempWorkspace, Capability: store.ModeCode,
-		Description: "Open or clear this session's disposable workspace for screenshots, logs and preview copies. Use its absolutePath for command outputs, scope/path for file tools. Never place these files in the project. clear removes only this workspace without deleting exported attachments or project files. It is also cleared when session resources are released or the daemon shuts down. Save final deliverables into the project or read images as media attachments before cleanup. Do not use clear while a background process is running.",
+		Description: "Open or clear this session's disposable workspace for screenshots, logs and preview copies. Use its absolutePath for command outputs, scope/path for file tools. Never place these files in the project. clear removes only this workspace without deleting exported attachments or project files. It is also cleared when session resources are released or the daemon shuts down. To deliver an image in chat, use builtin_attachment_present before cleanup. Save other final deliverables into the project. Do not use clear while a background process is running.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"action":{"type":"string","enum":["open","clear"]}},"required":["action"],"additionalProperties":false}`),
 	}
 }

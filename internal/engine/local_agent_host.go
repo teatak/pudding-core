@@ -78,6 +78,11 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	if sess.PendingTitleTurnID != "" && sess.PendingTitleTurnID == turn.TurnID {
 		toolGuidance = tool.FirstTurnTitleInstruction
 	}
+	if acp.ArtifactSession(turn.Context) != "" {
+		toolGuidance += " After generating an image in this Antigravity conversation, call builtin_attachment_present once with scope=antigravity and the image filename. Pudding displays it in chat; omit its local path and Markdown image from your reply."
+	} else if sess.ActiveMode == store.ModeCode {
+		toolGuidance += " To show a generated image from an authorized project or temp path in chat, use builtin_attachment_present once."
+	}
 	current, err := json.Marshal(contextPayload)
 	if err != nil {
 		return "", err

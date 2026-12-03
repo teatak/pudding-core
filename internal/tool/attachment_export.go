@@ -18,7 +18,7 @@ import (
 
 const attachmentExportToolHint = "Use builtin_attachment_export in Code mode with this attachmentKey: scope=temp allocates an analysis file, or scope=project requires an authorized destination path. Reuse the returned scope/path for file and media tools, or absolutePath for commands; do not guess the attachment's internal filesystem path."
 
-var errAttachmentExportNotRegular = errors.New("attachment is not a regular file")
+var errAttachmentNotRegular = errors.New("attachment is not a regular file")
 
 // ExportMCPScreenshot copies the original capture to a predictable local root.
 // The caller supplies the attachment from the current tool result.
@@ -109,7 +109,7 @@ func (r *BuiltinRunner) attachmentExport(ctx context.Context, call Call) Result 
 		if errors.Is(err, os.ErrNotExist) {
 			return toolJSONError(out, "attachment_not_found", "attachment file does not exist")
 		}
-		if errors.Is(err, errAttachmentExportNotRegular) {
+		if errors.Is(err, errAttachmentNotRegular) {
 			return toolJSONError(out, "attachment_not_regular", err.Error())
 		}
 		return toolJSONError(out, "attachment_stat_failed", err.Error())
@@ -259,23 +259,27 @@ func openAttachmentExportSource(homeDir, source string) (*os.File, os.FileInfo, 
 		return nil, nil, err
 	}
 	defer root.Close()
-	var info os.FileInfo
 	var prefix string
-	for _, component := range strings.Split(relative, string(filepath.Separator)) {
+	for _, component := range strings.Split(filepath.Dir(relative), string(filepath.Separator)) {
 		prefix = filepath.Join(prefix, component)
-		info, err = root.Lstat(prefix)
+		info, err := root.Lstat(prefix)
 		if err != nil {
 			return nil, nil, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if prefix == relative {
-				return nil, nil, errAttachmentExportNotRegular
-			}
 			return nil, nil, errors.New("attachment path must not contain symlinks")
 		}
 	}
-	if info == nil || !info.Mode().IsRegular() {
-		return nil, nil, errAttachmentExportNotRegular
+	return openRegularAttachment(root, relative)
+}
+
+func openRegularAttachment(root *os.Root, relative string) (*os.File, os.FileInfo, error) {
+	info, err := root.Lstat(relative)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, errAttachmentNotRegular
 	}
 	input, err := root.Open(relative)
 	if err != nil {

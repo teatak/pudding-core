@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
@@ -319,6 +321,79 @@ func TestBuiltinMediaReadDoesNotRecommendFileReadForSVGAttachment(t *testing.T) 
 	payload := decodeToolResult(t, res)
 	if res.Ok || payload["reason"] != "unsupported_media" || payload["recommendedTool"] != nil {
 		t.Fatalf("SVG attachment should fail without an unusable file_read recommendation: %+v", res)
+	}
+}
+
+func TestAttachmentPresentStoresProjectAndTempImagesForDisplay(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	temp := filepath.Join(home, "temp")
+	if err := os.Mkdir(temp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewGray(image.Rect(0, 0, 2, 3))); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewBuiltinRunner(WithHomeDir(home))
+	for _, tc := range []struct{ scope, dir, name string }{{"project", project, "cat.png"}, {"temp", temp, "cat.jpg"}} {
+		source := filepath.Join(tc.dir, tc.name)
+		if err := os.WriteFile(source, data.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args, _ := json.Marshal(map[string]string{"scope": tc.scope, "path": tc.name})
+		res := runner.Call(context.Background(), Call{SessionID: "session", Name: AttachmentPresent, Mode: store.ModeCode, ProjectDirs: []string{project}, Args: args})
+		if !res.Ok || len(res.Attachments) != 1 || len(res.ContextAttachments) != 0 {
+			t.Fatalf("%s delivery: %+v", tc.scope, res)
+		}
+		item := res.Attachments[0]
+		receipt := decodeToolResult(t, res)
+		if item.MIME != "image/png" || item.Name != "cat.png" || item.Origin != attachment.OriginTool || receipt["url"] != item.URL || receipt["attachmentKey"] != item.AttachmentKey {
+			t.Fatalf("unexpected delivered attachment or receipt: %+v %v", item, receipt)
+		}
+		if err := os.Remove(source); err != nil {
+			t.Fatal(err)
+		}
+		blob, ok, err := attachment.NewService(home).Path("session", item.AttachmentKey)
+		if err != nil || !ok {
+			t.Fatalf("missing attachment: %v", err)
+		}
+		got, err := os.ReadFile(blob)
+		if err != nil || !bytes.Equal(got, data.Bytes()) {
+			t.Fatalf("stored image differs after removing the source: %v", err)
+		}
+	}
+}
+
+func TestAttachmentPresentRejectsUnauthorizedPathsAndNonImages(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "fake.png"), []byte("<svg/>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	large := filepath.Join(project, "large.png")
+	if err := os.WriteFile(large, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, attachment.MaxUploadBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	for _, tc := range []struct {
+		mode                store.AgentMode
+		scope, path, reason string
+	}{
+		{store.ModeChat, "project", "fake.png", "capability_required"},
+		{store.ModeWork, "temp", "fake.png", "capability_required"},
+		{store.ModeCode, "project", t.TempDir(), "path_not_authorized"},
+		{store.ModeCode, "skill", "fake.png", "invalid_scope"},
+		{store.ModeCode, "antigravity", "cat.png", "path_not_allowed"},
+		{store.ModeCode, "project", "fake.png", "unsupported_media"},
+		{store.ModeCode, "project", "large.png", "media_too_large"},
+	} {
+		args, _ := json.Marshal(map[string]string{"scope": tc.scope, "path": tc.path})
+		res := runner.Call(context.Background(), Call{SessionID: "session", Name: AttachmentPresent, Mode: tc.mode, ProjectDirs: []string{project}, Args: args})
+		if res.Ok || len(res.Attachments) != 0 || decodeToolResult(t, res)["reason"] != tc.reason {
+			t.Fatalf("unexpected result for %+v: %+v", tc, res)
+		}
 	}
 }
 
