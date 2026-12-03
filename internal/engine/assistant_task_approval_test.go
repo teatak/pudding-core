@@ -285,7 +285,7 @@ func TestAssistantSubagentNeedsNoDispatchApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid := profile.Assistant.SessionID
-	mode, lease, ids := store.ModeWork, store.ModeLeaseSession, []string{plugin.BuiltinSubsessionID}
+	mode, lease, ids := store.ModeWork, store.ModeLeaseSession, []string{plugin.BuiltinSubagentID}
 	if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ActiveMode: &mode, ModeLease: &lease, LoadedPluginIDs: &ids}); err != nil {
 		t.Fatal(err)
 	}

@@ -38,6 +38,16 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 	}
 	ref := ResultReference{TurnID: turnID, CallID: callID}
 	canRead = canRead && ref.TurnID != "" && ref.CallID != ""
+	if name == BrowserObserve && ok {
+		if tree, formatted := modelBrowserObservation(content, ref, canRead); formatted {
+			return tree
+		}
+	}
+	if name == ComputerObserve && ok {
+		if tree, formatted := modelComputerObservation(content, ref, canRead); formatted {
+			return tree
+		}
+	}
 	var fields map[string]json.RawMessage
 	if name == FileSlice || name == FileSearch {
 		if json.Unmarshal([]byte(content), &fields) == nil && fields != nil {

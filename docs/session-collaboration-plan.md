@@ -10,20 +10,16 @@
 
 ### 工具命名及旧名退役
 
-2026-10-30：新工具清单及新调用记录统一使用 `builtin_subsession_{list,dispatch,send,wait,stop,archive,restore,reset}`，插件及默认技能 ID 为 `subsession`，界面使用 Subsessions／子会话／子會話。旧插件 ID `subagent`、`collaboration` 在配置和技能引用边界归一化，保留已有启用状态和会话加载状态。父子关系及持久化的 `subagent_reset` v1 元数据保持不变，历史重置记录无需迁移。
+派工入口叫「子 Agent」（Subagents）。插件和默认技能的 ID 都是 `subagent`。模型使用 `builtin_subagent_{list,dispatch,send,wait,stop,archive,restore,reset}`。每次派工创建一个子会话，后续使用同一个 `session_id` 追问、归档或恢复。小布通过 `builtin_assistant_task_dispatch` 派给独立工作会话的任务使用 `task_id` 跟进。
 
-`internal/tool/subsession_compat.go` 集中处理已经实际发布的旧名历史读取兼容：`builtin_subagent_` 的全部八个操作、`builtin_subtask_` 的 list / dispatch / send / wait / stop / archive / restore，以及 `builtin_collaboration_` 的 list / dispatch / send / wait / stop。不得补造未发布的旧操作，不注册可执行旧名，也不把多套同义工具同时暴露给模型。
+`internal/tool/subsession_compat.go` 在读取历史时将旧调用和结果映射到新工具名。旧的 `builtin_subsession_*` 包含全部八个操作，`builtin_subtask_*` 包含除 reset 外的七个操作，`builtin_collaboration_*` 包含 list、dispatch、send、wait、stop。配置和技能引用中的 `subsession`、`collaboration` 均解析为 `subagent`。历史原文、父子关系及 `subagent_reset` v1 重置记录沿用原格式。
 
-兼容期从首次包含本次改名的正式 desktop 版本发布日期开始，保留六个自然月。不能从讨论或提交日期起算。发布时维护以下记录，并同步映射处注释：
+| 历史工具前缀 | 首次包含改名的 Desktop 正式版 | 可清理日期 |
+| --- | --- | --- |
+| `builtin_collaboration_*`、`builtin_subtask_*` | 0.8.4（2026-10-31） | 2027-04-30 |
+| `builtin_subsession_*` | 待发布 | 正式发布日期加六个自然月，目标月取月末 |
 
-| 项目 | 记录 |
-| --- | --- |
-| 首个正式版本 | 0.8.4 |
-| 正式发布日期 | 2026-10-31 |
-| 清理截止日 | 2027-04-30（六个自然月，目标月取月末） |
-| 执行节点 | 截止日当天或之后的首个维护版本 |
-
-到期删除这两组旧名映射、调用入口和 desktop 兼容专用展示分支、对应兼容专项测试；保留其他工具的兼容与通用展示回退。清理应随维护版本发布，不增加按客户端系统时间改变行为的开关。原始历史不重写；删除兼容意味着结束旧名支持，旧记录中的工具调用和结果可能不再进入后续模型上下文，而非自动变成新名。
+兼容期结束后的首个维护版本可以清理对应映射。移除前要核对保留的设置、技能引用和旧会话，保证历史调用与结果仍能成对读取。
 
 ### 数量、归档与恢复
 
@@ -37,7 +33,7 @@
 
 ### 重置上下文与组合派发
 
-`builtin_subsession_reset(session_id, expected_turn_id)` 只重置，不派发，也不改变归档状态。`builtin_subsession_send(session_id, prompt, reset_context:true, expected_turn_id)` 复用同一对象，原子提交重置边界、归档恢复、任务入队及一次新上下文额度。`reset_context` 默认 false；dispatch 只负责新建，不混用新建与复用职责。
+`builtin_subagent_reset(session_id, expected_turn_id)` 重置指定子会话的上下文。`builtin_subagent_send(session_id, prompt, reset_context:true, expected_turn_id)` 在同一子会话内完成重置、恢复归档和新任务入队，一次消耗一个新上下文名额。普通追问省略 `reset_context` 即可续接之前的对话。
 
 `expected_turn_id` 来自最新 list 的 `latest_turn_id`。重置前必须检查所属主会话、最新轮次、运行或排队／编辑输入、审批、未答问题、后台进程、压缩状态和结果回收。目标忙或状态已变化则拒绝，原消息、队列、归档与额度均不改变；不能偷偷取消旧任务。相同工具调用重试只返回原回执，即使新任务已经开始或 daemon 重启。
 
@@ -112,25 +108,25 @@
 
 ## 3. 当前代码基线
 
-### 能力入口：内置“子任务调度”插件
+### 能力入口：内置「子 Agent」插件
 
-已确认选型（2026-09-21）：通过 daemon 常驻的内置插件提供协作工具，ID `collaboration`、当前显示名称“子任务调度”，最低模式为 Work。直接复用现有插件管理页、`enabled` 配置及会话按需加载流程；不把派发能力加入所有会话常驻的 Core 工具集合。
+daemon 通过内置插件 `subagent` 提供派工工具，最低模式为 Work。插件复用现有管理页、`enabled` 配置及会话按需加载流程。
 
 统一命名：
 
 | 字段 | 定义 |
 | --- | --- |
-| 中文名称 | 子任务调度 |
-| 英文名称 | Subsessions |
-| 稳定插件 ID | `collaboration` |
+| 中文名称 | 子 Agent |
+| 英文名称 | Subagents |
+| 稳定插件 ID | `subagent` |
 | 中文简介 | 让主会话分派子任务、跟踪执行并汇总结果。 |
 | 英文简介 | Let the main conversation delegate subtasks, track their progress, and bring results together. |
 
-插件列表、详情页、按需加载说明和 i18n 使用以上命名。底部入口继续使用“子任务”，停止操作使用“停止子任务”；右侧标题使用具体子任务名称。
+插件列表、详情页和派工入口使用「子 Agent」。打开或归档对话记录时使用「子会话」。
 
 该选型沿用 [内置插件设计](builtin-plugins-design.md)：
 
-- 用户在“插件 → 子任务调度”切换全局启用状态；配置唯一来源仍是 `<home>/config/settings.yaml` 中的插件 enablement。
+- 用户在「插件 → 子 Agent」切换全局启用状态，设置保存在 `<home>/config/settings.yaml`。
 - 插件启用、主会话已加载、模式满足要求且当前 Session 是主会话，派发工具才可见、可调用。开启插件不代表自动创建子任务，也不授予额外权限。
 - 关闭后从模型可见插件索引与后续工具 schema 中撤下；执行入口也重新检查开关，拒绝迟到的模型调用及新的派发请求，不能仅隐藏 UI。
 - 关闭插件保持已有插件的生命周期语义：已接受的子任务继续执行，已进入的等待和结果回收可以正常收尾；不会强制终止已启动资源，也不删除历史会话。
@@ -192,7 +188,7 @@
 
 ### 5.1 派发与回收
 
-1. 主模型按需加载已启用的“子任务调度”内置插件，通过其工具派发任务，明确目标、输入和验收条件。
+1. 主模型按需加载已启用的「子 Agent」内置插件，通过其工具派发任务，明确目标、输入和验收条件。
 2. engine 校验父子边界、能力范围和并发上限，持久化派发，然后启动子会话。
 3. 主会话可继续处理独立工作，或通过等待工具让程序等待子会话事件；等待不靠反复调用模型轮询。
 4. 子会话提交输出后，engine 通过持久化轮次和消息引用回收结果；主模型判断是否整合、补充要求或重试。

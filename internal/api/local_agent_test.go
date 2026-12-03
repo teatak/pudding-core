@@ -238,7 +238,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	t.Run("agy delegates to Codex and follows up", func(t *testing.T) {
 		eng.SetLocalHostEndpoint(srv.URL + "/local-agent-mcp")
 		defer eng.SetLocalHostEndpoint("")
-		parent := &store.Session{ID: "collaboration", Title: "Collaboration", Provider: acp.Provider, Model: "flash", ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession, LoadedPluginIDs: []string{plugin.BuiltinSubsessionID}}
+		parent := &store.Session{ID: "collaboration", Title: "Collaboration", Provider: acp.Provider, Model: "flash", ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession, LoadedPluginIDs: []string{plugin.BuiltinSubagentID}}
 		if err := ms.CreateSession(ctx, parent); err != nil {
 			t.Fatal(err)
 		}

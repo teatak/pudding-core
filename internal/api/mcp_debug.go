@@ -142,7 +142,7 @@ func (s *Server) serveDebugMCP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": debugMCPProtocolVersion,
 			"serverInfo":      map[string]string{"name": "pudding-core-debug", "version": "1.0"},
 			"capabilities":    map[string]any{"tools": map[string]bool{"listChanged": false}},
-			"instructions":    "Local development access to Pudding tools. The daemon shares one session binding across these clients. Use pudding_mcp_session to inspect it or bind debug, personal, or an existing session ID. By default tools/list returns core tools plus pudding_tool_search and pudding_tool_call so schemas stay compact; use pudding_tool_search to discover additional tools (browser, computer, widget, subsession, etc.) and inspect their full inputSchema, then call them via pudding_tool_call (or connect with ?tools=all for the full list).",
+			"instructions":    "Local development access to Pudding tools. The daemon shares one session binding across these clients. Use pudding_mcp_session to inspect it or bind debug, personal, or an existing session ID. By default tools/list returns core tools plus pudding_tool_search and pudding_tool_call so schemas stay compact; use pudding_tool_search to discover additional tools (browser, computer, widget, subagent, etc.) and inspect their full inputSchema, then call them via pudding_tool_call (or connect with ?tools=all for the full list).",
 		}
 	case "ping":
 		result = map[string]any{}
@@ -278,8 +278,8 @@ func debugMCPToolGroup(name string) string {
 		return "computer"
 	case strings.HasPrefix(name, "widget_"):
 		return "widget"
-	case strings.HasPrefix(name, "builtin_subsession_"):
-		return "subsession"
+	case strings.HasPrefix(name, "builtin_subagent_"):
+		return "subagent"
 	case strings.HasPrefix(name, "builtin_plugin_"):
 		return "plugin"
 	case strings.HasPrefix(name, "builtin_web_") || strings.HasPrefix(name, "builtin_rest_") || strings.HasPrefix(name, "builtin_graphql_"):
@@ -355,7 +355,7 @@ func debugMCPToolSearchDefinition() provider.ToolDef {
 	return provider.ToolDef{
 		Name:        debugMCPToolSearchTool,
 		Description: "Discover additional Pudding tools available in the bound session and inspect their full inputSchema. Omit all filters to list available tool names grouped by category; pass query, group, or names to inspect full descriptions and JSON schemas before invoking via pudding_tool_call.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Case-insensitive keyword matched against tool name, group, and description."},"group":{"type":"string","description":"Filter by tool group (file, git, code, command, browser, computer, widget, subsession, plugin, web, document, history, assistant, other)."},"names":{"type":"array","items":{"type":"string","minLength":1},"description":"Exact tool names to inspect."},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Maximum number of tool definitions to return (default 20)."}},"additionalProperties":false}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Case-insensitive keyword matched against tool name, group, and description."},"group":{"type":"string","description":"Filter by tool group (file, git, code, command, browser, computer, widget, subagent, plugin, web, document, history, assistant, other)."},"names":{"type":"array","items":{"type":"string","minLength":1},"description":"Exact tool names to inspect."},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"Maximum number of tool definitions to return (default 20)."}},"additionalProperties":false}`),
 	}
 }
 

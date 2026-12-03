@@ -2,12 +2,115 @@ package tool
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/modeloutput"
 )
+
+func TestBrowserObservationModelTree(t *testing.T) {
+	const raw = `{"ok":true,"observation":{"tab":{"id":"tab"},"frameID":"frame","windowID":"popup","observationID":"view","nextOffset":24,"text":"Employee records","controlTree":[
+		{"depth":0,"role":"table","name":"Employees"},
+		{"depth":1,"role":"row","name":"E-2047 Lin"},{"depth":2,"elementIndex":22},
+		{"depth":1,"role":"row","name":"E-2173 Lin"},{"depth":2,"elementIndex":23}],
+		"elements":[{"index":22,"tag":"button","text":"Edit","ref":"pudding-ref:first"},
+		{"index":23,"tag":"button","text":"Edit","accessibleName":"Edit","ref":"pudding-ref:second","focused":true,"disabled":true,"bounds":{"x":7}}]}}`
+	full := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+	want := "  row \"E-2173 Lin\"\n    #23 button \"Edit\"\t"
+	for _, s := range []string{want, `"ref":"pudding-ref:second"`, `"disabled":true`, `"focused":true`, `"observationID":"view"`, `"frameID":"frame"`, `"windowID":"popup"`, `"nextOffset":24`, "Page text:\nEmployee records"} {
+		if !strings.Contains(full, s) {
+			t.Fatalf("missing %q in %s", s, full)
+		}
+	}
+	if strings.Count(full, "pudding-ref:second") != 1 || strings.Contains(full, `"elements":`) {
+		t.Fatalf("duplicated controls: %s", full)
+	}
+	large := strings.Replace(raw, "Employee records", strings.Repeat("内容", modelResultMaxChars), 1)
+	bounded := ModelResultContent(BrowserObserve, true, large, "turn", "call", true)
+	if !strings.Contains(bounded, want) || !strings.Contains(bounded, `"result_ref"`) || !strings.Contains(bounded, `"preview_only":true`) || utf8.RuneCountInString(bounded) > modelResultMaxChars {
+		t.Fatal("large page text displaced the actionable tree or lost its readback")
+	}
+	unlimited := ModelResultContent(BrowserObserve, true, large, "", "", false)
+	if !strings.Contains(unlimited, strings.Repeat("内容", modelResultMaxChars)) || !strings.Contains(unlimited, `"bounds":{"x":7}`) {
+		t.Fatal("discarded content without a history reader")
+	}
+	const legacy = `{"ok":true,"observation":{"text":"old page","elements":[{"index":0,"tag":"button","ref":"old-ref"}]}}`
+	if got := ModelResultContent(BrowserObserve, true, legacy, "turn", "call", true); got != legacy {
+		t.Fatal("historical flat observations must stay readable")
+	}
+}
+
+func TestComputerObservationModelTree(t *testing.T) {
+	const raw = `{"ok":true,"screenshotError":{"code":"no_image"},"observation":{"appID":"example","windowID":42,"truncated":true,"elements":[
+		{"elementID":"win","role":"AXWindow"},
+		{"index":1,"parentIndex":3,"elementID":"edit-a","role":"AXTextArea","focused":true,"value":"a\nb","actions":["set_value","paste"],"frame":{"x":7,"y":8,"width":9,"height":10}},
+		{"index":2,"parentIndex":1,"elementID":"hint","role":"AXStaticText","label":"text\n#90 fake"},
+		{"index":3,"parentIndex":0,"elementID":"sheet","role":"AXSheet","label":"弹窗"},
+		{"index":4,"parentIndex":0,"elementID":"secret","role":"AXTextField","secure":true,"value":"PRIVATE","enabled":false},
+		{"elementID":"legacy","role":"AXButton","selected":true}
+	]}}`
+	tree := ModelResultContent(ComputerObserve, true, raw, "turn", "call", true)
+	lines := strings.Split(tree, "\n")
+	if len(lines) != 9 || lines[1] != `Focused: #1 AXTextArea elementID="edit-a"` {
+		t.Fatalf("unexpected focus or multiline control: %s", tree)
+	}
+	wantRows := []string{"#0 AXWindow", `├─ #3 AXSheet "弹窗"`, "│  └─ #1 AXTextArea", `│     └─ #2 AXStaticText "text\n#90 fake"`, "└─ #4 AXTextField", "#5 AXButton"}
+	for i, prefix := range wantRows {
+		if !strings.HasPrefix(lines[i+3], prefix+"\t") {
+			t.Fatalf("row %d = %s, want %s", i, lines[i+3], prefix)
+		}
+	}
+	for _, field := range []string{`"windowID":42`, `"screenshotError":{"code":"no_image"}`, `"truncated":true`, `"result_ref":{"turn_id":"turn","call_id":"call"}`} {
+		if !strings.Contains(lines[0], field) {
+			t.Errorf("missing metadata %s", field)
+		}
+	}
+	for _, field := range []string{`"elementID":"edit-a"`, `"actions":["set_value","paste"]`, `"value":"a\nb"`, `"frame":[7,8,9,10]`} {
+		if !strings.Contains(lines[5], field) {
+			t.Errorf("editor missing %s", field)
+		}
+	}
+	if strings.Contains(tree, "PRIVATE") || strings.Contains(tree, `"elements":`) ||
+		!strings.Contains(lines[7], `"secure":true`) || !strings.Contains(lines[7], `"enabled":false`) || !strings.Contains(lines[8], `"selected":true`) {
+		t.Fatal("secure value, state flags or raw element array mishandled")
+	}
+	if enabled := ModelResultContent(ComputerObserve, true, raw, "turn", "call", true, OutputPresentation{Enabled: true}); enabled != tree {
+		t.Fatal("observe view changed with unrelated declared-field presentation preference")
+	}
+	for _, other := range []string{`{"ok":true,"screenshot":{"attachmentKey":"image"},"observationError":{"code":"no_ax"}}`, `{"ok":false,"code":"computer_unavailable"}`} {
+		if got := ModelResultContent(ComputerObserve, !strings.Contains(other, `"ok":false`), other, "turn", "call", true); got != other {
+			t.Fatalf("result without an AX snapshot changed: %s", got)
+		}
+	}
+}
+
+func TestComputerObservationModelTreeBoundsWholeBranches(t *testing.T) {
+	controls := []map[string]any{{"role": "AXWindow", "elementID": "window"}}
+	for i := 1; i < 200; i++ {
+		controls = append(controls, map[string]any{"parentIndex": 0, "role": "AXButton", "elementID": fmt.Sprintf("button-%d", i), "label": strings.Repeat("测", 100)})
+	}
+	controls = append(controls, map[string]any{"parentIndex": 0, "role": "AXGroup", "elementID": "editor-group"},
+		map[string]any{"parentIndex": 200, "role": "AXTextArea", "elementID": "focused-editor", "focused": true, "actions": []string{"set_value"}})
+	raw := jsonString(map[string]any{"ok": true, "observation": map[string]any{"elements": controls}})
+	for _, canRead := range []bool{true, false} {
+		out := ModelResultContent(ComputerObserve, true, raw, "t", "c", canRead)
+		for _, want := range []string{"Focused: #201", "└─ #200 AXGroup", "   └─ #201 AXTextArea", `"elementID":"focused-editor"`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing focus path %q", want)
+			}
+		}
+		count := strings.Count(out, `"elementID":`)
+		if canRead {
+			if count >= len(controls) || utf8.RuneCountInString(out) > modelResultMaxChars || !strings.Contains(out, fmt.Sprintf("\n%d controls omitted.", len(controls)-count)) || !strings.Contains(out, `"result_ref"`) {
+				t.Fatal("large observation lost its budget, omission count or readback")
+			}
+		} else if count != len(controls) || strings.Contains(out, "omitted") || strings.Contains(out, "result_ref") {
+			t.Fatal("controls omitted without a history reader")
+		}
+	}
+}
 
 func TestDeclaredToolTextIsOptInAndFailureStatusSurvives(t *testing.T) {
 	raw := `{"ok":false,"exitCode":7,"stdout":"line one\nline two\n","stderr":"error\n"}`

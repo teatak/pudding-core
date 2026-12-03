@@ -24,7 +24,7 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 		return tool.Result{CallID: call.CallID, Name: call.Name, Content: err.Error()}
 	}
 	if !tool.IsSubtaskTool(call.Name) {
-		return fail(errors.New("unknown subsession tool"))
+		return fail(errors.New("unknown subagent tool"))
 	}
 	owner, err := e.store.ParentSessionID(ctx, sessionID)
 	if err != nil {
@@ -33,8 +33,8 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 	if owner != "" {
 		return fail(store.ErrInvalidSessionRelation)
 	}
-	if !e.pluginToolCallable(ctx, sessionID, plugin.BuiltinSubsessionID, mode) {
-		return e.pluginToolUnavailableResult(ctx, sessionID, call, plugin.BuiltinSubsessionID)
+	if !e.pluginToolCallable(ctx, sessionID, plugin.BuiltinSubagentID, mode) {
+		return e.pluginToolUnavailableResult(ctx, sessionID, call, plugin.BuiltinSubagentID)
 	}
 	var dispatchArgs childDispatch
 	var sendArgs struct {
@@ -74,7 +74,7 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 		return fail(err)
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return fail(errors.New("subsession tool expects one JSON object"))
+		return fail(errors.New("subagent tool expects one JSON object"))
 	}
 	var payload any
 	switch call.Name {
@@ -178,7 +178,7 @@ func (e *Engine) executeSubtask(ctx context.Context, sessionID, turnID string, m
 		}
 		payload = map[string]any{"stopped": true}
 	default:
-		return fail(errors.New("unknown subsession tool"))
+		return fail(errors.New("unknown subagent tool"))
 	}
 	content, _ := json.Marshal(payload)
 	return tool.Result{CallID: call.CallID, Name: call.Name, Ok: true, Content: string(content)}
@@ -194,9 +194,9 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 		e.collaborationMu.Unlock()
 		return nil, err
 	}
-	if !e.pluginToolCallable(ctx, parentID, plugin.BuiltinSubsessionID, mode) {
+	if !e.pluginToolCallable(ctx, parentID, plugin.BuiltinSubagentID, mode) {
 		e.collaborationMu.Unlock()
-		return nil, errors.New("collaboration plugin is unavailable")
+		return nil, errors.New("subagent plugin is unavailable")
 	}
 	parent, err := e.store.GetSession(ctx, parentID)
 	if err != nil {
@@ -213,7 +213,7 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 	}
 	// Capability grants scoped only to this parent turn do not transfer.
 	for _, id := range parent.LoadedPluginIDs {
-		if id != plugin.BuiltinSubsessionID {
+		if id != plugin.BuiltinSubagentID {
 			child.LoadedPluginIDs = append(child.LoadedPluginIDs, id)
 		}
 	}

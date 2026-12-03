@@ -171,6 +171,7 @@ type electronBridgeObserveResponse struct {
 	TextChars         int                    `json:"textChars"`
 	Truncated         bool                   `json:"truncated"`
 	Elements          []ObservedElement      `json:"elements"`
+	ControlTree       []ControlTreeNode      `json:"controlTree,omitempty"`
 	TotalElements     int                    `json:"totalElements"`
 	NextOffset        *int                   `json:"nextOffset"`
 	UnavailableFrames []string               `json:"unavailableFrames,omitempty"`
@@ -802,6 +803,7 @@ func (out electronBridgeObserveResponse) result() ObserveResult {
 		TextChars:         out.TextChars,
 		Truncated:         out.Truncated,
 		Elements:          out.Elements,
+		ControlTree:       out.ControlTree,
 		TotalElements:     out.TotalElements,
 		NextOffset:        out.NextOffset,
 		ScrollContainers:  out.ScrollContainers,

@@ -213,5 +213,9 @@ func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode
 	}
 	call.Name = tool.NormalizeLegacyContentTool(call.Name)
 	err := e.completeToolCall(call.SessionID, call.TurnID, allowed, parts, call, result)
+	if err == nil && result.Ok && (call.Name == tool.ComputerObserve || call.Name == tool.BrowserObserve) {
+		// MCP clients receive the model view after the original snapshot is stored.
+		result.Content = tool.ModelResultContent(call.Name, result.Ok, result.Content, call.TurnID, call.CallID, tool.HasDefinition(allowed, tool.HistoryGetMessage))
+	}
 	return result, nextMode, err
 }

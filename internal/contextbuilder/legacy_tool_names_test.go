@@ -75,26 +75,26 @@ func TestRenamedArtifactAndSubtaskHistoryRetainsCallsAndResults(t *testing.T) {
 		{"builtin_page_edit", "builtin_page_edit"},
 		{"builtin_studio_list", "builtin_artifact_list"},
 		{"builtin_studio_open", "builtin_artifact_open"},
-		{"builtin_subagent_list", "builtin_subsession_list"},
-		{"builtin_subagent_dispatch", "builtin_subsession_dispatch"},
-		{"builtin_subagent_send", "builtin_subsession_send"},
-		{"builtin_subagent_wait", "builtin_subsession_wait"},
-		{"builtin_subagent_stop", "builtin_subsession_stop"},
-		{"builtin_subagent_archive", "builtin_subsession_archive"},
-		{"builtin_subagent_restore", "builtin_subsession_restore"},
-		{"builtin_subagent_reset", "builtin_subsession_reset"},
-		{"builtin_collaboration_list", "builtin_subsession_list"},
-		{"builtin_collaboration_dispatch", "builtin_subsession_dispatch"},
-		{"builtin_collaboration_send", "builtin_subsession_send"},
-		{"builtin_collaboration_wait", "builtin_subsession_wait"},
-		{"builtin_collaboration_stop", "builtin_subsession_stop"},
-		{"builtin_subtask_list", "builtin_subsession_list"},
-		{"builtin_subtask_dispatch", "builtin_subsession_dispatch"},
-		{"builtin_subtask_send", "builtin_subsession_send"},
-		{"builtin_subtask_wait", "builtin_subsession_wait"},
-		{"builtin_subtask_stop", "builtin_subsession_stop"},
-		{"builtin_subtask_archive", "builtin_subsession_archive"},
-		{"builtin_subtask_restore", "builtin_subsession_restore"},
+		{"builtin_subsession_list", "builtin_subagent_list"},
+		{"builtin_subsession_dispatch", "builtin_subagent_dispatch"},
+		{"builtin_subsession_send", "builtin_subagent_send"},
+		{"builtin_subsession_wait", "builtin_subagent_wait"},
+		{"builtin_subsession_stop", "builtin_subagent_stop"},
+		{"builtin_subsession_archive", "builtin_subagent_archive"},
+		{"builtin_subsession_restore", "builtin_subagent_restore"},
+		{"builtin_subsession_reset", "builtin_subagent_reset"},
+		{"builtin_collaboration_list", "builtin_subagent_list"},
+		{"builtin_collaboration_dispatch", "builtin_subagent_dispatch"},
+		{"builtin_collaboration_send", "builtin_subagent_send"},
+		{"builtin_collaboration_wait", "builtin_subagent_wait"},
+		{"builtin_collaboration_stop", "builtin_subagent_stop"},
+		{"builtin_subtask_list", "builtin_subagent_list"},
+		{"builtin_subtask_dispatch", "builtin_subagent_dispatch"},
+		{"builtin_subtask_send", "builtin_subagent_send"},
+		{"builtin_subtask_wait", "builtin_subagent_wait"},
+		{"builtin_subtask_stop", "builtin_subagent_stop"},
+		{"builtin_subtask_archive", "builtin_subagent_archive"},
+		{"builtin_subtask_restore", "builtin_subagent_restore"},
 	} {
 		t.Run(pair[0], func(t *testing.T) {
 			history := []*store.Message{{ID: "m", SessionID: "s", TurnID: "t", Role: store.RoleAssistant, Parts: []store.ContentPart{
@@ -146,10 +146,10 @@ func TestRenamedToolNamesAcrossProviderContinuations(t *testing.T) {
 		{provider.ContinuationGoogle, `[{"text":%q}]`, `[{"text":"native-call"},{"functionCall":{"id":"subsession-call","name":%q,"args":{"prompt":"task-prompt"}}}]`, google.RequestInput},
 	} {
 		for _, pair := range [][2]string{
-			{"builtin_subtask_dispatch", "builtin_subsession_dispatch"},
-			{"builtin_collaboration_dispatch", "builtin_subsession_dispatch"},
-			{"builtin_subagent_dispatch", "builtin_subsession_dispatch"},
-			{"builtin_subsession_dispatch", "builtin_subsession_dispatch"},
+			{"builtin_subtask_dispatch", "builtin_subagent_dispatch"},
+			{"builtin_collaboration_dispatch", "builtin_subagent_dispatch"},
+			{"builtin_subsession_dispatch", "builtin_subagent_dispatch"},
+			{"builtin_subagent_dispatch", "builtin_subagent_dispatch"},
 			{"builtin_doc_create", "builtin_page_create"},
 			{"builtin_table_read", "builtin_sheet_read"},
 			{"builtin_table_update", "builtin_sheet_edit"},
@@ -197,7 +197,7 @@ func TestRenamedToolNamesAcrossProviderContinuations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, retired := range []string{"builtin_subtask_dispatch", "builtin_collaboration_dispatch", "builtin_doc_create", "builtin_doc_read", "builtin_doc_edit", "builtin_note_create", "builtin_note_read", "builtin_note_edit"} {
+				for _, retired := range []string{"builtin_subsession_dispatch", "builtin_subtask_dispatch", "builtin_collaboration_dispatch", "builtin_doc_create", "builtin_doc_read", "builtin_doc_edit", "builtin_note_create", "builtin_note_read", "builtin_note_edit"} {
 					if strings.Contains(string(wire), retired) {
 						t.Fatalf("retired tool name survived native replay: %s", wire)
 					}

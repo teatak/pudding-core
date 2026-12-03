@@ -14,7 +14,7 @@ import (
 )
 
 func TestPluginIDRenamePreservesLoadUnloadAndAuthorization(t *testing.T) {
-	for old, current := range map[string]string{"artifacts": "artifact", "markdown": "page-authoring", "note-authoring": "page-authoring", "tables": "sheet-authoring", "collaboration": "subsession", "subagent": "subsession", "web": "web-search-fetch"} {
+	for old, current := range map[string]string{"artifacts": "artifact", "markdown": "page-authoring", "note-authoring": "page-authoring", "tables": "sheet-authoring", "collaboration": "subagent", "subsession": "subagent", "web": "web-search-fetch"} {
 		t.Run(old, func(t *testing.T) {
 			ctx := context.Background()
 			st := storetest.New(t)
@@ -28,7 +28,7 @@ func TestPluginIDRenamePreservesLoadUnloadAndAuthorization(t *testing.T) {
 				return tool.Call{Name: tool.PluginLoad, Args: raw}
 			}
 			mode := store.ModeChat
-			if current == "subsession" {
+			if current == "subagent" {
 				mode = store.ModeWork
 			}
 			out, changed, _ := e.loadPlugin(ctx, "s", call(old, old), mode)

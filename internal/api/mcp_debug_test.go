@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/browser"
+	"github.com/teatak/pudding-core/internal/computer"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
@@ -223,6 +224,22 @@ func TestDebugMCPListsTools(t *testing.T) {
 	allListed := debugMCPListQueryForTest(t, fixture.server.URL, "tools=all")
 	if _, ok := allListed[tool.MediaRead]; !ok {
 		t.Fatal("non-core tool missing from tools=all list")
+	}
+	search := debugMCPCallForTest(t, fixture.server.URL, debugMCPToolSearchTool, map[string]string{"group": "subagent"})
+	var group struct {
+		Tools []debugMCPTool `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(search.Content[0]["text"].(string)), &group); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, def := range group.Tools {
+		names = append(names, def.Name)
+	}
+	slices.Sort(names)
+	want := []string{tool.SubtaskArchive, tool.SubtaskDispatch, tool.SubtaskList, tool.SubtaskReset, tool.SubtaskRestore, tool.SubtaskSend, tool.SubtaskStop, tool.SubtaskWait}
+	if !slices.Equal(names, want) {
+		t.Fatalf("subagent tool group = %v, want %v", names, want)
 	}
 	first := debugMCPBindingForTest(t, fixture.server.URL, map[string]any{})
 	second := debugMCPBindingForTest(t, fixture.server.URL, map[string]any{})
@@ -812,6 +829,20 @@ func TestExternalMCPBrowserPluginKeepsTurnApproval(t *testing.T) {
 	if result["isError"] == true {
 		t.Fatalf("browser status rejected after plugin approval: %v", result["content"])
 	}
+	tab := managed.create(sessionID, "people")
+	index := 7
+	managed.observation = browser.ObserveResult{
+		Tab: tab, TotalElements: index + 1,
+		Elements:    []browser.ObservedElement{{Index: index, Tag: "button", Text: "Edit", Ref: "pudding-ref:people:7"}},
+		ControlTree: []browser.ControlTreeNode{{Role: "row", Name: "E-2047"}, {Depth: 1, ElementIndex: &index}},
+	}
+	observed := post("/agent-mcp/call", credential, map[string]any{
+		"turnID": turnID, "tool": tool.BrowserObserve, "arguments": map[string]any{"tabID": tab.ID, "offset": index},
+	}, 200)
+	content := observed["content"].([]any)[0].(map[string]any)["text"].(string)
+	if observed["isError"] == true || !strings.Contains(content, "\nControls:\nrow \"E-2047\"\n  #7 button \"Edit\"") || !strings.Contains(content, "pudding-ref:people:7") {
+		t.Fatalf("MCP browser observation lost the actionable row: %s", content)
+	}
 	root := t.TempDir()
 	const projectRule = "Use the project's skill naming convention."
 	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte(projectRule), 0600); err != nil {
@@ -838,6 +869,68 @@ func TestExternalMCPBrowserPluginKeepsTurnApproval(t *testing.T) {
 	status = post("/agent-mcp/status", credential, nil, 200)
 	if status["mode"] != "chat" || status["activeTurnID"] != "" {
 		t.Fatalf("browser capability outlived the turn: %v", status)
+	}
+}
+
+type mcpObservedApp struct {
+	computer.Service
+	window computer.Observation
+}
+
+func (app mcpObservedApp) Observe(context.Context, string, string, uint32, int) (computer.Observation, error) {
+	return app.window, nil
+}
+
+func TestExternalMCPComputerObservationAndReadback(t *testing.T) {
+	const sessionID, appID = "tree-preview", "com.example.Editor"
+	windowID, parent := uint32(42), 0
+	windowRole, fieldRole := "AXWindow", "AXTextField"
+	snapshot := computer.Observation{AppID: appID, WindowID: &windowID, Elements: []computer.Element{
+		{ElementID: "window", WindowID: &windowID, Role: &windowRole},
+		{ElementID: "field", WindowID: &windowID, ParentIndex: &parent, Role: &fieldRole, Actions: []string{"set_value"}},
+	}}
+	fixture := newDebugMCPTestServer(t, tool.WithComputer(computer.NewManager(mcpObservedApp{window: snapshot})))
+	ctx := context.Background()
+	if err := fixture.store.CreateSession(ctx, &store.Session{ID: sessionID, Provider: "mock", Model: "mock-model", ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.store.GrantComputerApp(ctx, sessionID, appID); err != nil {
+		t.Fatal(err)
+	}
+	post := externalMCPPostForTest(t, fixture.server.URL)
+	invite := post("/sessions/"+sessionID+"/mcp-agents", "", nil, 201)["invite"]
+	credential := post("/agent-mcp/connect", "", map[string]any{"invite": invite, "name": "Viewer"}, 200)["credential"].(string)
+	turn := post("/agent-mcp/begin", credential, map[string]string{"task": "Inspect a window"}, 200)["turnID"].(string)
+	defer post("/agent-mcp/end", credential, map[string]any{"turnID": turn}, 200)
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		out := post("/agent-mcp/call", credential, map[string]any{"turnID": turn, "tool": name, "arguments": args}, 200)
+		block := out["content"].([]any)[0].(map[string]any)
+		if out["isError"] == true || block["type"] != "text" {
+			t.Fatalf("%s returned %v", name, block)
+		}
+		return block["text"].(string)
+	}
+	call(tool.PluginLoad, map[string]any{"plugin_id": plugin.BuiltinComputerUseID})
+	tree := call(tool.ComputerObserve, map[string]any{"appID": appID, "windowID": windowID})
+	if !strings.Contains(tree, "\n└─ #1 AXTextField\t") || !strings.Contains(tree, `"elementID":"field"`) {
+		t.Fatalf("missing actionable model-facing control: %s", tree)
+	}
+	header, _, _ := strings.Cut(tree, "\n")
+	var meta struct {
+		Ref tool.ResultReference `json:"result_ref"`
+	}
+	if err := json.Unmarshal([]byte(header), &meta); err != nil || meta.Ref.TurnID != turn || meta.Ref.CallID == "" {
+		t.Fatalf("invalid result reference: %s", header)
+	}
+	page := call(tool.HistoryGetMessage, map[string]any{"result_ref": meta.Ref})
+	var original struct{ Content string }
+	want, err := json.Marshal(map[string]any{"ok": true, "observation": snapshot})
+	if err != nil || json.Unmarshal([]byte(page), &original) != nil || original.Content != string(want) {
+		t.Fatalf("canonical snapshot changed: %s", page)
+	}
+	if native := tool.ModelResultContent(tool.ComputerObserve, true, original.Content, turn, meta.Ref.CallID, true); native != tree {
+		t.Fatal("native and MCP model views disagree")
 	}
 }
 

@@ -402,7 +402,7 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 			if req["maxTextChars"] != float64(123) || req["maxElements"] != float64(4) || req["offset"] != float64(100) {
 				t.Fatalf("unexpected observe request: %+v", req)
 			}
-			next := 104
+			first, next := 100, 104
 			writeElectronBridgeTestJSON(w, electronBridgeObserveResponse{
 				Tab:               tab,
 				Title:             "Example",
@@ -411,7 +411,8 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 				Viewport:          Viewport{Width: 800, Height: 600, DevicePixelRatio: 2, ScrollY: 120},
 				Text:              "hello",
 				TextChars:         5,
-				Elements:          []ObservedElement{{Index: 0, Ref: "pudding-ref:test:1", Tag: "a", Text: "link", Bounds: Bounds{X: 30, Y: 40, Width: 100, Height: 25}}},
+				Elements:          []ObservedElement{{Index: first, Ref: "pudding-ref:test:1", Tag: "a", Text: "link", Bounds: Bounds{X: 30, Y: 40, Width: 100, Height: 25}}},
+				ControlTree:       []ControlTreeNode{{Role: "listitem", Name: "Record"}, {Depth: 1, ElementIndex: &first}},
 				UnavailableFrames: []string{"https://frame.example.com"},
 				TotalElements:     125,
 				NextOffset:        &next,
@@ -468,6 +469,8 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 	}
 	if got, err := service.Observe(context.Background(), "sess_a", "tab_a", ObserveOptions{MaxTextChars: 123, MaxElements: 4, Offset: 100}); err != nil || got.Text != "hello" || len(got.UnavailableFrames) != 1 || got.UnavailableFrames[0] != "https://frame.example.com" || len(got.Elements) != 1 || got.Viewport.ScrollY != 120 || got.Viewport.DevicePixelRatio != 2 || got.Elements[0].Ref != "pudding-ref:test:1" || got.Elements[0].Bounds.X != 30 || got.TotalElements != 125 || got.NextOffset == nil || *got.NextOffset != 104 {
 		t.Fatalf("unexpected observe result: got=%+v err=%v", got, err)
+	} else if len(got.ControlTree) != 2 || got.ControlTree[0].Name != "Record" || got.ControlTree[1].ElementIndex == nil || *got.ControlTree[1].ElementIndex != got.Elements[0].Index {
+		t.Fatalf("lost the observed control's context: %+v", got.ControlTree)
 	}
 	if got, err := service.Screenshot(context.Background(), "sess_a", "tab_a", ScreenshotOptions{}); err != nil || got.MIME != "image/png" || got.Width != 1 || got.CaptureBounds.Y != 0 {
 		t.Fatalf("unexpected screenshot result: got=%+v err=%v", got, err)

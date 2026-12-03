@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1847,8 +1848,12 @@ func TestSubmitRunsBuiltinBrowserToolLoop(t *testing.T) {
 		t.Fatalf("browser observe not routed correctly: %+v", browserSvc)
 	}
 	last := client.requests[2].Messages[len(client.requests[2].Messages)-1]
-	if !hasProviderPart(last.Parts, provider.PartToolUse) || !hasProviderPart(last.Parts, provider.PartToolResult) {
-		t.Fatalf("second provider call missing browser tool history: %+v", last.Parts)
+	hasRowButton := slices.ContainsFunc(last.Parts, func(p provider.Part) bool {
+		return p.Type == provider.PartToolResult && p.Name == tool.BrowserObserve &&
+			strings.Contains(p.Content, "\nrow \"E-2047\"\n  #0 button \"Edit\"") && strings.Contains(p.Content, "pudding-ref:people:1")
+	})
+	if !hasProviderPart(last.Parts, provider.PartToolUse) || !hasRowButton {
+		t.Fatalf("next provider request missing the browser control's row or ref: %+v", last.Parts)
 	}
 	msgs, err := ms.ListMessages(ctx, sid, 0)
 	if err != nil {
@@ -4690,13 +4695,17 @@ func (b *engineTestBrowser) Observe(_ context.Context, sessionID, tabID string, 
 	b.observedTab = tabID
 	b.observedOptions = opts
 	tab := browser.TabSnapshot{ID: tabID, SessionID: sessionID, URL: "https://example.com", Title: "Example Domain"}
+	index := 0
 	return browser.ObserveResult{
-		Tab:        tab,
-		Title:      "Example Domain",
-		URL:        "https://example.com",
-		ReadyState: "complete",
-		Text:       "Example Domain",
-		TextChars:  len("Example Domain"),
+		Tab:           tab,
+		Title:         "Example Domain",
+		URL:           "https://example.com",
+		ReadyState:    "complete",
+		Text:          "Example Domain",
+		TextChars:     len("Example Domain"),
+		Elements:      []browser.ObservedElement{{Index: index, Tag: "button", Text: "Edit", Ref: "pudding-ref:people:1"}},
+		ControlTree:   []browser.ControlTreeNode{{Role: "row", Name: "E-2047"}, {Depth: 1, ElementIndex: &index}},
+		TotalElements: 1,
 	}, nil
 }
 

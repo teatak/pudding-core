@@ -12,8 +12,8 @@ func TestCanonicalPluginIDsAndOwnedSkillSelectors(t *testing.T) {
 		"markdown":       "page-authoring",
 		"note-authoring": "page-authoring",
 		"tables":         "sheet-authoring",
-		"collaboration":  "subsession",
-		"subagent":       "subsession",
+		"collaboration":  "subagent",
+		"subsession":     "subagent",
 		"web":            "web-search-fetch",
 	} {
 		t.Run(old, func(t *testing.T) {

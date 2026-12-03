@@ -91,8 +91,8 @@ func TestCollectedReceiptsFollowWaitResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := st.AppendTurnOutput(ctx, store.AppendTurnOutputInput{TurnID: "wait", Parts: []store.ContentPart{
-		{Type: store.ContentPartToolUse, CallID: "wait-call", Name: "builtin_subsession_wait", Args: []byte("{}")},
-		{Type: store.ContentPartToolResult, CallID: "wait-call", Name: "builtin_subsession_wait", Ok: true, Content: "ready"},
+		{Type: store.ContentPartToolUse, CallID: "wait-call", Name: "builtin_subagent_wait", Args: []byte("{}")},
+		{Type: store.ContentPartToolResult, CallID: "wait-call", Name: "builtin_subagent_wait", Ok: true, Content: "ready"},
 	}}); err != nil {
 		t.Fatal(err)
 	}

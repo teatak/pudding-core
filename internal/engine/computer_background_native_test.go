@@ -74,7 +74,8 @@ func backgroundCalendarActions(observed computer.Observation) ([]computer.Action
 	for _, description := range []string{"下一月", "上一月"} {
 		var matches []computer.Element
 		for _, element := range observed.Elements {
-			if element.Description != nil && *element.Description == description && element.Frame != nil && !element.Secure {
+			named := smokeElementName(element) == description || element.Description != nil && *element.Description == description
+			if named && element.Frame != nil && !element.Secure {
 				matches = append(matches, element)
 			}
 		}
@@ -127,9 +128,7 @@ func TestBackgroundCalendarEngineIntegration(t *testing.T) {
 			args, _ := json.Marshal(map[string]any{"appID": appID, "windowID": window, "maxElements": 60, "includeScreenshot": false})
 			return smokeToolStream("observe", tool.ComputerObserve, string(args)), nil
 		case 4:
-			var observed struct {
-				Observation computer.Observation `json:"observation"`
-			}
+			var observed smokeComputerObservation
 			if err := decodeSmokeToolResult(req, tool.ComputerObserve, &observed); err != nil {
 				return nil, err
 			}

@@ -125,10 +125,20 @@ type ObserveResult struct {
 	TextChars         int               `json:"textChars"`
 	Truncated         bool              `json:"truncated"`
 	Elements          []ObservedElement `json:"elements"`
+	ControlTree       []ControlTreeNode `json:"controlTree,omitempty"`
 	TotalElements     int               `json:"totalElements"`
 	NextOffset        *int              `json:"nextOffset"`
 	UnavailableFrames []string          `json:"unavailableFrames,omitempty"`
 	ScrollContainers  []ScrollContainer `json:"scrollContainers"`
+}
+
+// ControlTreeNode is one line in a preorder outline of this observation page.
+// ElementIndex refers to an ObservedElement's absolute index across pages.
+type ControlTreeNode struct {
+	Depth        int    `json:"depth"`
+	Role         string `json:"role,omitempty"`
+	Name         string `json:"name,omitempty"`
+	ElementIndex *int   `json:"elementIndex,omitempty"`
 }
 
 // Bounds are CSS pixels relative to the current viewport.
@@ -165,6 +175,7 @@ type SelectOption struct {
 }
 
 type ObservedElement struct {
+	Focused        bool           `json:"focused,omitempty"`
 	Multiple       *bool          `json:"multiple,omitempty"`
 	Hidden         bool           `json:"hidden,omitempty"`
 	Accept         string         `json:"accept,omitempty"`

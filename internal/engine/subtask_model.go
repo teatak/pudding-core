@@ -135,7 +135,7 @@ func (e *Engine) validateChildSelection(ctx context.Context, parentID string, ar
 		return nil
 	}
 	if strings.TrimSpace(args.Provider) == "" || strings.TrimSpace(args.Model) == "" || args.Provider == "*" {
-		return errors.New("supply both provider and model, or omit both to inherit; discover providers with builtin_subsession_list(model_provider=*)")
+		return errors.New("supply both provider and model, or omit both to inherit; discover providers with builtin_subagent_list(model_provider=*)")
 	}
 	models, err := e.childModelChoices(ctx, parentID, args.Provider)
 	if err != nil {

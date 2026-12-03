@@ -1,13 +1,13 @@
 # Built-in plugin IDs
 
-Current canonical IDs, updated 2026-10-30:
+Current canonical IDs, updated 2026-12-04.
 
 | Previous ID | Canonical ID | Default Skill ID |
 | --- | --- | --- |
 | `artifacts` (earlier `studio`) | `artifact` | `artifact` |
 | `markdown`, `note-authoring` | `page-authoring` | `page-authoring` |
 | `tables` | `sheet-authoring` | `sheet-authoring` |
-| `collaboration`, `subagent` | `subsession` | `subsession` |
+| `subsession`, `collaboration` | `subagent` | `subagent` |
 | `web` | `web-search-fetch` | `web-search-fetch` |
 
 The earlier `docx` / `document-authoring` product is not part of the current Page/Sheet catalog. Do not relabel its retained structured data as Markdown. Canonical content kinds, references and tool names are listed in [Content naming](content-naming.md).
@@ -25,6 +25,7 @@ are not extra plugins and remain reserved against installed-package collisions.
 `store.CurrentPluginID` is the Core identity projection. Settings normalize on
 read/write; explicit canonical settings win over legacy settings, and legacy
 `artifacts` wins over still older `studio` when no canonical setting exists.
+The same precedence applies to `subagent`, then `subsession`, then `collaboration`.
 The existing one-time content-plugin split stays one-time. Existing sessions
 normalize and deduplicate loaded IDs on read and explicit writes; reading does
 not rewrite original rows. Historical messages, saved tool names, retry
@@ -57,14 +58,14 @@ its discussion or commit.
 | Remove-after date | Release date plus six calendar months, clamped to month end |
 | Removal release | First maintenance release on/after remove-after date |
 
-### Subsession rename
+### Subagent rename
 
-The `subagent` / `collaboration` to `subsession` rename first ships in Desktop
-**0.8.4**, released **2026-10-31**. Its remove-after date is **2027-04-30**
-(six calendar months, clamped to month end), with removal in the first maintenance
-release on or after that date. This record applies only to this rename; it does
-not restart the compatibility windows of earlier renames. The corresponding
-historical tool-name projection is tracked in
+Desktop **0.8.4**, released **2026-10-31**, used `subsession` and
+accepted `subagent` and `collaboration` from older configurations.
+The remove-after date for the older `collaboration` alias is **2027-04-30**.
+The current catalog uses `subagent`. Retain the `subsession` alias for six
+calendar months from the first stable Desktop release with this change.
+The matching tool-name history is documented in
 [Session collaboration](session-collaboration-plan.md#工具命名及旧名退役).
 
 At release, fill this record. Before removal, normalize retained configuration

@@ -14,7 +14,7 @@ import (
 type fixtureCollaboration struct{ url, token, child string }
 
 func (f *fixtureCollaboration) call(tool string, args any, dest any) error {
-	raw, err := json.Marshal(map[string]any{"id": 1, "jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_subsession_" + tool, "arguments": args}}})
+	raw, err := json.Marshal(map[string]any{"id": 1, "jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_subagent_" + tool, "arguments": args}}})
 	if err != nil {
 		return err
 	}

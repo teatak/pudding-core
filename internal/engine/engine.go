@@ -892,7 +892,7 @@ func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, c
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: subsession model %q for provider %q is unavailable", ErrProviderConfig, model, providerName)
+		return nil, fmt.Errorf("%w: subagent model %q for provider %q is unavailable", ErrProviderConfig, model, providerName)
 	}
 	if err != nil {
 		if fallback, fallbackErr := e.fallbackModel(ctx, sess); fallbackErr == nil {
@@ -2650,7 +2650,7 @@ func (e *Engine) loadPlugin(ctx context.Context, sessionID string, call tool.Cal
 	if err != nil {
 		return pluginLoadFailure(call, "invalid_arguments", err.Error(), nil), false, mode
 	}
-	if request.PluginID == plugin.BuiltinSubsessionID {
+	if request.PluginID == plugin.BuiltinSubagentID {
 		owner, err := e.store.ParentSessionID(ctx, sessionID)
 		if err != nil || owner != "" {
 			return pluginLoadFailure(call, "child_delegation_unavailable", "Child conversations cannot delegate further work", nil), false, mode

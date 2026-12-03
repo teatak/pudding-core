@@ -369,14 +369,7 @@ func (c *computerUseSmokeClient) Stream(ctx context.Context, req provider.Reques
 		name, callID = tool.ComputerObserve, "call_computer_observe"
 		args = map[string]any{"appID": c.scenario.appID, "windowID": c.windowID, "maxElements": 300, "includeScreenshot": true}
 	case stage == 4:
-		var result struct {
-			OK          bool                 `json:"ok"`
-			Observation computer.Observation `json:"observation"`
-			Screenshot  *struct {
-				WindowID      uint32 `json:"windowID"`
-				AttachmentKey string `json:"attachmentKey"`
-			} `json:"screenshot"`
-		}
+		var result smokeComputerObservation
 		if err := decodeSmokeToolResult(req, tool.ComputerObserve, &result); err != nil {
 			return c.fail(err)
 		}
@@ -406,10 +399,7 @@ func (c *computerUseSmokeClient) Stream(ctx context.Context, req provider.Reques
 			break
 		}
 
-		var result struct {
-			OK          bool                 `json:"ok"`
-			Observation computer.Observation `json:"observation"`
-		}
+		var result smokeComputerObservation
 		if err := decodeSmokeToolResult(req, tool.ComputerObserve, &result); err != nil {
 			return c.fail(err)
 		}
@@ -568,6 +558,59 @@ func (c *computerUseSmokeClient) Completed() bool {
 	return c.stage == c.finalStage()
 }
 
+// The scripted model selects controls from the very same visible rows and
+// action IDs a real provider gets, including the window and pointer geometry.
+type smokeComputerObservation struct {
+	OK          bool
+	Observation computer.Observation
+	Screenshot  *struct {
+		WindowID      uint32
+		AttachmentKey string
+	}
+}
+
+func (o *smokeComputerObservation) decode(content string) error {
+	header, tree, found := strings.Cut(content, "\n")
+	if !found {
+		return errors.New("missing model-facing control tree")
+	}
+	if err := json.Unmarshal([]byte(header), o); err != nil {
+		return err
+	}
+	for line := range strings.SplitSeq(tree, "\n") {
+		line = strings.TrimLeft(line, " │├└─")
+		if !strings.HasPrefix(line, "#") {
+			continue
+		}
+		summary, attributes, ok := strings.Cut(line, "\t")
+		if !ok {
+			return fmt.Errorf("missing control attributes on %q", summary)
+		}
+		_, summary, _ = strings.Cut(summary, " ")
+		role, name, named := strings.Cut(summary, " ")
+		e := computer.Element{Role: &role}
+		details := struct {
+			*computer.Element
+			Frame *[4]float64 `json:"frame"`
+		}{Element: &e}
+		if err := json.Unmarshal([]byte(attributes), &details); err != nil {
+			return err
+		}
+		if f := details.Frame; f != nil {
+			e.Frame = &computer.Frame{X: f[0], Y: f[1], Width: f[2], Height: f[3]}
+		}
+		if named {
+			label, err := strconv.Unquote(name)
+			if err != nil {
+				return err
+			}
+			e.Label = &label
+		}
+		o.Observation.Elements = append(o.Observation.Elements, e)
+	}
+	return nil
+}
+
 func decodeSmokeToolResult(req provider.Request, name string, out any) error {
 	for messageIndex := len(req.Messages) - 1; messageIndex >= 0; messageIndex-- {
 		parts := req.Messages[messageIndex].Parts
@@ -578,6 +621,9 @@ func decodeSmokeToolResult(req provider.Request, name string, out any) error {
 			}
 			if !part.Ok {
 				return fmt.Errorf("tool %s failed: %s", name, part.Content)
+			}
+			if observation, ok := out.(*smokeComputerObservation); ok {
+				return observation.decode(part.Content)
 			}
 			if err := json.Unmarshal([]byte(part.Content), out); err != nil {
 				return fmt.Errorf("decode %s result: %w", name, err)

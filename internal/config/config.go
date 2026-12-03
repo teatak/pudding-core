@@ -613,15 +613,15 @@ func (m *Manager) readSettings() (settingsYAML, error) {
 	// Migrate saved enablement once. Explicit canonical settings win. Sorting
 	// also gives the newer legacy "artifacts" switch precedence over "studio"
 	// when neither has an explicit "artifact" setting; map order must not decide.
-	// Likewise, the newer "subagent" switch takes precedence over "collaboration".
+	// Likewise, the newer "subsession" switch takes precedence over "collaboration".
 	changed := false
 	ids := make([]string, 0, len(cfg.Plugins.Enabled))
 	for id := range cfg.Plugins.Enabled {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool {
-		if (ids[i] == "subagent") != (ids[j] == "subagent") {
-			return ids[i] == "subagent"
+		if (ids[i] == "subsession") != (ids[j] == "subsession") {
+			return ids[i] == "subsession"
 		}
 		return ids[i] < ids[j]
 	})

@@ -1061,6 +1061,7 @@ export type BrowserTab = z.infer<typeof browserTab>;
 export const browserBounds = z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() });
 
 export const observedBrowserElement = z.object({
+  focused: z.boolean().optional(),
   ref: z.string().optional(),
   index: z.number(),
   tag: z.string(),
@@ -1090,6 +1091,12 @@ export const browserObservation = z.object({
   textChars: z.number(),
   truncated: z.boolean(),
   elements: z.array(observedBrowserElement),
+  controlTree: z.array(z.object({
+    depth: z.number().int().nonnegative(),
+    role: z.string().optional(),
+    name: z.string().optional(),
+    elementIndex: z.number().int().nonnegative().optional(),
+  })).optional(),
   unavailableFrames: z.array(z.string()).optional(),
   totalElements: z.number().int().nonnegative(),
   nextOffset: z.number().int().nonnegative().nullable(),

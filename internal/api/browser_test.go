@@ -43,6 +43,7 @@ func newBrowserTestServerWithStore(t *testing.T, ms interface {
 
 func TestBrowserObservePagination(t *testing.T) {
 	srv, st, svc := newBrowserTestServer(t)
+	svc.observation.TotalElements = 125
 	if err := st.CreateSession(context.Background(), &store.Session{ID: "sess_observe", Provider: "mock", Model: "mock"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1624,6 +1625,7 @@ func TestProjectChangesRevokeLiveBrowserFileAccess(t *testing.T) {
 
 type fakeBrowserService struct {
 	observeOptions           browser.ObserveOptions
+	observation              browser.ObserveResult
 	releaseError             error
 	releaseTabHook           func()
 	recoverErrors            map[string]error
@@ -1889,7 +1891,7 @@ func (f *fakeBrowserService) Reload(_ context.Context, sessionID, tabID string) 
 
 func (f *fakeBrowserService) Observe(_ context.Context, _, _ string, options browser.ObserveOptions) (browser.ObserveResult, error) {
 	f.observeOptions = options
-	return browser.ObserveResult{TotalElements: 125}, nil
+	return f.observation, nil
 }
 
 func (f *fakeBrowserService) Screenshot(context.Context, string, string, browser.ScreenshotOptions) (browser.ScreenshotResult, error) {
