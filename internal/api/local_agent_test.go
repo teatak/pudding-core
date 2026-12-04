@@ -650,9 +650,9 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if state == nil {
 		t.Fatalf("accepted turn did not prepare an ACP session: %v", err)
 	}
-	// Inspect what the actual ACP subprocess receives before it calls any tool.
-	// The second prompt must refresh selected guides without a discovery call.
-	promptText := func(want int) string {
+	// The first ACP block contains the current host instructions. Later blocks
+	// can include earlier tool calls and other conversation history.
+	hostPromptText := func(want int) string {
 		t.Helper()
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
@@ -671,11 +671,10 @@ func TestLocalAgentHostMCP(t *testing.T) {
 				}
 				count++
 				if count == want {
-					var text strings.Builder
-					for _, part := range msg.Params.Prompt {
-						text.WriteString(part.Text)
+					if len(msg.Params.Prompt) == 0 || msg.Params.Prompt[0].Type != "text" {
+						t.Fatalf("ACP prompt %d has no initial host text", want)
 					}
-					return text.String()
+					return msg.Params.Prompt[0].Text
 				}
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -683,7 +682,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatalf("ACP prompt %d not received", want)
 		return ""
 	}
-	if text := promptText(1); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, `"userInstructions"`) || strings.Contains(text, "HOST_SKILL_V1") || strings.Contains(text, tool.AttachmentPresent) {
+	if text := hostPromptText(1); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, `"userInstructions"`) || strings.Contains(text, "HOST_SKILL_V1") || strings.Contains(text, tool.AttachmentPresent) {
 		t.Fatalf("prompt must supply current project and user rules without unselected Skills or %s: %s", tool.AttachmentPresent, text)
 	}
 	log, err := os.ReadFile(filepath.Join(state.CWD, "rpc.log"))
@@ -1008,7 +1007,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if _, err := eng.Submit(ctx, engine.SubmitInput{SessionID: "host", ClientMessageID: "next", Text: "hold"}); err != nil {
 		t.Fatal(err)
 	}
-	if text := promptText(2); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_USER_V3") || strings.Count(text, "HOST_SKILL_V3") != 1 || strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "HOST_USER_V1") || strings.Contains(text, "HOST_SKILL_V2") || !strings.Contains(text, plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.AttachmentPresent) {
+	if text := hostPromptText(2); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_USER_V3") || strings.Count(text, "HOST_SKILL_V3") != 1 || strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "HOST_USER_V1") || strings.Contains(text, "HOST_SKILL_V2") || !strings.Contains(text, plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.AttachmentPresent) {
 		t.Fatalf("next prompt must refresh rules, user instructions, selected Skills and loaded plugins without %s: %s", tool.AttachmentPresent, text)
 	}
 	deadline = time.Now().Add(3 * time.Second)

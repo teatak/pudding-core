@@ -794,6 +794,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	}
 	e.startLocalHost(r.hostSecret, hostTurn)
 	promptSent := false
+	promptReady := make(chan struct{})
 	result, err := r.client.Prompt(promptCtx, r.state.AgentSessionID, prompt, acp.Handlers{
 		Ready: func() {
 			promptSent = true
@@ -803,6 +804,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 				active.acceptingSteers = true
 				active.checkLocalSteer = r.client.CheckSteer
 			}
+			close(promptReady)
 		},
 		Steering: active.steerNotify,
 		NextPrompt: func(seal bool) ([]acp.Content, error) {
@@ -900,6 +902,13 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
 			return e.requestLocalPermission(permissionCtx, id, turnID, r.hostSecret, p)
 		}, Elicit: func(formCtx context.Context, form acp.FormRequest) (acp.FormResponse, error) {
+			// A fast agent can request a form before Prompt calls Ready.
+			// Show it once the turn can report a pending interaction to the UI.
+			select {
+			case <-promptReady:
+			case <-formCtx.Done():
+				return acp.FormResponse{Action: "cancel"}, nil
+			}
 			outputMu.Lock()
 			call := calls[form.ToolCallID]
 			outputMu.Unlock()
