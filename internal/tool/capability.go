@@ -8,11 +8,16 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
-const RequestCapability = "builtin_request_capability"
+const (
+	RequestCapability       = "builtin_request_capability"
+	legacyRequestCapability = "request_capability"
+)
 
-// IsRequestCapability accepts the current name and the name cached by older clients.
+// IsRequestCapability accepts live requests from clients with either tool name.
+// Retire the old name in the first maintenance release at least six calendar months
+// after the first stable Desktop release with the new name. See docs/agent-modes-design.md.
 func IsRequestCapability(name string) bool {
-	return name == RequestCapability || name == "request_capability"
+	return name == RequestCapability || name == legacyRequestCapability
 }
 
 type CapabilityRequest struct {
