@@ -97,7 +97,7 @@ func (r *BuiltinRunner) commandRunManaged(ctx context.Context, call Call, args c
 	payload["output"], payload["nextOffset"] = chunks, nextOffset
 	payload["truncated"], payload["hasMore"] = truncated, hasMore
 	payload["yielded"] = true
-	payload["hint"] = "The command is still running. Continue with command_session(action=poll, process_id=processID, offset=nextOffset, wait_ms=10000); do not restart it."
+	payload["hint"] = "The command is still running. Continue with builtin_command_session(action=poll, process_id=processID, offset=nextOffset, wait_ms=10000); do not restart it."
 	process.mu.Unlock()
 	return toolJSON(out, true, payload)
 }

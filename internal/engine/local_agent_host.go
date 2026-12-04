@@ -76,7 +76,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	}
 	toolGuidance := "Do not call tools for greetings or other requests that need no tools."
 	if sess.PendingTitleTurnID != "" && sess.PendingTitleTurnID == turn.TurnID {
-		toolGuidance = tool.FirstTurnTitleInstruction
+		toolGuidance = tool.FirstTurnTitleInstruction + " Otherwise do not call tools for greetings or requests that need no tools."
 	}
 	if acp.ArtifactSession(turn.Context) != "" {
 		toolGuidance += " After generating an image in this Antigravity conversation, call builtin_attachment_present once with scope=antigravity and the image filename. Pudding displays it in chat; omit its local path and Markdown image from your reply."

@@ -187,7 +187,7 @@ func TestCompactRegressionInputPreservesToolArguments(t *testing.T) {
 }
 
 func TestCompactExcludesUIOnlyHistory(t *testing.T) {
-	for _, name := range []string{tool.SetNextPrompt, "builtin_plan_update"} {
+	for _, name := range []string{tool.SetNextPrompt, tool.SetTurnTopic, "builtin_plan_update"} {
 		t.Run(name, func(t *testing.T) {
 			testCompactExcludesUIOnlyHistory(t, name)
 		})

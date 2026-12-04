@@ -5,6 +5,8 @@ import (
 	"testing"
 )
 
+const posixCurlExample = "curl -q -fsSL"
+
 func TestCodeCommandPromptMatchesPlatform(t *testing.T) {
 	windows := codeModePromptForOS("windows")
 	for _, want := range []string{"PowerShell 7 (x64 or ARM64)", "Ask and Auto require a fresh approval", "No reusable Windows command grants"} {
@@ -17,8 +19,16 @@ func TestCodeCommandPromptMatchesPlatform(t *testing.T) {
 			t.Errorf("Windows prompt includes %q", wrong)
 		}
 	}
-	mac := codeModePromptForOS("darwin")
-	if !strings.Contains(mac, "Auto trusts code execution within") || strings.Contains(mac, "PowerShell 7") || strings.Contains(mac, "{{COMMAND_PLATFORM}}") {
-		t.Fatal("Mac command instructions changed")
+	if strings.Contains(coreSystemPrompt+"\n"+windows, posixCurlExample) {
+		t.Errorf("Windows prompt includes POSIX-only command %q", posixCurlExample)
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		posix := codeModePromptForOS(goos)
+		if !strings.Contains(posix, posixCurlExample) {
+			t.Errorf("%s prompt missing %q", goos, posixCurlExample)
+		}
+		if !strings.Contains(posix, "Auto trusts code execution within") || strings.Contains(posix, "PowerShell 7") || strings.Contains(posix, "{{COMMAND_PLATFORM}}") {
+			t.Errorf("%s command instructions changed", goos)
+		}
 	}
 }

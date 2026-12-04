@@ -167,8 +167,10 @@ func TestAssembleMarksLoadedPlugins(t *testing.T) {
 	if !strings.Contains(out.SystemInstruction, "Do not call `builtin_plugin_load` again for their default skill") {
 		t.Fatalf("assembled prompt missing duplicate load guidance:\n%s", out.SystemInstruction)
 	}
-	if !strings.Contains(out.SystemInstruction, `builtin_plugin_unload(plugin_id="<loaded plugin id>")`) {
-		t.Fatalf("assembled prompt missing plugin unload guidance:\n%s", out.SystemInstruction)
+	if !strings.Contains(out.SystemInstruction, `builtin_plugin_unload(plugin_id="<loaded plugin id>")`) ||
+		!strings.Contains(out.SystemInstruction, "unrelated task") ||
+		!strings.Contains(out.SystemInstruction, "keep it loaded while continuing related work") {
+		t.Fatalf("assembled prompt missing scoped plugin unload guidance:\n%s", out.SystemInstruction)
 	}
 }
 
@@ -484,5 +486,50 @@ func TestLoadUserInstruction(t *testing.T) {
 	}
 	if got != "custom prompt" {
 		t.Fatalf("unexpected prompt: %q", got)
+	}
+}
+
+func TestAssemblePromptConsistencyAndLayering(t *testing.T) {
+	chat := Assemble(Input{Mode: "chat"})
+	for _, forbidden := range []string{
+		"The tool returns immediately",
+		"It returns immediately",
+		"without other tools",
+		posixCurlExample,
+	} {
+		if strings.Contains(chat.SystemInstruction, forbidden) {
+			t.Fatalf("chat prompt still contains contradictory guidance %q:\n%s", forbidden, chat.SystemInstruction)
+		}
+	}
+	for _, want := range []string{
+		"waitSeconds=0",
+		"builtin_set_turn_topic",
+		"Pudding's own internal",
+		"`@table/<id>`",
+		"`@doc/<id>` and `@note/<id>` → page",
+		"`@app/<id>` → plugin",
+		"`@canvas/<id>` → widget",
+	} {
+		if !strings.Contains(chat.SystemInstruction, want) {
+			t.Fatalf("chat/core prompt missing consistent guidance %q:\n%s", want, chat.SystemInstruction)
+		}
+	}
+
+	code := Assemble(Input{Mode: "code"})
+	if strings.Contains(code.SystemInstruction, "test/build/lint commands, Git inspection") {
+		t.Fatalf("code prompt still recommends builtin_command_run for Git inspection:\n%s", code.SystemInstruction)
+	}
+	for _, want := range []string{
+		"GraphQL schema",
+		"builtin_plan_update",
+		"Widget Authoring",
+		"Image Capture",
+		"<pudding-local-folders>",
+		"Never replace a whole file from truncated read content (`truncated=true`)",
+		"Project destinations retain turn undo/redo, while external destinations do not",
+	} {
+		if !strings.Contains(code.SystemInstruction, want) {
+			t.Fatalf("code prompt missing layered or promoted guidance %q:\n%s", want, code.SystemInstruction)
+		}
 	}
 }

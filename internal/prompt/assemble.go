@@ -37,12 +37,21 @@ var codeCommandsPOSIX string
 //go:embed assets/code_commands_windows.md
 var codeCommandsWindows string
 
+const workSharedCapabilities = `- For interactive browser work, use Browser only when it is listed in Available Plugins; never try to load Browser with ` + "`builtin_skill_read`" + `. If it is absent, explain that interactive browsing is disabled or unavailable. After loading Browser, check status and observe or screenshot before acting, and pass an explicit ` + "`tabID`" + ` whenever more than one tab exists.
+- Configured REST, GraphQL, and MCP tools belong to their plugin. Load only the matching plugin with ` + "`builtin_plugin_load`" + ` first; inspect or search a GraphQL schema before writing a query when field or type names are uncertain.
+- For substantial multi-step work, call ` + "`builtin_plan_update`" + ` before starting and update only when a major step changes status (keep one ordered ` + "`in_progress`" + ` step while unfinished; never mark unfinished or blocked steps completed; skip for short or single-step requests).`
+
+func workModePromptWithCapabilities() string {
+	return strings.ReplaceAll(workModePrompt, "{{WORK_CAPABILITIES}}", workSharedCapabilities)
+}
+
 func codeModePromptForOS(goos string) string {
 	commands := codeCommandsPOSIX
 	if goos == "windows" {
 		commands = codeCommandsWindows
 	}
-	return strings.ReplaceAll(codeModePrompt, "{{COMMAND_PLATFORM}}", strings.TrimSpace(commands))
+	out := strings.ReplaceAll(codeModePrompt, "{{WORK_CAPABILITIES}}", workSharedCapabilities)
+	return strings.ReplaceAll(out, "{{COMMAND_PLATFORM}}", strings.TrimSpace(commands))
 }
 
 type Segment struct {
@@ -204,7 +213,7 @@ func pluginsSegment(list []*plugin.Definition, connections []*plugin.Connection,
 	b.WriteString("When an unloaded plugin matches the user's request, call `builtin_plugin_load(plugin_id=\"<plugin id>\")`. If the current capability is insufficient, loading requests authorization and resumes after approval; do not request capability separately first. The call returns the plugin's default skill instructions when available and explicitly loads its tools for the session; the tools become available on the next model step. Pass `skill_id` only when a listed non-default plugin skill clearly matches better.\n")
 	b.WriteString("Plugins marked `loaded for this session` are already active. Do not call `builtin_plugin_load` again for their default skill; if the current mode is below the plugin's required capability, request that capability instead. Reload only when intentionally selecting a different `skill_id` or choosing a connection with `connection_id`.\n")
 	b.WriteString("Selected plugin skills are references resolved to their current registered instructions in tool results on every model request, including after compaction. Loading another skill of the same plugin supersedes its prior selection. Unloading removes its active instructions as well as its tools.\n")
-	b.WriteString("After a plugin is no longer relevant to the current task, call `builtin_plugin_unload(plugin_id=\"<loaded plugin id>\")` to remove its tools from later model steps. This does not uninstall the plugin or delete its connections.\n")
+	b.WriteString("When the conversation moves to an unrelated task and a loaded plugin is no longer needed, call `builtin_plugin_unload(plugin_id=\"<loaded plugin id>\")` to remove its tools from later model steps (keep it loaded while continuing related work; unloading does not uninstall the plugin or delete its connections).\n")
 	b.WriteString("Plugins and global skills use separate paths. Never use `builtin_skill_read` to load a plugin, including Browser or Widget Authoring.\n")
 	b.WriteString("For session-selected plugins (including GitHub, Gmail and Feishu), reuse an existing binding; without a binding, the sole usable connection is used automatically. When loading or calling reports connectionRequired/connection_required, inspect the returned connections and choose the account matching the user's intent with builtin_plugin_load(plugin_id, connection_id). If the intended account is ambiguous, ask the user in chat, then make the selection yourself through that tool; do not send the user to the header connection picker or use a generic confirmation as if it changed the binding. Do not switch an existing account unless the task calls for it. If no usable connection exists, explain that it must be connected or reauthorized. Single-active plugins use the connection selected in Settings.\n")
 	b.WriteString("Do not load unrelated plugins. Plugins marked `not connected` cannot be loaded until a connection is added.\n\n")
@@ -394,7 +403,7 @@ func modePrompt(mode string) string {
 	case "code":
 		return codeModePromptForOS(runtime.GOOS)
 	case "work":
-		return workModePrompt
+		return workModePromptWithCapabilities()
 	case "chat":
 		fallthrough
 	default:

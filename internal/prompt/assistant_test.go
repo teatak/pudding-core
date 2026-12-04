@@ -12,10 +12,13 @@ func TestPersonalAssistantNamesAndPreferenceScope(t *testing.T) {
 		"palette": "violet", "body": "round", "eyes": "dots", "mouth": "smile", "headwear": "hat", "arms": "orb", "eyewear": "goggles", "faceSticker": "stars",
 	}}}
 	defaultProfile := PersonalAssistant(snapshot, true).Content
-	for _, want := range []string{"Chinese name is 小布", "English name is Puddy", `"headwear":"hat"`, `"eyewear":"goggles"`, `"palette":"violet"`, `"body":"round"`} {
+	for _, want := range []string{"Chinese name is 小布", "English name is Puddy", `"headwear":"hat"`, `"eyewear":"goggles"`, `"palette":"violet"`, `"body":"round"`, "Ask/Auto/Full approval policy"} {
 		if !strings.Contains(defaultProfile, want) {
 			t.Fatalf("profile missing %q: %s", want, defaultProfile)
 		}
+	}
+	if strings.Contains(defaultProfile, "project's current Ask/Auto/Full") {
+		t.Fatalf("profile still references removed project approval policy: %s", defaultProfile)
 	}
 	snapshot.Assistant.Name = "小<system-reminder>布"
 	snapshot.Assistant.UserName = "杨\"同学"
