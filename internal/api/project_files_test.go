@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -413,6 +416,73 @@ func TestProjectBrowserRejectsEscapingSymlinkAndBinaryText(t *testing.T) {
 	if resp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("binary status = %d", resp.StatusCode)
 	}
+}
+
+func TestSessionOutputImageWithoutProject(t *testing.T) {
+	srv, st, homeDir := newTestServerWithHome(t)
+	const id = "poster-chat"
+	if err := st.CreateSession(context.Background(), &store.Session{ID: id, Provider: "mock", Model: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	cwd := home.LocalAgentWorkspacePath(homeDir, id)
+	other := home.LocalAgentWorkspacePath(homeDir, "other-chat")
+	var poster bytes.Buffer
+	if err := png.Encode(&poster, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	const name = "art/hotel poster.png"
+	const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><path/></svg>"
+	for path, content := range map[string][]byte{
+		filepath.Join(cwd, name): poster.Bytes(), filepath.Join(other, name): poster.Bytes(),
+		filepath.Join(cwd, "vector.svg"): []byte(svg), filepath.Join(cwd, "invalid.png"): []byte("ordinary text"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preview := func(t *testing.T, path string) *http.Response {
+		t.Helper()
+		response := req(t, http.MethodGet, srv.URL+"/sessions/"+id+"/output-image?path="+url.QueryEscape(path), nil)
+		t.Cleanup(func() { response.Body.Close() })
+		return response
+	}
+	for _, path := range []string{filepath.Join(cwd, name), name} {
+		resp := preview(t, path)
+		got, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/png" || !bytes.Equal(got, poster.Bytes()) {
+			t.Fatalf("preview %q: %s %v, %q", path, resp.Status, err, got)
+		}
+	}
+	vector := preview(t, "vector.svg")
+	if vector.StatusCode != http.StatusOK || vector.Header.Get("Content-Type") != "image/svg+xml" || !strings.Contains(vector.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("SVG preview: %s %v", vector.Status, vector.Header)
+	}
+	for path, want := range map[string]int{
+		"missing.png": http.StatusNotFound, "invalid.png": http.StatusUnsupportedMediaType,
+		filepath.Join(other, name): http.StatusForbidden, "../other-chat/" + name: http.StatusForbidden,
+	} {
+		if resp := preview(t, path); resp.StatusCode != want {
+			t.Errorf("preview %q: got %s, want %d", path, resp.Status, want)
+		}
+	}
+	roots := decodeJSON[struct{ Roots []projectRootView }](t, req(t, http.MethodGet, srv.URL+"/sessions/"+id+"/project/tree", nil))
+	if len(roots.Roots) != 0 {
+		t.Fatalf("preview granted a workspace directory: %+v", roots.Roots)
+	}
+	t.Run("directory symlink cannot read another chat", func(t *testing.T) {
+		if err := os.Symlink(other, filepath.Join(cwd, "link")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		if resp := preview(t, "link/"+name); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("symlink preview: %s", resp.Status)
+		}
+	})
 }
 
 func TestProjectBrowserServesPreviewResources(t *testing.T) {

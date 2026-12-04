@@ -18,8 +18,6 @@ import (
 
 const attachmentExportToolHint = "Use builtin_attachment_export in Code mode with this attachmentKey: scope=temp allocates an analysis file, or scope=project requires an authorized destination path. Reuse the returned scope/path for file and media tools, or absolutePath for commands; do not guess the attachment's internal filesystem path."
 
-var errAttachmentNotRegular = errors.New("attachment is not a regular file")
-
 // ExportMCPScreenshot copies the original capture to a predictable local root.
 // The caller supplies the attachment from the current tool result.
 func ExportMCPScreenshot(homeDir, sessionID string, item store.Attachment) (string, error) {
@@ -109,7 +107,7 @@ func (r *BuiltinRunner) attachmentExport(ctx context.Context, call Call) Result 
 		if errors.Is(err, os.ErrNotExist) {
 			return toolJSONError(out, "attachment_not_found", "attachment file does not exist")
 		}
-		if errors.Is(err, errAttachmentNotRegular) {
+		if errors.Is(err, attachment.ErrNotRegular) {
 			return toolJSONError(out, "attachment_not_regular", err.Error())
 		}
 		return toolJSONError(out, "attachment_stat_failed", err.Error())
@@ -270,25 +268,5 @@ func openAttachmentExportSource(homeDir, source string) (*os.File, os.FileInfo, 
 			return nil, nil, errors.New("attachment path must not contain symlinks")
 		}
 	}
-	return openRegularAttachment(root, relative)
-}
-
-func openRegularAttachment(root *os.Root, relative string) (*os.File, os.FileInfo, error) {
-	info, err := root.Lstat(relative)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, nil, errAttachmentNotRegular
-	}
-	input, err := root.Open(relative)
-	if err != nil {
-		return nil, nil, err
-	}
-	opened, err := input.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		input.Close()
-		return nil, nil, errors.New("attachment changed while opening")
-	}
-	return input, opened, nil
+	return attachment.OpenRegularFile(root, relative)
 }

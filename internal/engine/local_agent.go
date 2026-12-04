@@ -21,6 +21,7 @@ import (
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/home"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -169,7 +170,7 @@ func (e *Engine) localCWD(ctx context.Context, sess *store.Session) (string, err
 	return e.localWorkspace(sess.ID), nil
 }
 func (e *Engine) localWorkspace(id string) string {
-	return filepath.Join(e.attachmentHome, "local-agents", "workspaces", id)
+	return home.LocalAgentWorkspacePath(e.attachmentHome, id)
 }
 
 func (e *Engine) localDuplicate(ctx context.Context, in SubmitInput) (*SubmitResult, error) {

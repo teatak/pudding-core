@@ -10,6 +10,21 @@ import (
 
 const mcpScreenshotsDir = "mcp-screenshots"
 
+const localAgentDir = "local-agents"
+const localAgentWorkspaces = "workspaces"
+
+func LocalAgentWorkspacePath(dir, sessionID string) string {
+	return filepath.Join(dir, localAgentDir, localAgentWorkspaces, sessionID)
+}
+
+// OpenLocalAgentWorkspace opens only this chat's existing private directory.
+func OpenLocalAgentWorkspace(dir, sessionID string) (*os.Root, error) {
+	if dir == "" || !filepath.IsLocal(sessionID) || filepath.Base(sessionID) != sessionID || sessionID == "." {
+		return nil, os.ErrNotExist
+	}
+	return OpenExistingArtifactRoot(dir, localAgentDir, localAgentWorkspaces, sessionID)
+}
+
 // OpenMCPScreenshots opens the session's export directory under the folder
 // external clients can connect for local image reads.
 func OpenMCPScreenshots(dir, sessionID string) (*os.Root, string, error) {

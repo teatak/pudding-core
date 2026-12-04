@@ -328,6 +328,7 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/sessions/:id/studio/mounts/:mountID").DELETE(s.deleteStudioMount)
 	app.Route("/sessions/:id/project/search").GET(s.searchProjectFiles)
 	app.Route("/sessions/:id/project/tree").GET(s.listProjectTree)
+	app.Route("/sessions/:id/output-image").GET(s.getSessionOutputImage)
 	app.Route("/sessions/:id/project/file").GET(s.getProjectFile).PUT(s.putProjectFile)
 	app.Route("/sessions/:id/project/entry").GET(s.getProjectEntry)
 	app.Route("/sessions/:id/project/entries").POST(s.createProjectEntry).PATCH(s.renameProjectEntry).DELETE(s.deleteProjectEntry)

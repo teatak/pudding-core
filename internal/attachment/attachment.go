@@ -33,6 +33,28 @@ const (
 )
 
 var ErrTooLarge = errors.New("attachment too large")
+var ErrNotRegular = errors.New("attachment is not a regular file")
+
+// OpenRegularFile opens the inspected file within root and rejects a final symlink.
+func OpenRegularFile(root *os.Root, relative string) (*os.File, os.FileInfo, error) {
+	info, err := root.Lstat(relative)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, ErrNotRegular
+	}
+	input, err := root.Open(relative)
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, err := input.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		input.Close()
+		return nil, nil, errors.New("attachment changed while opening")
+	}
+	return input, opened, nil
+}
 
 type Service struct {
 	home string

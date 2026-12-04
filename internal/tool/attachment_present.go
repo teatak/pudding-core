@@ -78,7 +78,7 @@ func (r *BuiltinRunner) attachmentPresent(ctx context.Context, call Call) Result
 }
 
 func (r *BuiltinRunner) presentImage(call Call, out Result, root *os.Root, rel string) Result {
-	file, info, err := openRegularAttachment(root, rel)
+	file, info, err := attachment.OpenRegularFile(root, rel)
 	if err != nil {
 		return toolJSONError(out, "image_open_failed", err.Error())
 	}
