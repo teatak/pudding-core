@@ -501,12 +501,7 @@ func syncBuzzHiveModels(existing []store.ProviderModel, candidates []provider.Mo
 		m.ContextWindow = cand.ContextWindow
 		m.CostMultiplier = cand.CostMultiplier
 		if cand.Limits != nil {
-			limits := store.ModelLimits{}
-			if m.Limits != nil {
-				limits = *m.Limits
-			}
-			limits.MaxOutputTokens = cand.Limits.MaxOutputTokens
-			m.Limits = &limits
+			m.Limits = &store.ModelLimits{MaxOutputTokens: cand.Limits.MaxOutputTokens}
 		}
 		m.Capabilities = mergeModelCapabilities(m.Capabilities, cand.Capabilities)
 		merged = append(merged, m)

@@ -173,6 +173,7 @@ type PromptResult struct {
 type Handlers struct {
 	Update     func(Update)
 	Permission func(context.Context, Permission) Outcome
+	Elicit     func(context.Context, FormRequest) (FormResponse, error)
 	Ready      func()
 	Steering   <-chan struct{}
 	// NextPrompt consumes accepted steers. When seal is true it atomically
@@ -181,34 +182,53 @@ type Handlers struct {
 }
 
 type Client struct {
-	Path      string
-	Init      Initialization
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	writeMu   sync.Mutex
-	mu        sync.Mutex
-	seq       int
-	pending   map[string]chan message
-	active    *promptHandlers
-	done      chan struct{}
-	err       error
-	closeOnce sync.Once
+	Path            string
+	FormElicitation bool
+	Init            Initialization
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	writeMu         sync.Mutex
+	mu              sync.Mutex
+	seq             int
+	pending         map[string]chan message
+	active          *promptHandlers
+	done            chan struct{}
+	err             error
+	closeOnce       sync.Once
 }
 type promptHandlers struct {
-	ctx         context.Context
-	sessionID   string
-	handlers    Handlers
-	permissions int
+	ctx          context.Context
+	sessionID    string
+	handlers     Handlers
+	interactions int
 }
 
-func Open(ctx context.Context, paths []string, cwd string, flags ...string) (*Client, error) {
+type ClientOptions struct {
+	Flags           []string
+	FormElicitation bool
+}
+
+type FormRequest struct {
+	SessionID  string          `json:"sessionId"`
+	ToolCallID string          `json:"toolCallId"`
+	Mode       string          `json:"mode"`
+	Message    string          `json:"message"`
+	Schema     json.RawMessage `json:"requestedSchema"`
+}
+
+type FormResponse struct {
+	Action  string                     `json:"action"`
+	Content map[string]json.RawMessage `json:"content,omitzero"`
+}
+
+func Open(ctx context.Context, paths []string, cwd string, options ClientOptions) (*Client, error) {
 	var failures []error
 	if len(paths) == 0 {
 		return nil, errors.New("Antigravity CLI not found; install agy or add its directory to PATH")
 	}
 	for _, p := range paths {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		c, err := start(attempt, p, cwd, flags...)
+		c, err := start(attempt, p, cwd, options)
 		cancel()
 		if err == nil {
 			return c, nil
@@ -220,8 +240,8 @@ func Open(ctx context.Context, paths []string, cwd string, flags ...string) (*Cl
 	}
 	return nil, errors.Join(failures...)
 }
-func start(ctx context.Context, executable, cwd string, flags ...string) (*Client, error) {
-	cmd := exec.Command(executable, append([]string{"acp"}, flags...)...)
+func start(ctx context.Context, executable, cwd string, options ClientOptions) (*Client, error) {
+	cmd := exec.Command(executable, append([]string{"acp"}, options.Flags...)...)
 	cmd.Dir = cwd
 	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
 	configureProcess(cmd)
@@ -236,14 +256,18 @@ func start(ctx context.Context, executable, cwd string, flags ...string) (*Clien
 	}
 	// stdout is exclusively JSON-RPC. Agent diagnostics go to the daemon log.
 	cmd.Stderr = os.Stderr
-	c := &Client{Path: executable, cmd: cmd, stdin: stdin, pending: map[string]chan message{}, done: make(chan struct{})}
+	c := &Client{Path: executable, FormElicitation: options.FormElicitation, cmd: cmd, stdin: stdin, pending: map[string]chan message{}, done: make(chan struct{})}
 	if err = cmd.Start(); err != nil {
 		stdin.Close()
 		return nil, err
 	}
 	go c.read(stdout)
 	var init Initialization
-	err = c.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "pudding", "title": "Pudding", "version": "1"}, "clientCapabilities": map[string]any{}}, &init)
+	capabilities := map[string]any{}
+	if options.FormElicitation {
+		capabilities["elicitation"] = map[string]any{"form": struct{}{}}
+	}
+	err = c.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "pudding", "title": "Pudding", "version": "1"}, "clientCapabilities": capabilities}, &init)
 	if err == nil && init.ProtocolVersion != 1 {
 		err = fmt.Errorf("unsupported ACP protocol version %d", init.ProtocolVersion)
 	}
@@ -268,11 +292,11 @@ func (c *Client) read(r io.Reader) {
 		if m.Method != "" {
 			if len(m.ID) > 0 {
 				var owner *promptHandlers
-				if m.Method == "session/request_permission" {
+				if m.Method == "session/request_permission" || m.Method == "elicitation/create" {
 					c.mu.Lock()
 					owner = c.active
 					if owner != nil {
-						owner.permissions++
+						owner.interactions++
 					}
 					c.mu.Unlock()
 				}
@@ -411,28 +435,54 @@ func (c *Client) handleNotification(m message) {
 	}
 }
 func (c *Client) handleRequest(m message, h *promptHandlers) {
-	if m.Method != "session/request_permission" {
-		_ = c.send(message{ID: m.ID, Error: &RPCError{Code: -32601, Message: "Client capability not supported"}})
-		return
+	if h != nil {
+		defer func() {
+			c.mu.Lock()
+			h.interactions--
+			c.mu.Unlock()
+		}()
 	}
-	defer func() {
-		c.mu.Lock()
-		if h != nil {
-			h.permissions--
+	reply := message{ID: m.ID}
+	switch m.Method {
+	case "session/request_permission":
+		var p Permission
+		if err := json.Unmarshal(m.Params, &p); err != nil {
+			reply.Error = &RPCError{Code: -32602, Message: err.Error()}
+			break
 		}
-		c.mu.Unlock()
-	}()
-	var p Permission
-	if err := json.Unmarshal(m.Params, &p); err != nil {
-		_ = c.send(message{ID: m.ID, Error: &RPCError{Code: -32602, Message: err.Error()}})
-		return
+		outcome := Outcome{Outcome: "cancelled"}
+		if h != nil && h.ctx.Err() == nil && h.sessionID == p.SessionID && h.handlers.Permission != nil {
+			outcome = h.handlers.Permission(h.ctx, p)
+		}
+		reply.Result, _ = json.Marshal(map[string]any{"outcome": outcome})
+	case "elicitation/create":
+		if !c.FormElicitation {
+			reply.Error = &RPCError{Code: -32601, Message: "Form elicitation is unavailable"}
+			break
+		}
+		var form FormRequest
+		if err := json.Unmarshal(m.Params, &form); err != nil || form.Mode != "form" {
+			reply.Error = &RPCError{Code: -32602, Message: "Expected form elicitation"}
+			break
+		}
+		answer := FormResponse{Action: "cancel"}
+		if h != nil && h.ctx.Err() == nil && h.sessionID == form.SessionID {
+			if h.handlers.Elicit == nil {
+				reply.Error = &RPCError{Code: -32601, Message: "Form elicitation is unavailable"}
+				break
+			}
+			var err error
+			answer, err = h.handlers.Elicit(h.ctx, form)
+			if err != nil {
+				reply.Error = &RPCError{Code: -32603, Message: err.Error()}
+				break
+			}
+		}
+		reply.Result, _ = json.Marshal(answer)
+	default:
+		reply.Error = &RPCError{Code: -32601, Message: "Client capability not supported"}
 	}
-	outcome := Outcome{Outcome: "cancelled"}
-	if h != nil && h.ctx.Err() == nil && h.sessionID == p.SessionID && h.handlers.Permission != nil {
-		outcome = h.handlers.Permission(h.ctx, p)
-	}
-	raw, _ := json.Marshal(map[string]any{"outcome": outcome})
-	_ = c.send(message{ID: m.ID, Result: raw})
+	_ = c.send(reply)
 }
 
 type MCPServer struct {
@@ -537,7 +587,7 @@ var ErrSteerBlocked = errors.New("answer the pending permission or question befo
 func (c *Client) CheckSteer() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.active != nil && c.active.permissions > 0 {
+	if c.active != nil && c.active.interactions > 0 {
 		return ErrSteerBlocked
 	}
 	return nil

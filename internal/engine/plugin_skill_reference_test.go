@@ -132,7 +132,7 @@ func TestSkillReferencesRefreshBetweenModelStepsWithoutReload(t *testing.T) {
 	if err := st.CreateSession(ctx, &store.Session{ID: "s", Title: "Reference test", Provider: "mock", Model: "mock", ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "mock", Limits: &store.ModelLimits{MaxToolLoops: 10}}}}); err != nil {
+	if err := st.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "mock"}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.Submit(ctx, SubmitInput{SessionID: "s", ClientMessageID: "run", Text: "exercise skill references"}); err != nil {

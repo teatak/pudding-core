@@ -61,7 +61,6 @@ type ModelCapabilities struct {
 
 type ModelLimits struct {
 	MaxOutputTokens int `json:"maxOutputTokens,omitempty"`
-	MaxToolLoops    int `json:"maxToolLoops,omitempty"`
 }
 
 type ModelProviderOptions struct {
@@ -96,13 +95,6 @@ func (c ModelConfig) MaxOutputTokens() (int, bool) {
 		return 0, false
 	}
 	return c.Limits.MaxOutputTokens, true
-}
-
-func (c ModelConfig) MaxToolLoops() (int, bool) {
-	if c.Limits == nil || c.Limits.MaxToolLoops <= 0 {
-		return 0, false
-	}
-	return c.Limits.MaxToolLoops, true
 }
 
 type Role string

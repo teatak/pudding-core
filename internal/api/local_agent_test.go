@@ -683,8 +683,8 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatalf("ACP prompt %d not received", want)
 		return ""
 	}
-	if text := promptText(1); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, `"userInstructions"`) || strings.Contains(text, "HOST_SKILL_V1") {
-		t.Fatalf("prompt must supply current project and user rules without loading unselected Skills: %s", text)
+	if text := promptText(1); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, `"userInstructions"`) || strings.Contains(text, "HOST_SKILL_V1") || strings.Contains(text, tool.AttachmentPresent) {
+		t.Fatalf("prompt must supply current project and user rules without unselected Skills or %s: %s", tool.AttachmentPresent, text)
 	}
 	log, err := os.ReadFile(filepath.Join(state.CWD, "rpc.log"))
 	if err != nil {
@@ -733,12 +733,23 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatalf("host catalog: %d", status)
 	}
 	var names []string
-	for _, def := range catalog["result"].(map[string]any)["tools"].([]any) {
-		names = append(names, def.(map[string]any)["name"].(string))
+	var runDescription string
+	for _, item := range catalog["result"].(map[string]any)["tools"].([]any) {
+		def := item.(map[string]any)
+		name := def["name"].(string)
+		names = append(names, name)
+		if name == "run_tool" {
+			runDescription, _ = def["description"].(string)
+		}
 	}
 	slices.Sort(names)
 	if !slices.Equal(names, []string{"discover_tools", "run_tool"}) {
 		t.Fatalf("host tools = %v", names)
+	}
+	for _, want := range []string{tool.AttachmentPresent, `{"scope":"antigravity","path":"<filename>"}`, `{"scope":"project"|"temp","path":"<path>"}`} {
+		if !strings.Contains(runDescription, want) {
+			t.Fatalf("run_tool description missing %q: %s", want, runDescription)
+		}
 	}
 	// Wait for the user prompt to become active without sending a second prompt.
 	deadline := time.Now().Add(3 * time.Second)
@@ -997,8 +1008,8 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if _, err := eng.Submit(ctx, engine.SubmitInput{SessionID: "host", ClientMessageID: "next", Text: "hold"}); err != nil {
 		t.Fatal(err)
 	}
-	if text := promptText(2); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_USER_V3") || strings.Count(text, "HOST_SKILL_V3") != 1 || strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "HOST_USER_V1") || strings.Contains(text, "HOST_SKILL_V2") || !strings.Contains(text, plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID) {
-		t.Fatalf("next prompt must refresh rules, user instructions, selected Skills and loaded plugins: %s", text)
+	if text := promptText(2); !strings.Contains(text, "HOST_RULE_V3") || !strings.Contains(text, "HOST_USER_V3") || strings.Count(text, "HOST_SKILL_V3") != 1 || strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "HOST_USER_V1") || strings.Contains(text, "HOST_SKILL_V2") || !strings.Contains(text, plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID) || strings.Contains(text, tool.AttachmentPresent) {
+		t.Fatalf("next prompt must refresh rules, user instructions, selected Skills and loaded plugins without %s: %s", tool.AttachmentPresent, text)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1025,4 +1036,21 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.Wait()
+}
+
+func TestLocalHostToolsAttachmentGuidance(t *testing.T) {
+	tools := localHostTools(false)
+	var runDescription string
+	for _, item := range tools {
+		if item.Name == "run_tool" {
+			runDescription = item.Description
+			break
+		}
+	}
+	if !strings.Contains(runDescription, tool.AttachmentPresent) || !strings.Contains(runDescription, `{"scope":"project"|"temp","path":"<path>"}`) {
+		t.Fatalf("non-antigravity run_tool description missing attachment guidance: %s", runDescription)
+	}
+	if strings.Contains(runDescription, "antigravity") || strings.Contains(runDescription, "Antigravity") {
+		t.Fatalf("non-antigravity run_tool description unexpectedly mentions antigravity: %s", runDescription)
+	}
 }

@@ -62,14 +62,14 @@ func TestRequestOutputFitsRemainingWindow(t *testing.T) {
 		{name: "unknown window and output", input: 100000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := provider.ModelConfig{ContextWindow: tc.window, ProviderOptions: tc.options, Limits: &provider.ModelLimits{MaxOutputTokens: tc.configured, MaxToolLoops: 64}}
+			cfg := provider.ModelConfig{ContextWindow: tc.window, ProviderOptions: tc.options, Limits: &provider.ModelLimits{MaxOutputTokens: tc.configured}}
 			before, _ := json.Marshal(cfg)
 			req := provider.Request{Config: cfg}
 			if err := limitRequestOutput(&req, tc.protocol, tc.input); err != nil {
 				t.Fatal(err)
 			}
 			got, _ := req.Config.MaxOutputTokens()
-			if got != tc.want || req.Config.Limits.MaxToolLoops != 64 {
+			if got != tc.want {
 				t.Fatalf("limits=%+v want output=%d", req.Config.Limits, tc.want)
 			}
 			after, _ := json.Marshal(cfg)

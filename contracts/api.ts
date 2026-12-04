@@ -501,7 +501,6 @@ export const codexModels = z.object({ models: z.array(localAgentModel) });
 
 export const providerModelLimits = z.object({
   maxOutputTokens: z.number().optional(),
-  maxToolLoops: z.number().optional(),
 });
 
 export const providerModelOptions = z.object({

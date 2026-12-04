@@ -19,6 +19,7 @@ type LocalAgentState struct {
 	UserInstructionsDigest string            `json:"userInstructionsDigest,omitempty"`
 	GuideDigests           map[string]string `json:"guideDigests,omitempty"`
 	LastTurnID             string            `json:"lastTurnID"`
+	PendingQuestionID      string            `json:"pendingQuestionID,omitempty"`
 	ContextUsed            int               `json:"contextUsed"`
 	ContextSize            int               `json:"contextSize"`
 	Image                  bool              `json:"image"`

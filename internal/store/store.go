@@ -501,7 +501,6 @@ type ModelCaps struct {
 
 type ModelLimits struct {
 	MaxOutputTokens int `json:"maxOutputTokens,omitempty" yaml:"max_output_tokens,omitempty"`
-	MaxToolLoops    int `json:"maxToolLoops,omitempty" yaml:"max_tool_loops,omitempty"`
 }
 
 type ProviderOptions struct {

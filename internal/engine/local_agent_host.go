@@ -19,9 +19,10 @@ import (
 // A secret authorizes one owned ACP connection, never the daemon's general API.
 // Its active turn is replaced only after the previous prompt and tools finish.
 type localAgentHost struct {
-	sessionID string
-	name      string
-	turn      *LocalHostTurn // protected by Engine.localMu
+	sessionID   string
+	name        string
+	antigravity bool
+	turn        *LocalHostTurn // protected by Engine.localMu
 
 	projectRulesDigest     string // protected by Engine.localMu
 	userInstructionsDigest string // protected by Engine.localMu
@@ -77,11 +78,6 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	toolGuidance := "Do not call tools for greetings or other requests that need no tools."
 	if sess.PendingTitleTurnID != "" && sess.PendingTitleTurnID == turn.TurnID {
 		toolGuidance = tool.FirstTurnTitleInstruction + " Otherwise do not call tools for greetings or requests that need no tools."
-	}
-	if acp.ArtifactSession(turn.Context) != "" {
-		toolGuidance += " After generating an image in this Antigravity conversation, call builtin_attachment_present once with scope=antigravity and the image filename. Pudding displays it in chat; omit its local path and Markdown image from your reply."
-	} else if sess.ActiveMode == store.ModeCode {
-		toolGuidance += " To show a generated image from an authorized project or temp path in chat, use builtin_attachment_present once."
 	}
 	current, err := json.Marshal(contextPayload)
 	if err != nil {
@@ -198,17 +194,17 @@ func (e *Engine) newLocalHost(id string) (string, []acp.MCPServer, error) {
 		return "", nil, err
 	}
 	name := store.NewID("pudding_host")
-	secret := e.registerLocalHost(id, name)
+	secret := e.registerLocalHost(id, name, true)
 	return secret, []acp.MCPServer{{Name: name, Command: executable, Args: []string{"mcp", "--host"}, Env: []acp.EnvVar{{Name: "PUDDING_MCP_HOST_URL", Value: e.localHostEndpoint}, {Name: "PUDDING_MCP_HOST_TOKEN", Value: secret}}}}, nil
 }
-func (e *Engine) registerLocalHost(id, name string) string {
+func (e *Engine) registerLocalHost(id, name string, antigravity bool) string {
 	secret := rand.Text()
 
 	e.localMu.Lock()
 	if e.localHosts == nil {
 		e.localHosts = map[string]*localAgentHost{}
 	}
-	e.localHosts[secret] = &localAgentHost{sessionID: id, name: name}
+	e.localHosts[secret] = &localAgentHost{sessionID: id, name: name, antigravity: antigravity}
 	e.localMu.Unlock()
 	return secret
 }
@@ -221,6 +217,12 @@ func (e *Engine) HasLocalHost(secret string) bool {
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	return secret != "" && e.localHosts[secret] != nil
+}
+func (e *Engine) LocalHostIsAntigravity(secret string) bool {
+	e.localMu.Lock()
+	defer e.localMu.Unlock()
+	host := e.localHosts[secret]
+	return host != nil && host.antigravity
 }
 func (e *Engine) startLocalHost(secret string, turn *LocalHostTurn) {
 	e.localMu.Lock()

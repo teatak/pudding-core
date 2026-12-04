@@ -909,7 +909,6 @@ func TestSubmitRunsToolLoop(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "tool-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1264,7 +1263,7 @@ func TestExplicitPluginLoadLoadsToolsForSession(t *testing.T) {
 	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
 		DisplayName: "app-load", Protocol: "openai-compatible",
 		Models: []store.ProviderModel{{
-			ID: "app-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 4},
+			ID: "app-model", Capabilities: &store.ModelCaps{Tools: true},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1581,7 +1580,7 @@ func TestRuntimePluginLoadExposesToolOnNextProviderStep(t *testing.T) {
 	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
 		DisplayName: "runtime-app-snapshot", Protocol: "openai-compatible",
 		Models: []store.ProviderModel{{
-			ID: "runtime-app-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 2},
+			ID: "runtime-app-model", Capabilities: &store.ModelCaps{Tools: true},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1676,7 +1675,7 @@ func TestLoadedPluginCannotCallAnotherPluginsEndpoint(t *testing.T) {
 	}
 	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
 		DisplayName: "cross-app-api", Protocol: "openai-compatible",
-		Models: []store.ProviderModel{{ID: "app-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 2}}},
+		Models: []store.ProviderModel{{ID: "app-model", Capabilities: &store.ModelCaps{Tools: true}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1709,10 +1708,11 @@ func TestLoadedPluginCannotCallAnotherPluginsEndpoint(t *testing.T) {
 	}
 }
 
-func TestMaxToolLoopsResetsAfterAssistantOutput(t *testing.T) {
+func TestToolRoundsContinueUntilProviderFinishes(t *testing.T) {
+	const toolOnlyRounds = 65
 	ms := storetest.New(t)
 	hub := event.NewHub()
-	client := &toolOutputResetClient{}
+	client := &multiRoundToolClient{toolOnlyRounds: toolOnlyRounds}
 	runner := &recordingToolRunner{
 		defs: []provider.ToolDef{{
 			Name:        tool.TimeGetCurrent,
@@ -1724,7 +1724,7 @@ func TestMaxToolLoopsResetsAfterAssistantOutput(t *testing.T) {
 	}
 	eng := New(ms, hub, mapResolver{"capture": client}, ms, WithTools(runner))
 	ctx := context.Background()
-	sid := "sess_tool_reset"
+	sid := "sess_tool_rounds"
 	if err := ms.CreateSession(ctx, &store.Session{ID: sid, Title: "tools", Provider: "capture", Model: "tool-model"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1733,7 +1733,6 @@ func TestMaxToolLoopsResetsAfterAssistantOutput(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "tool-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 1},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1742,65 +1741,25 @@ func TestMaxToolLoopsResetsAfterAssistantOutput(t *testing.T) {
 	if _, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "c1", Text: "连续操作"}); err != nil {
 		t.Fatal(err)
 	}
-	waitTurnDone(t, ms, sid)
+	eng.Wait()
 
 	evs, err := ms.EventsAfter(ctx, sid, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if last := evs[len(evs)-1]; last.Kind != event.TurnCompleted {
-		t.Fatalf("assistant output should reset tool loop limit, got %+v", last)
+		t.Fatalf("turn did not finish normally: %+v", last)
 	}
-	if len(runner.calls) != 3 || len(client.requests) != 4 {
-		t.Fatalf("all tool calls should run after resets: calls=%d requests=%d", len(runner.calls), len(client.requests))
+	// Two rounds include assistant output, followed by uninterrupted tool-only rounds.
+	if len(runner.calls) != toolOnlyRounds+2 || client.requests != len(runner.calls)+1 {
+		t.Fatalf("calls=%d requests=%d", len(runner.calls), client.requests)
 	}
-}
-
-func TestMaxToolLoopsFailsConsecutiveToolOnlyCalls(t *testing.T) {
-	ms := storetest.New(t)
-	hub := event.NewHub()
-	client := &toolOnlyLimitClient{}
-	runner := &recordingToolRunner{
-		defs: []provider.ToolDef{{
-			Name:        tool.TimeGetCurrent,
-			Description: "Get time",
-			InputSchema: json.RawMessage(`{"type":"object"}`),
-			Capability:  store.ModeChat,
-		}},
-		result: tool.Result{Ok: true, Content: "ok"},
-	}
-	eng := New(ms, hub, mapResolver{"capture": client}, ms, WithTools(runner))
-	ctx := context.Background()
-	sid := "sess_tool_limit"
-	if err := ms.CreateSession(ctx, &store.Session{ID: sid, Title: "tools", Provider: "capture", Model: "tool-model"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
-		DisplayName: "capture", Protocol: "openai-compatible",
-		Models: []store.ProviderModel{{
-			ID:           "tool-model",
-			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 1},
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "c1", Text: "连续操作"}); err != nil {
-		t.Fatal(err)
-	}
-	waitTurnDone(t, ms, sid)
-
-	evs, err := ms.EventsAfter(ctx, sid, 0, 0)
+	msgs, err := ms.ListMessages(ctx, sid, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	last := evs[len(evs)-1]
-	if last.Kind != event.TurnFailed || !strings.Contains(last.Error, "max tool loops") {
-		t.Fatalf("consecutive tool-only calls should still hit limit, got %+v", last)
-	}
-	if len(runner.calls) != 1 || len(client.requests) != 2 {
-		t.Fatalf("second tool-only call should not run: calls=%d requests=%d", len(runner.calls), len(client.requests))
+	if last := msgs[len(msgs)-1]; last.Text != "完成" || last.Role != store.RoleAssistant {
+		t.Fatalf("missing final reply: %+v", last)
 	}
 }
 
@@ -1824,7 +1783,6 @@ func TestSubmitRunsBuiltinBrowserToolLoop(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "tool-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1900,7 +1858,6 @@ func TestSubmitRoutesMediaReadImageToNextProviderRequest(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "vision-model",
 			Capabilities: &store.ModelCaps{Image: true, Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2000,7 +1957,6 @@ func TestSubmitDoesNotRouteDisplayOnlyToolAttachmentToNextProviderRequest(t *tes
 		Models: []store.ProviderModel{{
 			ID:           "vision-model",
 			Capabilities: &store.ModelCaps{Image: true, Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2087,7 +2043,6 @@ func TestSubmitDoesNotRouteMediaReadImageWhenCapabilityUnknown(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "tool-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2138,7 +2093,6 @@ func TestSubmitBlocksToolOutsideCurrentMode(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "tool-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2200,7 +2154,6 @@ func TestSubmitMarksUnknownTool(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "tool-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2655,7 +2608,6 @@ func TestCapabilityApprovalUpgradesTurnTools(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "cap-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2729,7 +2681,6 @@ func TestProjectApprovalSessionScopeDoesNotPersistProject(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "project-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2802,7 +2753,6 @@ func TestProjectApprovalTurnScopeGrantsDirsWithoutPersisting(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "project-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 4},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2888,7 +2838,6 @@ func TestProjectAskApprovalRequiresFileWriteApproval(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "project-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -2970,7 +2919,7 @@ func testPatchApprovalCarriesDiffAndAppliesAfterApproval(t *testing.T, unified b
 	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
 		DisplayName: "patch", Protocol: "openai-compatible",
 		Models: []store.ProviderModel{{
-			ID: "patch-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 4},
+			ID: "patch-model", Capabilities: &store.ModelCaps{Tools: true},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -3069,7 +3018,7 @@ func TestGitCommitApprovalCarriesStagedDiffAndCommitsAfterApproval(t *testing.T)
 	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
 		DisplayName: "git", Protocol: "openai-compatible",
 		Models: []store.ProviderModel{{
-			ID: "git-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 3},
+			ID: "git-model", Capabilities: &store.ModelCaps{Tools: true},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -3646,7 +3595,6 @@ func TestCompletedOutputPersistsBeforeTurnFinish(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "cap-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -4028,7 +3976,7 @@ func TestTurnSnapshotsProviderAndModel(t *testing.T) {
 			ID:            "snap-model",
 			ContextWindow: 100000,
 			Capabilities:  &store.ModelCaps{Image: true, Audio: false, Tools: true},
-			Limits:        &store.ModelLimits{MaxOutputTokens: 8192, MaxToolLoops: 7},
+			Limits:        &store.ModelLimits{MaxOutputTokens: 8192},
 			ProviderOptions: &store.ProviderOptions{
 				OpenAI: map[string]any{"temperature": 0.6},
 			},
@@ -4063,7 +4011,7 @@ func TestTurnSnapshotsProviderAndModel(t *testing.T) {
 	if snap.ContextWindow != 100000 || snap.Capabilities == nil || !snap.Capabilities.Image || snap.Capabilities.Audio || !snap.Capabilities.Tools {
 		t.Fatalf("turn config snapshot wrong: %+v", snap)
 	}
-	if snap.Limits == nil || snap.Limits.MaxOutputTokens != 8192 || snap.Limits.MaxToolLoops != 7 {
+	if snap.Limits == nil || snap.Limits.MaxOutputTokens != 8192 {
 		t.Fatalf("limits snapshot missing: %+v", snap.Limits)
 	}
 	if v, ok := provider.FloatOption(snap.OpenAIOptions(), "temperature"); !ok || v != 0.6 {
@@ -4081,8 +4029,8 @@ func TestTurnSnapshotsProviderAndModel(t *testing.T) {
 		if req.Config.ContextWindow != snap.ContextWindow {
 			t.Fatalf("request config must use resolved snapshot: %+v", req.Config)
 		}
-		if v, ok := req.Config.MaxToolLoops(); !ok || v != 7 {
-			t.Fatalf("request config missing maxToolLoops: %+v", req.Config.Limits)
+		if v, ok := req.Config.MaxOutputTokens(); !ok || v != snap.Limits.MaxOutputTokens {
+			t.Fatalf("request output limit differs from snapshot: %+v", req.Config.Limits)
 		}
 	default:
 		t.Fatal("provider request was not captured")
@@ -4394,46 +4342,24 @@ func (c *stateOnlyToolLoopClient) Stream(_ context.Context, req provider.Request
 	return out, nil
 }
 
-type toolOutputResetClient struct {
-	requests []provider.Request
+type multiRoundToolClient struct {
+	toolOnlyRounds int
+	requests       int
 }
 
-func (c *toolOutputResetClient) Name() string { return "tool-output-reset" }
+func (c *multiRoundToolClient) Name() string { return "multi-round-tool" }
 
-func (c *toolOutputResetClient) Stream(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
-	c.requests = append(c.requests, req)
-	out := make(chan provider.Chunk, 4)
-	switch len(c.requests) {
+func (c *multiRoundToolClient) Stream(_ context.Context, _ provider.Request) (<-chan provider.Chunk, error) {
+	c.requests++
+	out := make(chan provider.Chunk, 3)
+	switch c.requests {
 	case 1:
-		out <- timeToolCallChunk("call_1")
-		out <- provider.Chunk{Done: true, Finish: provider.FinishToolCalls}
-	case 2:
 		out <- provider.Chunk{Part: provider.PartThought, Delta: "我看一下。"}
-		out <- timeToolCallChunk("call_2")
-		out <- provider.Chunk{Done: true, Finish: provider.FinishToolCalls}
-	case 3:
+	case 2:
 		out <- provider.Chunk{Part: provider.PartText, Delta: "继续检查。"}
-		out <- timeToolCallChunk("call_3")
-		out <- provider.Chunk{Done: true, Finish: provider.FinishToolCalls}
-	default:
-		out <- provider.Chunk{Part: provider.PartText, Delta: "完成"}
-		out <- provider.Chunk{Done: true, Finish: provider.FinishStop}
 	}
-	close(out)
-	return out, nil
-}
-
-type toolOnlyLimitClient struct {
-	requests []provider.Request
-}
-
-func (c *toolOnlyLimitClient) Name() string { return "tool-only-limit" }
-
-func (c *toolOnlyLimitClient) Stream(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
-	c.requests = append(c.requests, req)
-	out := make(chan provider.Chunk, 2)
-	if len(c.requests) <= 2 {
-		out <- timeToolCallChunk(fmt.Sprintf("call_%d", len(c.requests)))
+	if c.requests <= c.toolOnlyRounds+2 {
+		out <- timeToolCallChunk(fmt.Sprintf("call_%d", c.requests))
 		out <- provider.Chunk{Done: true, Finish: provider.FinishToolCalls}
 	} else {
 		out <- provider.Chunk{Part: provider.PartText, Delta: "完成"}

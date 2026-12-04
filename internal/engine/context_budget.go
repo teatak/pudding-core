@@ -43,13 +43,7 @@ func limitRequestOutput(req *provider.Request, protocol string, inputTokens int)
 	if output <= 0 {
 		return nil
 	}
-	output = min(output, remaining)
-	limits := provider.ModelLimits{}
-	if cfg.Limits != nil {
-		limits = *cfg.Limits
-	}
-	limits.MaxOutputTokens = output
-	req.Config.Limits = &limits
+	req.Config.Limits = &provider.ModelLimits{MaxOutputTokens: min(output, remaining)}
 	return nil
 }
 

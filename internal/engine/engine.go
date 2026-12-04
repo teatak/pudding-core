@@ -31,7 +31,6 @@ import (
 	"github.com/teatak/pudding-core/internal/turnfiles"
 )
 
-const defaultMaxToolLoops = 16
 const toolCallTimeout = 60 * time.Second
 const streamEventCoalesceInterval = 30 * time.Millisecond
 
@@ -1153,7 +1152,6 @@ func modelConfigFromEntry(m store.ProviderModel) provider.ModelConfig {
 	if m.Limits != nil {
 		cfg.Limits = &provider.ModelLimits{
 			MaxOutputTokens: m.Limits.MaxOutputTokens,
-			MaxToolLoops:    m.Limits.MaxToolLoops,
 		}
 	}
 	if m.ProviderOptions != nil {
@@ -1594,11 +1592,6 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 		return failed(fmt.Sprintf("build context: %v", err))
 	}
 
-	maxLoops := defaultMaxToolLoops
-	if v, ok := resolved.config.MaxToolLoops(); ok {
-		maxLoops = v
-	}
-	consecutiveToolOnlyLoops := 0
 	var repeatedFailures repeatedToolFailures
 	var continuations []provider.Continuation
 	providerCallIndex := 0
@@ -1678,7 +1671,7 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 			requestLogger.WarnContext(ctx, "engine: tool-loop provider request failed", providerErrorLogAttrs(err)...)
 			return store.TurnFailed, fmt.Sprintf("provider: %v", err), currentMode
 		}
-		finish, status, errMsg, assistantOutput, continuation := e.consumeStream(
+		finish, status, errMsg, continuation := e.consumeStream(
 			ctx,
 			sessionID,
 			turnID,
@@ -1733,7 +1726,6 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 				if err != nil {
 					return failed(fmt.Sprintf("build context: %v", err))
 				}
-				consecutiveToolOnlyLoops = 0
 				continue
 			}
 			if steers := active.consumeSteersOrSeal(); len(steers) > 0 {
@@ -1747,7 +1739,6 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 				if err != nil {
 					return failed(fmt.Sprintf("build context: %v", err))
 				}
-				consecutiveToolOnlyLoops = 0
 				continue
 			}
 			return store.TurnCompleted, "", currentMode
@@ -1757,14 +1748,6 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 		}
 		if len(baseReq.Tools) == 0 {
 			return store.TurnFailed, "provider requested tool calls but no tools are available", currentMode
-		}
-		if assistantOutput {
-			consecutiveToolOnlyLoops = 0
-		} else {
-			if consecutiveToolOnlyLoops >= maxLoops {
-				return store.TurnFailed, "max tool loops exceeded", currentMode
-			}
-			consecutiveToolOnlyLoops++
 		}
 		if err := e.commitTurnPartsWithProviderState(turnID, parts, providerState); err != nil {
 			return store.TurnFailed, fmt.Sprintf("append output: %v", err), currentMode
@@ -1793,7 +1776,6 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 			if err != nil {
 				return failed(fmt.Sprintf("build context: %v", err))
 			}
-			consecutiveToolOnlyLoops = 0
 			continue
 		}
 		if collected, err := e.collectWorkResults(ctx, sessionID); err != nil {
@@ -2098,7 +2080,7 @@ func (e *Engine) consumeStream(
 	ch <-chan provider.Chunk,
 	parts *turnPartAccumulator,
 	logger *slog.Logger,
-) (finish provider.FinishReason, status store.TurnStatus, errMsg string, assistantOutput bool, continuation *provider.Continuation) {
+) (finish provider.FinishReason, status store.TurnStatus, errMsg string, continuation *provider.Continuation) {
 	coalescer := newStreamEventCoalescer(e.hub)
 	defer coalescer.Flush()
 	var usage provider.UsageInfo
@@ -2124,7 +2106,7 @@ func (e *Engine) consumeStream(
 		select {
 		case <-ctx.Done():
 			terminal, streamErr = "cancelled", ctx.Err()
-			return "", store.TurnCancelled, "", assistantOutput, nil
+			return "", store.TurnCancelled, "", nil
 		case <-coalescer.C():
 			coalescer.Flush()
 		case chunk, ok := <-ch:
@@ -2133,12 +2115,12 @@ func (e *Engine) consumeStream(
 				// 避免用户主动停止被记成 failed。
 				if ctx.Err() != nil {
 					terminal, streamErr = "cancelled", ctx.Err()
-					return "", store.TurnCancelled, "", assistantOutput, nil
+					return "", store.TurnCancelled, "", nil
 				}
 				if usageSeen {
 					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, usage, 1)
 				}
-				return "", store.TurnFailed, "provider stream ended without terminal chunk", assistantOutput, nil
+				return "", store.TurnFailed, "provider stream ended without terminal chunk", nil
 			}
 			if chunk.Continuation != nil {
 				cp := *chunk.Continuation
@@ -2150,7 +2132,7 @@ func (e *Engine) consumeStream(
 				terminal, streamErr = "provider_error", chunk.Err
 				if errors.Is(chunk.Err, context.Canceled) {
 					terminal = "cancelled"
-					return "", store.TurnCancelled, "", assistantOutput, nil
+					return "", store.TurnCancelled, "", nil
 				}
 				if usageSeen {
 					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, usage, 1)
@@ -2160,7 +2142,7 @@ func (e *Engine) consumeStream(
 				if errors.As(chunk.Err, &outputLimit) {
 					errText = "output_limit_exceeded: " + errText
 				}
-				return "", store.TurnFailed, errText, assistantOutput, nil
+				return "", store.TurnFailed, errText, nil
 			case chunk.Usage != nil:
 				mergeUsageInfo(&usage, *chunk.Usage)
 				usageSeen = true
@@ -2171,12 +2153,12 @@ func (e *Engine) consumeStream(
 				} else {
 					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, provider.UsageInfo{}, 1)
 				}
-				return chunk.Finish, store.TurnRunning, "", assistantOutput, continuation
+				return chunk.Finish, store.TurnRunning, "", continuation
 			case chunk.Tool != nil:
 				callID, name, argsDelta := parts.AppendTool(*chunk.Tool)
 				if err := e.commitTurnParts(turnID, parts, false); err != nil {
 					terminal, streamErr = "persistence_error", err
-					return "", store.TurnFailed, fmt.Sprintf("append output: %v", err), assistantOutput, nil
+					return "", store.TurnFailed, fmt.Sprintf("append output: %v", err), nil
 				}
 				coalescer.Push(event.Event{
 					SessionID: sessionID,
@@ -2195,11 +2177,10 @@ func (e *Engine) consumeStream(
 				if part != provider.PartText && part != provider.PartThought {
 					continue
 				}
-				assistantOutput = true
 				parts.AppendDelta(part, chunk.Delta)
 				if err := e.commitTurnParts(turnID, parts, false); err != nil {
 					terminal, streamErr = "persistence_error", err
-					return "", store.TurnFailed, fmt.Sprintf("append output: %v", err), assistantOutput, nil
+					return "", store.TurnFailed, fmt.Sprintf("append output: %v", err), nil
 				}
 				coalescer.Push(event.Event{
 					SessionID: sessionID,

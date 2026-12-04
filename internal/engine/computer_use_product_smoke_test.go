@@ -217,7 +217,6 @@ func runComputerUseSmoke(t *testing.T, enabledEnv string, scenario computerUseSm
 		Models: []store.ProviderModel{{
 			ID:           modelName,
 			Capabilities: &store.ModelCaps{Image: true, Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 64},
 		}},
 	}); err != nil {
 		t.Fatal(err)

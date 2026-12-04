@@ -69,6 +69,41 @@ func TestUpdateProviderProfileAtomicAndExistingOnly(t *testing.T) {
 	}
 }
 
+func TestProfileWithLegacyToolLoopLimitCanStillBeEdited(t *testing.T) {
+	m := newTestManager(t.TempDir())
+	if err := m.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	path := m.path(profilesFile)
+	const profile = `version: 2
+profiles:
+  work:
+    models:
+      - id: model
+        limits: {max_tool_loops: 64, max_output_tokens: 8192}
+`
+	if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := m.UpdateProviderProfile(context.Background(), "work", func(p *store.ProviderProfile) error {
+		p.DisplayName = "Updated"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Models) != 1 || p.Models[0].Limits == nil || p.Models[0].Limits.MaxOutputTokens != 8192 {
+		t.Fatalf("lost output limit: %+v", p.Models)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("max_tool_loops")) {
+		t.Fatal("saved profile still contains obsolete tool loop limit")
+	}
+}
+
 func legacyProfileFixture(t *testing.T) (*Manager, profilesYAML, []byte) {
 	t.Helper()
 	m := newTestManager(t.TempDir())

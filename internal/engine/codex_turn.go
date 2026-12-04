@@ -65,7 +65,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	defer cancel()
 	secret := ""
 	if e.localHostEndpoint != "" {
-		secret = e.registerLocalHost(id, codexruntime.HostName)
+		secret = e.registerLocalHost(id, codexruntime.HostName, false)
 		defer e.revokeLocalHost(secret)
 	}
 	cli, err := codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)

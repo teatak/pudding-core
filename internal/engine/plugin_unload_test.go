@@ -118,7 +118,6 @@ func TestPluginUnloadRebuildsNextProviderRequest(t *testing.T) {
 		Models: []store.ProviderModel{{
 			ID:           "app-unload-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 2},
 		}},
 	}); err != nil {
 		t.Fatal(err)

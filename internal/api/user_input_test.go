@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/teatak/pudding-core/internal/engine"
@@ -26,6 +27,8 @@ func TestUserInputRequestAPI(t *testing.T) {
 	_, err = st.AppendTurnOutput(ctx, store.AppendTurnOutputInput{TurnID: "original", Parts: []store.ContentPart{
 		{Type: store.ContentPartToolUse, CallID: "q", Name: tool.RequestUserInput, Args: json.RawMessage(`{"title":"test","type":"form","waitSeconds":10,"steps":[{"id":"x","type":"text_input","title":"answer"}]}`)},
 		{Type: store.ContentPartToolResult, CallID: "q", Name: tool.RequestUserInput, Ok: true, Content: `{"requestID":"original:q","status":"timeout"}`},
+		{Type: store.ContentPartToolUse, CallID: "acp:native", Name: "antigravity.ask_question", Args: json.RawMessage(`{}`)},
+		{Type: store.ContentPartToolResult, CallID: "acp:native", Name: "antigravity.ask_question", Ok: true, Content: `{}`},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +74,24 @@ func TestUserInputRequestAPI(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated: %d", response.StatusCode)
+	}
+	// A paired client can use the form endpoint in a normal chat. A closed
+	// native request reports a conflict and never becomes a new user turn.
+	nativeURL := srv.URL + "/sessions/question-session/input-requests/original%3Aacp%3Anative"
+	request, err := http.NewRequest(http.MethodPost, nativeURL, strings.NewReader(`{"action":"answer","text":"Blue","parts":[{"type":"text","text":"Blue"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+testToken)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(engine.RequestSourceHeader, "remote")
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := decodeJSON[map[string]string](t, response)
+	if response.StatusCode != http.StatusConflict || failure["error"] != "turn_not_active" {
+		t.Fatalf("closed native question: %d %+v", response.StatusCode, failure)
 	}
 	// A late answer starts a new turn once; retries recover its canonical identity.
 	for i := 0; i < 2; i++ {

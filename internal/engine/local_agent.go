@@ -22,6 +22,7 @@ import (
 	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/home"
+	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -327,9 +328,24 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
+		if state != nil && state.LastTurnID != "" && state.PendingQuestionID == "" {
+			last, err := e.store.GetConversationTurn(ctx, id, state.LastTurnID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			state.PendingQuestionID = legacyAgyPendingQuestion(last)
+		}
 		r.state = state
 	}
-	if r.client != nil && (!r.client.Alive() || r.fullAccess != fullAccess || r.state.CWD != cfg.CWD) {
+	formElicitation := false
+	if e.tools != nil && plugin.RuntimeIDFromContext(ctx) != "" {
+		defs, err := e.tools.Definitions(ctx, id)
+		if err != nil {
+			return fmt.Errorf("check Antigravity input panel availability: %w", err)
+		}
+		formElicitation = tool.HasDefinition(defs, tool.RequestUserInput)
+	}
+	if r.client != nil && (!r.client.Alive() || r.fullAccess != fullAccess || r.state.CWD != cfg.CWD || (r.state.PendingQuestionID == "" && r.client.FormElicitation != formElicitation)) {
 		e.revokeLocalHost(r.hostSecret)
 		r.client.Close()
 		r.client = nil
@@ -339,7 +355,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		if fullAccess {
 			flags = []string{"--dangerously-skip-permissions", "--sandbox=false"}
 		}
-		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD, flags...)
+		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD, acp.ClientOptions{Flags: flags, FormElicitation: formElicitation})
 		if err != nil {
 			return err
 		}
@@ -377,6 +393,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			state.LastTurnID = r.state.LastTurnID
 			if session.SessionID == agentID {
 				state.GuideDigests = r.state.GuideDigests
+				state.PendingQuestionID = r.state.PendingQuestionID
 			}
 			state.ContextUsed = r.state.ContextUsed
 			state.ContextSize = r.state.ContextSize
@@ -616,6 +633,86 @@ func localRetryInstruction(turn *store.ConversationTurn, message *store.Message)
 	return turn.RetryOfTurnID != "" && message.TurnIndex == 0 && message.Role == store.RoleSystem && message.Kind == store.MessageKindText
 }
 
+const agyAskQuestion = "antigravity.ask_question"
+const agyAwaitingAnswer = `{"status":"awaiting_user"}`
+const agyUnfinishedTool = "Antigravity ended before this tool returned"
+
+func agyQuestionShown(args json.RawMessage, output []store.ContentPart) bool {
+	var input struct{ Questions []struct{ Question string } }
+	if json.Unmarshal(args, &input) != nil || len(input.Questions) == 0 {
+		return false
+	}
+	var text strings.Builder
+	for _, part := range output {
+		if part.Type == store.ContentPartText {
+			text.WriteString(part.Text)
+		}
+	}
+	for _, item := range input.Questions {
+		question := strings.TrimSpace(item.Question)
+		if question == "" || !strings.Contains(text.String(), question) {
+			return false
+		}
+	}
+	return true
+}
+
+// Before Pudding recorded the handoff, it wrote the generic unfinished-tool
+// error even when agy had displayed the question and was waiting for a reply.
+func legacyAgyPendingQuestion(turn *store.ConversationTurn) string {
+	if turn == nil || turn.Status != store.TurnCompleted {
+		return ""
+	}
+	var question store.ContentPart
+	var output []store.ContentPart
+	for _, message := range turn.Messages {
+		for _, part := range message.Parts {
+			switch {
+			case part.Type == store.ContentPartToolUse && part.Name == agyAskQuestion:
+				question, output = part, nil
+			case question.CallID != "" && message.Role == store.RoleAssistant && part.Type == store.ContentPartText:
+				output = append(output, part)
+			case part.Type == store.ContentPartToolResult && part.CallID == question.CallID:
+				if !part.Ok && part.Content == agyUnfinishedTool && agyQuestionShown(question.Args, output) {
+					return strings.TrimPrefix(question.CallID, "acp:")
+				}
+				question = store.ContentPart{}
+			}
+		}
+	}
+	return ""
+}
+
+// agy consumes the next session/prompt as the literal answer to ask_question.
+func (e *Engine) localQuestionAnswer(ctx context.Context, id, turnID string) ([]store.ContentPart, error) {
+	turn, err := e.store.GetConversationTurn(ctx, id, turnID)
+	if err != nil {
+		return nil, err
+	}
+	var answer []store.ContentPart
+	appendUserInput := func(turn *store.ConversationTurn) {
+		for _, message := range turn.Messages {
+			if message.Role == store.RoleUser {
+				answer = append(answer, message.Parts...)
+			}
+		}
+	}
+	if turn.RetryOfTurnID != "" {
+		previous, err := e.store.ListTurnsPage(ctx, id, turnID, 1)
+		if err != nil {
+			return nil, err
+		}
+		for _, attempt := range previous.Turns {
+			appendUserInput(attempt)
+		}
+	}
+	appendUserInput(turn)
+	if len(answer) == 0 {
+		return nil, errors.New("Antigravity is waiting for your answer in chat")
+	}
+	return answer, nil
+}
+
 func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolved *resolvedModel, parts *turnPartAccumulator, active *activeTurn) (store.TurnStatus, string, store.AgentMode) {
 	active.stopAcceptingSteers()
 	r := e.localRuntime(id)
@@ -633,7 +730,13 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return failed(err)
 	}
-	input, err := e.localTurnInput(ctx, id, turnID, r.state.LastTurnID == "")
+	answeringQuestion := r.state.PendingQuestionID != ""
+	var input []store.ContentPart
+	if answeringQuestion {
+		input, err = e.localQuestionAnswer(ctx, id, turnID)
+	} else {
+		input, err = e.localTurnInput(ctx, id, turnID, r.state.LastTurnID == "")
+	}
 	if err != nil {
 		return failed(err)
 	}
@@ -645,12 +748,14 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return failed(err)
 	}
-	if r.sendWorkingDirectory {
+	if r.sendWorkingDirectory && !answeringQuestion {
 		// agy can retain the original workspace in the model's context even
 		// after successfully restoring the session in a new working directory.
 		contextBlocks = append(contextBlocks, acp.Content{Type: "text", Text: fmt.Sprintf("Current Pudding working directory: %q. Use it as the default for relative paths and commands.\n", r.state.CWD)})
 	}
-	prompt = append(contextBlocks, prompt...)
+	if !answeringQuestion {
+		prompt = append(contextBlocks, prompt...)
+	}
 	var outputMu sync.Mutex
 	promptCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -659,7 +764,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 		SessionID: id, TurnID: turnID, Context: acp.WithArtifactSession(promptCtx, r.state.AgentSessionID), mu: &outputMu, active: active, parts: parts,
 		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: projectDigest, userInstructionsDigest: userDigest,
 	}
-	if r.hostSecret != "" {
+	if r.hostSecret != "" && !answeringQuestion {
 		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, r.hostName)
 		if err != nil {
 			return failed(err)
@@ -677,7 +782,15 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 			return nil
 		}
 		finished[call.CallID] = true
-		return e.completeToolCall(id, turnID, nil, parts, call, result)
+		if err := e.completeToolCall(id, turnID, nil, parts, call, result); err != nil {
+			return err
+		}
+		if call.Name == agyAskQuestion {
+			// Record the answer after its native tool result. agy already
+			// receives the answer through the outstanding elicitation request.
+			return e.applyAgyInput(id, turnID, call.CallID)
+		}
+		return nil
 	}
 	e.startLocalHost(r.hostSecret, hostTurn)
 	promptSent := false
@@ -767,6 +880,9 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 					}
 				}
 				if !finished[call.CallID] && (update.Status == "completed" || update.Status == "failed") {
+					if update.ToolCallID == r.state.PendingQuestionID {
+						r.state.PendingQuestionID = ""
+					}
 					raw, _ := json.Marshal(update)
 					toolResult := tool.Result{CallID: call.CallID, Name: call.Name, Ok: update.Status == "completed", Content: string(raw)}
 					// agy reports in-flight tools as failed in response to session/cancel.
@@ -783,6 +899,14 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 			}
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
 			return e.requestLocalPermission(permissionCtx, id, turnID, r.hostSecret, p)
+		}, Elicit: func(formCtx context.Context, form acp.FormRequest) (acp.FormResponse, error) {
+			outputMu.Lock()
+			call := calls[form.ToolCallID]
+			outputMu.Unlock()
+			if call.Name != agyAskQuestion {
+				return acp.FormResponse{}, errors.New("form does not belong to a current Antigravity question")
+			}
+			return e.requestAgyInput(formCtx, id, turnID, form)
 		}})
 	active.stopAcceptingSteers()
 	stop()
@@ -792,16 +916,27 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	}
 
 	outputMu.Lock()
+	cleanEnd := err == nil && outputErr == nil && ctx.Err() == nil && result.StopReason == "end_turn"
+	if cleanEnd {
+		r.state.PendingQuestionID = ""
+	}
 	for _, toolID := range callOrder {
 		call := calls[toolID]
 		if !finished[call.CallID] {
-			reason := "Antigravity ended before this tool returned"
-			summary := ""
-			if ctx.Err() != nil {
-				reason = "cancelled"
-				summary = tool.SummaryCancelled
+			toolResult := tool.Result{Content: agyUnfinishedTool}
+			switch {
+			case ctx.Err() != nil || result.StopReason == "cancelled":
+				toolResult.Content = "cancelled"
+				toolResult.SummaryKind = tool.SummaryCancelled
+			case cleanEnd && call.Name == agyAskQuestion:
+				start := slices.IndexFunc(parts.parts, func(p store.ContentPart) bool { return p.Type == store.ContentPartToolUse && p.CallID == call.CallID })
+				if start >= 0 && agyQuestionShown(call.Args, parts.parts[start+1:]) {
+					r.state.PendingQuestionID = toolID
+					toolResult.Ok = true
+					toolResult.Content = agyAwaitingAnswer
+				}
 			}
-			if closeErr := completeACPTool(call, tool.Result{CallID: call.CallID, Name: call.Name, Ok: false, Content: reason, SummaryKind: summary}); closeErr != nil && outputErr == nil {
+			if closeErr := completeACPTool(call, toolResult); closeErr != nil && outputErr == nil {
 				outputErr = closeErr
 			}
 		}
@@ -809,8 +944,12 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	outputMu.Unlock()
 	// An RPC failure does not establish that the agent saved the input. Keep
 	// those turns in the next prompt as labelled history, never as fresh actions.
-	if err == nil {
+	// A literal answer cannot carry history or a cwd change. Deliver these
+	// with the next ordinary prompt, and only then acknowledge that history.
+	if err == nil && (!answeringQuestion || len(contextBlocks) == 0) {
 		r.state.LastTurnID = turnID
+	}
+	if err == nil && !answeringQuestion {
 		r.sendWorkingDirectory = false
 	}
 	if err == nil || (promptSent && ctx.Err() != nil) {

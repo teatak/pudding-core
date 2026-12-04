@@ -8,6 +8,8 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/store"
@@ -1006,8 +1008,16 @@ func TestLocalAgentHostTools(t *testing.T) {
 	if len(e.PendingApprovals("host")) != 0 {
 		t.Fatal("pending permission leaked")
 	}
+	if !e.LocalHostIsAntigravity(secret) {
+		t.Fatal("antigravity host flag should be true")
+	}
+	codexSecret := e.registerLocalHost("codex", "pudding", false)
+	defer e.revokeLocalHost(codexSecret)
+	if e.LocalHostIsAntigravity(codexSecret) {
+		t.Fatal("non-antigravity host flag should be false")
+	}
 	e.closeLocalAgents("host")
-	if e.HasLocalHost(secret) {
+	if e.HasLocalHost(secret) || e.LocalHostIsAntigravity(secret) {
 		t.Fatal("closed CLI credential still valid")
 	}
 }
@@ -1057,6 +1067,193 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 	host.turn = nil
 	if _, ok := e.localHostPermission("session", "turn", "owned", permission); ok {
 		t.Fatal("idle connection allowed gateway")
+	}
+}
+
+func TestLocalAgentQuestionAcrossTurns(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	ms := storetest.New(t)
+	home, binary := t.TempDir(), buildLocalAgentFixture(t)
+	newEngine := func() *Engine {
+		e := New(ms, event.NewHub(), registry.Static(mock.New()), ms, WithAttachmentHome(home), WithTools(tool.NewBuiltinRunner(tool.WithHomeDir(home))))
+		e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
+		e.localAgentPaths = []string{binary}
+		return e
+	}
+	e := newEngine()
+	defer func() { e.Stop(); e.Wait() }()
+	if err := ms.CreateSession(ctx, &store.Session{ID: "ask", Provider: acp.Provider, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(text string) *store.ConversationTurn {
+		t.Helper()
+		out, err := e.Submit(ctx, SubmitInput{SessionID: "ask", ClientMessageID: text, Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Wait()
+		turn, err := ms.GetConversationTurn(ctx, "ask", out.TurnID)
+		if err != nil || turn.Status != store.TurnCompleted {
+			t.Fatalf("turn for %q: %v, %v", text, turn, err)
+		}
+		return turn
+	}
+	checkQuestion := func(turn *store.ConversationTurn, ok bool, content string) {
+		t.Helper()
+		for _, m := range turn.Messages {
+			for _, p := range m.Parts {
+				if p.Type == store.ContentPartToolResult && p.Name == agyAskQuestion && p.CallID == "acp:colour" {
+					if p.Ok != ok || !strings.Contains(p.Content, content) {
+						t.Fatalf("unexpected question result: %+v", p)
+					}
+					return
+				}
+			}
+		}
+		t.Fatal("missing native question result")
+	}
+	checkQuestion(submit("undelivered-question"), false, agyUnfinishedTool)
+	checkQuestion(submit("ask-colour"), true, agyAwaitingAnswer)
+	e.Stop()
+	e.Wait()
+	e = newEngine()
+	checkQuestion(submit("1"), true, `"status":"completed"`)
+	var next strings.Builder
+	for _, m := range submit("next request").Messages {
+		if m.Role == store.RoleAssistant {
+			next.WriteString(m.Text)
+		}
+	}
+	if !strings.Contains(next.String(), "You are running inside Pudding.") || !strings.Contains(next.String(), "Current Pudding working directory:") {
+		t.Fatalf("normal prompt did not resume host and working-directory context: %s", next.String())
+	}
+}
+
+func TestLocalAgentQuestionPanel(t *testing.T) {
+	binary := buildLocalAgentFixture(t)
+	for _, action := range []string{"answer", "dismiss", "stop", "display_error", "no_ui", "no_panel"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := WithRequestSource(context.Background(), "desktop")
+			if action != "no_ui" {
+				ctx = plugin.WithRuntimeID(ctx, "question-ui")
+			}
+			rpcLog := filepath.Join(t.TempDir(), "rpc.log")
+			t.Setenv("PUDDING_TEST_ACP_RPC_LOG", rpcLog)
+			shown := make(chan tool.Call, 1)
+			runner := &recordingToolRunner{result: tool.Result{Ok: action != "display_error", Content: "test panel"}, callFunc: func(call tool.Call) { shown <- call }}
+			if action != "no_panel" {
+				runner.defs = []provider.ToolDef{{Name: tool.RequestUserInput}}
+			}
+			ms := storetest.New(t)
+			e := New(ms, event.NewHub(), registry.Static(mock.New()), ms, WithAttachmentHome(t.TempDir()), WithTools(runner))
+			e.localAgentPaths = []string{binary}
+			defer func() { e.Stop(); e.Wait() }()
+			const id = "ask"
+			if err := ms.CreateSession(ctx, &store.Session{ID: id, Provider: acp.Provider, Model: "flash"}); err != nil {
+				t.Fatal(err)
+			}
+			out, err := e.Submit(ctx, SubmitInput{SessionID: id, ClientMessageID: "start", Text: "ask-panel"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requestID := out.TurnID + ":acp:panel"
+			answers := json.RawMessage(`{"type":"user_input_result","title":"Two questions","q1":"2","q2":["1","2"],"q2_other":"Triangle"}`)
+			answer := UserInputAction{Action: "answer", Text: "Blue; Circle, Square, Triangle", Parts: []store.ContentPart{{Type: store.ContentPartFormResult, Result: answers}}}
+			if action != "no_ui" && action != "no_panel" {
+				select {
+				case panel := <-shown:
+					var form agyForm
+					if panel.Name != tool.RequestUserInput || panel.CallID != "acp:panel" || panel.SessionID != id || json.Unmarshal(panel.Args, &form) != nil || len(form.Steps) != 2 ||
+						form.Steps[0].Type != "single_select" || form.Steps[1].Type != "multi_select" || form.Steps[1].Options[0] != (agyFormOption{Value: "1", Title: "Circle"}) || form.Steps[1].CustomField != "q2_other" {
+						t.Fatalf("wrong panel: %+v %s", panel, panel.Args)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("native question did not open the panel")
+				}
+			}
+			if action == "answer" || action == "dismiss" || action == "stop" {
+				req, err := e.UserInputRequest(ctx, id, requestID)
+				if err != nil || req.Status != "waiting" || req.Deadline != nil {
+					t.Fatalf("cannot reopen pending question: %+v %v", req, err)
+				}
+				if _, err = e.Steer(ctx, SteerInput{SessionID: id, TurnID: out.TurnID, ClientMessageID: "ordinary", Text: "ordinary input"}); !errors.Is(err, acp.ErrSteerBlocked) {
+					t.Fatalf("unexpected ordinary steer during elicitation: %v", err)
+				}
+				switch action {
+				case "answer":
+					invalid := UserInputAction{Action: "answer", Text: "invalid", Parts: []store.ContentPart{{Type: store.ContentPartFormResult, Result: json.RawMessage(`{"q1":"Blue"}`)}}}
+					if _, err = e.ActOnUserInput(ctx, id, requestID, invalid); !errors.Is(err, ErrEmptyInput) {
+						t.Fatalf("invalid option accepted: %v", err)
+					}
+					reply, err := e.ActOnUserInput(ctx, id, requestID, answer)
+					if err != nil || reply.SubmitResult == nil || reply.TurnID != out.TurnID || reply.UserMessageID == "" || reply.Queued {
+						t.Fatalf("answer did not stay in the original turn: %+v %v", reply, err)
+					}
+				case "dismiss":
+					if _, err = e.ActOnUserInput(ctx, id, requestID, UserInputAction{Action: "dismiss"}); err != nil {
+						t.Fatal(err)
+					}
+				case "stop":
+					if err = e.Cancel(id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			e.Wait()
+			turn, err := ms.GetConversationTurn(ctx, id, out.TurnID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(rpcLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(string(raw), `"method":"session/prompt"`) != 1 {
+				t.Fatalf("unexpected follow-up prompt: %s", raw)
+			}
+			var final string
+			var order []store.ContentPartType
+			for _, msg := range turn.Messages {
+				if msg.Role == store.RoleAssistant {
+					final += msg.Text
+				}
+				for _, part := range msg.Parts {
+					if part.Type == store.ContentPartToolUse || part.Type == store.ContentPartToolResult || part.Type == store.ContentPartFormResult {
+						order = append(order, part.Type)
+					}
+				}
+			}
+			switch action {
+			case "answer":
+				want := `{"action":"accept","content":{"q1":"2","q2":["1","2"],"q2_other":"Triangle"}}`
+				if !strings.Contains(final, want) || !reflect.DeepEqual(order, []store.ContentPartType{store.ContentPartToolUse, store.ContentPartToolResult, store.ContentPartFormResult}) {
+					t.Fatalf("wrong answer or transcript order: %s %v", final, order)
+				}
+				retry, err := e.ActOnUserInput(ctx, id, requestID, answer)
+				if err != nil || retry.Request.Status != "answered" {
+					t.Fatalf("duplicate answer: %+v %v", retry, err)
+				}
+			case "dismiss":
+				if !strings.Contains(final, `{"action":"cancel"}`) {
+					t.Fatalf("dismissal: %s", final)
+				}
+				if _, err = e.ActOnUserInput(ctx, id, requestID, answer); !errors.Is(err, ErrTurnNotActive) {
+					t.Fatalf("closed question accepted a late answer: %v", err)
+				}
+			case "stop":
+				if turn.Status != store.TurnCancelled {
+					t.Fatalf("stop: %s", turn.Status)
+				}
+			case "display_error":
+				if !strings.Contains(final, "could not display") || strings.Contains(final, `"action":"accept"`) {
+					t.Fatalf("display failure: %s", final)
+				}
+			case "no_ui", "no_panel":
+				if !strings.Contains(final, "Choose a color") || len(shown) != 0 {
+					t.Fatalf("chat fallback: %s", final)
+				}
+			}
+		})
 	}
 }
 

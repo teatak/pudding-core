@@ -46,7 +46,6 @@ func TestApproveApprovalReturnsSessionWithoutPersistingDirectories(t *testing.T)
 		Models: []store.ProviderModel{{
 			ID:           "approval-model",
 			Capabilities: &store.ModelCaps{Tools: true},
-			Limits:       &store.ModelLimits{MaxToolLoops: 3},
 		}},
 	}); err != nil {
 		t.Fatal(err)

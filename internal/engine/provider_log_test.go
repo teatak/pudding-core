@@ -76,7 +76,7 @@ func TestConsumeStreamLogsTerminalWithoutChangingErrors(t *testing.T) {
 			var output bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&output, nil))
 			var parts turnPartAccumulator
-			finish, status, errText, _, _ := eng.consumeStream(context.Background(), sid, "turn", "mock", "model", 99, ch, &parts, logger)
+			finish, status, errText, _ := eng.consumeStream(context.Background(), sid, "turn", "mock", "model", 99, ch, &parts, logger)
 			if status != tc.status || errText != tc.errText {
 				t.Fatalf("result changed: %s %q", status, errText)
 			}

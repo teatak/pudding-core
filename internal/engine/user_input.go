@@ -15,19 +15,21 @@ import (
 // Waiting is turn-scoped and cancellable. Only canonical tool calls/results
 // survive a turn; this map is not a second history or persistent question store.
 type UserInputRequest struct {
-	ID        string          `json:"id"`
-	SessionID string          `json:"sessionID"`
-	TurnID    string          `json:"turnID"`
-	Title     string          `json:"title"`
-	Args      json.RawMessage `json:"args"`
-	Status    string          `json:"status"`
-	Deadline  *time.Time      `json:"deadline,omitempty"`
+	ID         string          `json:"id"`
+	SessionID  string          `json:"sessionID"`
+	TurnID     string          `json:"turnID"`
+	Title      string          `json:"title"`
+	Args       json.RawMessage `json:"args"`
+	Status     string          `json:"status"`
+	Deadline   *time.Time      `json:"deadline,omitempty"`
+	nativeForm bool
 }
 
 type pendingUserInput struct {
 	UserInputRequest
 	ctx  context.Context
 	wake chan struct{}
+	agy  *pendingAgyForm
 }
 
 type UserInputAction struct {
@@ -65,17 +67,7 @@ func (e *Engine) requestUserInput(ctx context.Context, call tool.Call) tool.Resu
 		deadline := time.Now().Add(time.Duration(seconds) * time.Second)
 		p.Status, p.Deadline = "waiting", &deadline
 	}
-	e.mu.Lock()
-	if e.inputRequests == nil {
-		e.inputRequests = make(map[string]*pendingUserInput)
-	}
-	e.inputRequests[call.SessionID+":"+p.ID] = p
-	e.mu.Unlock()
-	// The UI RPC only acknowledges display; human waiting is not subject to
-	// the ordinary tool RPC timeout and does not occupy a provider request.
-	uiCtx, cancel := context.WithTimeout(ctx, toolCallTimeout)
-	result := e.tools.Call(uiCtx, call)
-	cancel()
+	result := e.showUserInput(ctx, call, p)
 	if !result.Ok {
 		e.mu.Lock()
 		answered := p.Status == "answered"
@@ -108,6 +100,19 @@ func (e *Engine) requestUserInput(ctx context.Context, call tool.Call) tool.Resu
 	}
 }
 
+// The browser acknowledges opening the panel. Human input arrives separately.
+func (e *Engine) showUserInput(ctx context.Context, call tool.Call, p *pendingUserInput) tool.Result {
+	e.mu.Lock()
+	if e.inputRequests == nil {
+		e.inputRequests = make(map[string]*pendingUserInput)
+	}
+	e.inputRequests[call.SessionID+":"+p.ID] = p
+	e.mu.Unlock()
+	uiCtx, cancel := context.WithTimeout(ctx, toolCallTimeout)
+	defer cancel()
+	return e.tools.Call(uiCtx, call)
+}
+
 func settleUserInputWait(p *pendingUserInput, now time.Time) {
 	if p.Status != "waiting" {
 		return
@@ -126,7 +131,7 @@ func (e *Engine) UserInputRequest(ctx context.Context, sessionID, requestID stri
 	if p != nil {
 		settleUserInputWait(p, time.Now())
 		out := p.UserInputRequest
-		if p.Status == "waiting" || p.Status == "answered" {
+		if p.nativeForm || p.Status == "waiting" || p.Status == "answered" {
 			e.mu.Unlock()
 			return &out, nil
 		}
@@ -145,6 +150,11 @@ func (e *Engine) UserInputRequest(ctx context.Context, sessionID, requestID stri
 			answered = true
 		}
 		for _, part := range message.Parts {
+			if part.Type == store.ContentPartToolUse && part.Name == agyAskQuestion && message.TurnID+":"+part.CallID == requestID {
+				// An ended/restarted ACP request can no longer receive answers.
+				found = &UserInputRequest{ID: requestID, SessionID: sessionID, TurnID: message.TurnID, Args: json.RawMessage(`{}`), Status: "cancelled", nativeForm: true}
+				continue
+			}
 			if part.Type != store.ContentPartToolUse || part.Name != tool.RequestUserInput {
 				continue
 			}
@@ -228,6 +238,12 @@ func (e *Engine) ActOnUserInput(ctx context.Context, sessionID, requestID string
 	if p != nil {
 		settleUserInputWait(p, time.Now())
 		if p.Status == "waiting" {
+			if p.nativeForm && !IsDesktopRequest(ctx) {
+				if err := e.CheckLocalAgentConversation(ctx, sessionID); err != nil {
+					e.mu.Unlock()
+					return nil, err
+				}
+			}
 			// answer 已在上面分支返回，等待中的请求这里只可能是 dismiss。
 			p.Status, p.Deadline = "dismissed", nil
 			select {
@@ -255,7 +271,7 @@ func (e *Engine) ActOnUserInput(ctx context.Context, sessionID, requestID string
 func (e *Engine) answerUserInput(ctx context.Context, sessionID, requestID string, in UserInputAction) (*UserInputReply, error) {
 	// All answers are canonical user messages. Serialize the snapshot and route
 	// choice so concurrent retries cannot steer once, then submit again when the
-	// original turn ends. No answer body is retained in the waiting/tool state.
+	// original turn ends. Native forms complete their original ACP request.
 	e.inputAnswerMu.Lock()
 	defer e.inputAnswerMu.Unlock()
 	req, err := e.UserInputRequest(ctx, sessionID, requestID)
@@ -265,6 +281,9 @@ func (e *Engine) answerUserInput(ctx context.Context, sessionID, requestID strin
 	out := &UserInputReply{Request: *req}
 	if req.Status == "answered" {
 		return out, nil
+	}
+	if req.nativeForm {
+		return e.answerAgyInput(ctx, req, in)
 	}
 	// A synchronous answer uses the same steer path as a late answer. The turn
 	// loop persists the tool result before applying steers and sampling again.

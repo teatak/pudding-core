@@ -336,12 +336,7 @@ func compactInputTokens(req provider.Request, wireTokens int) int {
 
 func compactSummaryConfig(base provider.ModelConfig, output int) provider.ModelConfig {
 	cfg := base
-	limits := provider.ModelLimits{}
-	if base.Limits != nil {
-		limits = *base.Limits
-	}
-	limits.MaxOutputTokens = output
-	cfg.Limits = &limits
+	cfg.Limits = &provider.ModelLimits{MaxOutputTokens: output}
 	if base.ProviderOptions == nil {
 		return cfg
 	}

@@ -64,6 +64,7 @@ func main() {
 	}
 	var collaboration fixtureCollaboration
 	var pending any
+	var formSupported bool
 	failedToolOnCancel := false
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
@@ -73,13 +74,17 @@ func main() {
 			Method string
 			Params json.RawMessage
 			Result json.RawMessage
+			Error  json.RawMessage
 		}
 		if json.Unmarshal(scanner.Bytes(), &m) != nil {
 			os.Exit(2)
 		}
 		fmt.Fprintln(log, string(scanner.Bytes()))
 		var p struct {
-			SessionID  string `json:"sessionId"`
+			SessionID          string `json:"sessionId"`
+			ClientCapabilities struct {
+				Elicitation struct{ Form json.RawMessage }
+			}
 			ConfigID   string `json:"configId"`
 			Value      string
 			Prompt     []struct{ Type, Text string }
@@ -91,6 +96,7 @@ func main() {
 		_ = json.Unmarshal(m.Params, &p)
 		switch m.Method {
 		case "initialize":
+			formSupported = len(p.ClientCapabilities.Elicitation.Form) != 0
 			cap := map[string]any{"loadSession": true, "promptCapabilities": map[string]bool{"image": true, "embeddedContext": true}, "sessionCapabilities": map[string]any{"resume": map[string]any{}, "close": map[string]any{}}}
 			if _, err := os.Stat("load-only"); err == nil {
 				delete(cap["sessionCapabilities"].(map[string]any), "resume")
@@ -152,6 +158,18 @@ func main() {
 			}
 			reply(m.ID, map[string]any{"configOptions": configOptions()})
 		case "":
+			if m.ID == "native-question" && pending != nil {
+				result := m.Result
+				status := "completed"
+				if len(m.Error) > 0 {
+					status, result = "failed", m.Error
+				}
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "panel", "status": status, "rawOutput": result})
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Panel response: " + string(result)}})
+				reply(pending, map[string]string{"stopReason": "end_turn"})
+				pending = nil
+				continue
+			}
 			if pending != nil && len(m.Result) > 0 {
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": string(m.Result)}})
 				reply(pending, map[string]string{"stopReason": "end_turn"})
@@ -161,6 +179,35 @@ func main() {
 			text := ""
 			for _, part := range p.Prompt {
 				text += part.Text
+			}
+			if strings.HasSuffix(text, "ask-panel") {
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "panel", "name": "ask_question", "status": "pending", "rawInput": map[string]any{"questions": []map[string]string{{"question": "Choose a color"}, {"question": "Choose shapes"}}}})
+				if !formSupported {
+					notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Choose a color\nChoose shapes"}})
+					reply(m.ID, map[string]string{"stopReason": "end_turn"})
+					continue
+				}
+				pending = m.ID
+				// The schema and IDs match the single- and multi-choice form emitted by agy.
+				schema := json.RawMessage(`{"type":"object","properties":{"q1":{"type":"string","title":"Choose a color","oneOf":[{"const":"1","title":"Red"},{"const":"2","title":"Blue"}]},"q1_other":{"type":"string","title":"Other"},"q2":{"type":"array","title":"Choose shapes","items":{"anyOf":[{"const":"1","title":"Circle"},{"const":"2","title":"Square"}]}},"q2_other":{"type":"string","title":"Other"}}}`)
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "native-question", "method": "elicitation/create", "params": map[string]any{"sessionId": sessionID, "toolCallId": "panel", "mode": "form", "message": "Two questions", "requestedSchema": schema}})
+				continue
+			}
+			if strings.HasSuffix(text, "ask-colour") || strings.HasSuffix(text, "undelivered-question") {
+				question := "Which colour?"
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "colour", "name": "ask_question", "status": "in_progress",
+					"rawInput": map[string]any{"questions": []map[string]any{{"question": question, "options": []string{"Red", "Blue"}}}}})
+				if strings.HasSuffix(text, "ask-colour") {
+					notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": question + "\n[1] Red\n[2] Blue"}})
+				}
+				reply(m.ID, map[string]string{"stopReason": "end_turn"})
+				continue
+			}
+			if len(p.Prompt) == 1 && p.Prompt[0].Type == "text" && text == "1" {
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "colour", "name": "ask_question", "status": "completed"})
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Selected Red"}})
+				reply(m.ID, map[string]string{"stopReason": "end_turn"})
+				continue
 			}
 			if strings.HasSuffix(text, "inspect-approval-settings") {
 				data, _ := json.Marshal(map[string]any{"mode": mode, "args": os.Args[2:], "pid": os.Getpid(), "session": sessionID})

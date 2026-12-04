@@ -29,10 +29,13 @@ func (s *Server) actOnUserInput(c *cart.Context) error {
 	if in.Action != "dismiss" && in.Action != "answer" {
 		return badRequest(c, "invalid input action")
 	}
-	result, err := s.engine.ActOnUserInput(c.Request.Context(), sessionID, requestID, in)
+	result, err := s.engine.ActOnUserInput(engine.AllowRemoteConversation(c.Request.Context()), sessionID, requestID, in)
 	switch {
 	case errors.Is(err, engine.ErrEmptyInput):
 		return badRequest(c, "answer text and form parts are required")
+	case errors.Is(err, engine.ErrTurnNotActive):
+		c.JSON(http.StatusConflict, map[string]string{"error": "turn_not_active"})
+		return nil
 	case errors.Is(err, engine.ErrNoModel):
 		c.JSON(http.StatusBadRequest, map[string]string{"error": "no_model"})
 		return nil

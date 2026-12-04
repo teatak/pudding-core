@@ -29,12 +29,12 @@ func TestCleanModelsGroupsStableFamilies(t *testing.T) {
 		}},
 		{"clean and deduplicate without losing metadata", []store.ProviderModel{
 			{ID: " glm-pro ", DisplayName: " Pro ", ContextWindow: 64000, Unavailable: true, CostMultiplier: float64Ptr(0.2),
-				Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 5},
+				Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxOutputTokens: 8192},
 				ProviderOptions: &store.ProviderOptions{OpenAI: map[string]any{"temperature": 0.7}}},
 			{ID: "gpt-custom"}, {ID: "glm-flash"}, {ID: "glm-pro", DisplayName: "Duplicate"}, {ID: " "},
 		}, []store.ProviderModel{
 			{ID: "glm-pro", DisplayName: "Pro", ContextWindow: 64000, Unavailable: true, CostMultiplier: float64Ptr(0.2),
-				Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 5},
+				Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxOutputTokens: 8192},
 				ProviderOptions: &store.ProviderOptions{OpenAI: map[string]any{"temperature": 0.7}}},
 			{ID: "glm-flash"}, {ID: "gpt-custom"},
 		}},

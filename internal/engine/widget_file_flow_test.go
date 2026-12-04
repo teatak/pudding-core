@@ -80,7 +80,7 @@ func TestCodeSessionWidgetPatchRunsThroughEngineApproval(t *testing.T) {
 		WithTools(tool.NewBuiltinRunner(tool.WithHomeDir(home), tool.WithStudioItems(ms))),
 		WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}),
 	)
-	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "widget-patch", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "widget-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 4}}}}); err != nil {
+	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "widget-patch", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "widget-model", Capabilities: &store.ModelCaps{Tools: true}}}}); err != nil {
 		t.Fatal(err)
 	}
 	sub, unsub := hub.Subscribe(sessionID)

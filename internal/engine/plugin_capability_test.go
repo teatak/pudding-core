@@ -41,7 +41,7 @@ func TestPluginLoadResumesAfterCapabilityApproval(t *testing.T) {
 			if err := st.CreateSession(ctx, &store.Session{ID: sid, Title: "Plugin approval", Provider: "app-load", Model: "app-model"}); err != nil {
 				t.Fatal(err)
 			}
-			if err := st.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "app-load", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "app-model", Capabilities: &store.ModelCaps{Tools: true}, Limits: &store.ModelLimits{MaxToolLoops: 4}}}}); err != nil {
+			if err := st.PutProviderProfile(ctx, &store.ProviderProfile{DisplayName: "app-load", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "app-model", Capabilities: &store.ModelCaps{Tools: true}}}}); err != nil {
 				t.Fatal(err)
 			}
 			sub, unsub := hub.Subscribe(sid)
