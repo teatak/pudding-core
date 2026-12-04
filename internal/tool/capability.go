@@ -8,7 +8,7 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
-const RequestCapability = "request_capability"
+const RequestCapability = "builtin_request_capability"
 
 type CapabilityRequest struct {
 	TargetMode       store.AgentMode `json:"targetMode"`

@@ -535,7 +535,7 @@ func CommandBoundaryFailure(call Call, risk ToolRisk) (Result, bool) {
 		payload := map[string]any{
 			"ok":          false,
 			"reason":      "additional_project_access_required",
-			"detail":      "command references paths outside the authorized project directories; request those directories with request_capability and retry inside the sandbox",
+			"detail":      "command references paths outside the authorized project directories; request those directories with " + RequestCapability + " and retry inside the sandbox",
 			"execution":   string(CommandExecutionSandbox),
 			"paths":       risk.requiredProjectPaths,
 			"projectDirs": commandProjectDirSuggestions(risk.requiredProjectPaths),

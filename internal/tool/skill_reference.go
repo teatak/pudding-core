@@ -36,12 +36,12 @@ var (
 // IsPluginLoad reports a plugin load result, including one stored under its earlier name.
 func IsPluginLoad(name string) bool { return name == PluginLoad || name == legacyPluginLoad }
 
-// CurrentToolName reads a tool call stored before plugins and widgets were
-// renamed under the name the same tool has now, so a model request keeps the
-// call instead of dropping it as unavailable.
+// CurrentToolName maps a stored tool name to its current name for history replay.
 func CurrentToolName(name string) string {
 	name = NormalizeStudioTool(NormalizeCollaborationTool(name))
 	switch {
+	case name == "request_capability":
+		return RequestCapability
 	case name == legacyPluginLoad:
 		return PluginLoad
 	case name == "builtin_app_unload":

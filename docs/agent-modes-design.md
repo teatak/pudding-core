@@ -41,7 +41,7 @@ Browser 是不可拆分的能力包。以下工具必须全部属于 Work:
 
 ### 3.1 Chat
 
-- `request_capability`
+- `builtin_request_capability`
 - `builtin_time_get_current`
 - `builtin_history_search`
 - `builtin_history_get_message`
@@ -77,7 +77,7 @@ Browser 是不可拆分的能力包。以下工具必须全部属于 Work:
 
 ## 4. 能力提升
 
-`request_capability.targetMode` 只接受:
+`builtin_request_capability.targetMode` 只接受:
 
 ```text
 work | code

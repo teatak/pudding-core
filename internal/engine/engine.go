@@ -3169,7 +3169,7 @@ func toolNotAllowedResult(call tool.Call, mode store.AgentMode) tool.Result {
 		"reason":      "capability_required",
 		"currentMode": store.NormalizeAgentMode(mode),
 		"tool":        call.Name,
-		"message":     "tool is not available in the current capability; call request_capability first",
+		"message":     "tool is not available in the current capability; call " + tool.RequestCapability + " first",
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {

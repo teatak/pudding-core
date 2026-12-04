@@ -10,4 +10,4 @@ Available capability:
 Limits:
 
 - Work capability does not grant access to local project directories, project files, CLI commands, tests, or Git.
-- When local project operations are needed, call `request_capability` with target mode `code`.
+- When local project operations are needed, call `builtin_request_capability` with target mode `code`.

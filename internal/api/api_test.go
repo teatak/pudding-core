@@ -2278,7 +2278,7 @@ func TestBuiltinToolsAPI(t *testing.T) {
 	if len(tools) < 12 {
 		t.Fatalf("unexpected builtin tools: %+v", got)
 	}
-	if tools[0]["id"] != tool.RequestCapability {
+	if tools[0]["id"] != "builtin_request_capability" {
 		t.Fatalf("unexpected builtin tool id: %+v", tools[0])
 	}
 	if tools[0]["description"] == "" || tools[0]["inputSchema"] == nil {
@@ -2307,6 +2307,8 @@ func TestBuiltinToolsAPI(t *testing.T) {
 			t.Fatalf("App-owned tool must not appear in settings: %+v", item)
 		}
 		switch id {
+		case "request_capability":
+			t.Fatalf("retired capability tool must not appear in settings: %+v", item)
 		case tool.CommandRun:
 			commandRun = item
 		case tool.CommandSession:
@@ -2421,6 +2423,26 @@ func TestAuthRequired(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("want 401, got %d", resp.StatusCode)
+	}
+}
+
+func TestCORSVariesByOriginForPreviewAndDownload(t *testing.T) {
+	handler := withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, origin := range []string{"", "http://127.0.0.1:5174"} {
+		req := httptest.NewRequest(http.MethodGet, "/poster.png", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if got := resp.Header().Get("Vary"); got != "Origin" {
+			t.Errorf("Origin %q: Vary = %q, want Origin", origin, got)
+		}
+		if got := resp.Header().Get("Access-Control-Allow-Origin"); got != origin {
+			t.Errorf("Origin %q: Access-Control-Allow-Origin = %q", origin, got)
+		}
 	}
 }
 

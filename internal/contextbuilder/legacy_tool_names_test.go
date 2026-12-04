@@ -146,6 +146,7 @@ func TestRenamedToolNamesAcrossProviderContinuations(t *testing.T) {
 		{provider.ContinuationGoogle, `[{"text":%q}]`, `[{"text":"native-call"},{"functionCall":{"id":"subsession-call","name":%q,"args":{"prompt":"task-prompt"}}}]`, google.RequestInput},
 	} {
 		for _, pair := range [][2]string{
+			{"request_capability", "builtin_request_capability"},
 			{"builtin_subtask_dispatch", "builtin_subagent_dispatch"},
 			{"builtin_collaboration_dispatch", "builtin_subagent_dispatch"},
 			{"builtin_subsession_dispatch", "builtin_subagent_dispatch"},
@@ -197,7 +198,7 @@ func TestRenamedToolNamesAcrossProviderContinuations(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, retired := range []string{"builtin_subsession_dispatch", "builtin_subtask_dispatch", "builtin_collaboration_dispatch", "builtin_doc_create", "builtin_doc_read", "builtin_doc_edit", "builtin_note_create", "builtin_note_read", "builtin_note_edit"} {
+				for _, retired := range []string{`"request_capability"`, "builtin_subsession_dispatch", "builtin_subtask_dispatch", "builtin_collaboration_dispatch", "builtin_doc_create", "builtin_doc_read", "builtin_doc_edit", "builtin_note_create", "builtin_note_read", "builtin_note_edit"} {
 					if strings.Contains(string(wire), retired) {
 						t.Fatalf("retired tool name survived native replay: %s", wire)
 					}

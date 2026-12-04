@@ -402,7 +402,7 @@ func toolGroup(name string) string {
 		return "command"
 	case name == tool.PluginLoad, name == tool.PluginUnload:
 		return "plugin"
-	case name == tool.RequestCapability, strings.HasPrefix(name, "builtin_project_"):
+	case tool.CurrentToolName(name) == tool.RequestCapability, strings.HasPrefix(name, "builtin_project_"):
 		return "project"
 	case strings.HasPrefix(name, "builtin_code_"):
 		return "code"

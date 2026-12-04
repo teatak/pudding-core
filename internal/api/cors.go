@@ -9,10 +9,11 @@ import (
 
 func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A cached image preview without Origin must be distinct from a later CORS download.
+		w.Header().Add("Vary", "Origin")
 		origin := r.Header.Get("Origin")
 		allowed := origin != "" && isAllowedCORSOrigin(origin)
 		if allowed {
-			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Pudding-Runtime-ID")

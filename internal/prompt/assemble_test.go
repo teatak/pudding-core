@@ -376,7 +376,7 @@ func TestAssembleModeLayersAndAllModesShowPlugins(t *testing.T) {
 	}
 	if !strings.Contains(code.SystemInstruction, "Code already includes Work") ||
 		!strings.Contains(code.SystemInstruction, "load the plugin directly without requesting another capability") ||
-		!strings.Contains(code.SystemInstruction, `request_capability(targetMode="work")`) {
+		!strings.Contains(code.SystemInstruction, `builtin_request_capability(targetMode="work")`) {
 		t.Fatalf("code prompt missing inherited Work capability guidance:\n%s", code.SystemInstruction)
 	}
 	if strings.Contains(code.SystemInstruction, `builtin_plugin_load(plugin_id="terminal")`) {

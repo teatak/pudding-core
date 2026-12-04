@@ -1073,7 +1073,7 @@ func projectPathErrorPayload(err error) map[string]any {
 	case "path_not_authorized":
 		hint = "The path is outside authorized project directories. Request access only if this is the intended target."
 	case "project_dirs_required":
-		hint = "No project directories are authorized. Use request_capability with targetMode=code and projectDirs, then ask the user to approve it for this turn if temporary access is enough."
+		hint = "No project directories are authorized. Use " + RequestCapability + " with targetMode=code and projectDirs, then ask the user to approve it for this turn if temporary access is enough."
 	case "absolute_path_required":
 		hint = "Select one authorized project root and pass an absolute path or cwd. file_list with scope=project and path=. lists the roots."
 	case "path_not_found":
