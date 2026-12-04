@@ -401,6 +401,7 @@ type SteerResult struct {
 
 type SessionUsageInfo struct {
 	SessionID                       string    `json:"sessionID"`
+	ContextSource                   string    `json:"contextSource"`
 	ContextWindow                   int       `json:"contextWindow"`
 	ContextEstimatedTokens          int       `json:"contextEstimatedTokens"`
 	ContextRawEstimatedTokens       int       `json:"contextRawEstimatedTokens"`
@@ -412,6 +413,7 @@ type SessionUsageInfo struct {
 	ToolsSchemaEstimatedTokens      int       `json:"toolsSchemaEstimatedTokens"`
 	AutoCompactThresholdTokens      int       `json:"autoCompactThresholdTokens"`
 	RequestCount                    int       `json:"requestCount"`
+	LastUsageScope                  string    `json:"lastUsageScope,omitempty"`
 	LastPromptTokens                int       `json:"lastPromptTokens"`
 	LastInputUncachedTokens         int       `json:"lastInputUncachedTokens"`
 	LastInputCachedTokens           int       `json:"lastInputCachedTokens"`
@@ -701,19 +703,34 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 			threshold = compactTrigger(resolved.config, percent)
 		}
 	}
+	out := recordedSessionUsage(stat)
+	out.ContextSource = "estimate"
+	out.ContextWindow = contextWindow
+	out.ContextEstimatedTokens = contextEstimatedTokens
+	out.ContextRawEstimatedTokens = estimate.Total()
+	out.InputCalibrationFactor = calibrationFactor
+	out.InputCalibrationSamples = boolInt(calibrationApplied)
+	out.MessageEstimatedTokens = messageEstimatedTokens
+	out.PromptOverheadEstimatedTokens = systemPromptEstimatedTokens + toolsSchemaEstimatedTokens
+	out.SystemPromptEstimatedTokens = systemPromptEstimatedTokens
+	out.ToolsSchemaEstimatedTokens = toolsSchemaEstimatedTokens
+	out.AutoCompactThresholdTokens = threshold
+	return out, nil
+}
+
+func recordedSessionUsage(stat *store.SessionUsageStat) *SessionUsageInfo {
+	// The latest usage can come from a different provider than the selected model.
+	scope := "request"
+	switch stat.LastProvider {
+	case acp.Provider:
+		scope = "turn"
+	case "":
+		scope = ""
+	}
 	return &SessionUsageInfo{
-		SessionID:                       sessionID,
-		ContextWindow:                   contextWindow,
-		ContextEstimatedTokens:          contextEstimatedTokens,
-		ContextRawEstimatedTokens:       estimate.Total(),
-		InputCalibrationFactor:          calibrationFactor,
-		InputCalibrationSamples:         boolInt(calibrationApplied),
-		MessageEstimatedTokens:          messageEstimatedTokens,
-		PromptOverheadEstimatedTokens:   systemPromptEstimatedTokens + toolsSchemaEstimatedTokens,
-		SystemPromptEstimatedTokens:     systemPromptEstimatedTokens,
-		ToolsSchemaEstimatedTokens:      toolsSchemaEstimatedTokens,
-		AutoCompactThresholdTokens:      threshold,
+		SessionID:                       stat.SessionID,
 		RequestCount:                    stat.RequestCount,
+		LastUsageScope:                  scope,
 		LastPromptTokens:                stat.LastInputTokens(),
 		LastInputUncachedTokens:         stat.LastInputUncachedTokens,
 		LastInputCachedTokens:           stat.LastInputCachedTokens,
@@ -730,7 +747,7 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 		CumulativeOutputTokens:          stat.CumulativeOutputTokens(),
 		CumulativeTotalTokens:           stat.CumulativeTotalTokens(),
 		UpdatedAt:                       stat.UpdatedAt,
-	}, nil
+	}
 }
 
 func calibratedTokenEstimate(raw int, factor float64) int {

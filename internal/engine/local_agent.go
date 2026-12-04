@@ -1003,8 +1003,8 @@ func (e *Engine) localUsage(ctx context.Context, id, providerName, accountID str
 	if err != nil {
 		return nil, err
 	}
-	out := &SessionUsageInfo{SessionID: id, RequestCount: stat.RequestCount,
-		LastPromptTokens: stat.LastInputTokens(), LastInputUncachedTokens: stat.LastInputUncachedTokens, LastInputCachedTokens: stat.LastInputCachedTokens, LastCacheCreationTokens: stat.LastCacheCreationTokens, LastOutputContentTokens: stat.LastOutputContentTokens, LastOutputReasoningTokens: stat.LastOutputReasoningTokens, LastOutputTokens: stat.LastOutputTokens(), CumulativeInputUncachedTokens: stat.CumulativeInputUncachedTokens, CumulativeInputCachedTokens: stat.CumulativeInputCachedTokens, CumulativeCacheCreationTokens: stat.CumulativeCacheCreationTokens, CumulativeOutputContentTokens: stat.CumulativeOutputContentTokens, CumulativeOutputReasoningTokens: stat.CumulativeOutputReasoningTokens, CumulativeInputTokens: stat.CumulativeInputTokens(), CumulativeOutputTokens: stat.CumulativeOutputTokens(), CumulativeTotalTokens: stat.CumulativeTotalTokens(), UpdatedAt: stat.UpdatedAt}
+	out := recordedSessionUsage(stat)
+	out.ContextSource = "agent"
 	state, err := e.store.GetLocalAgentState(ctx, id, providerName, accountID)
 	if errors.Is(err, store.ErrNotFound) {
 		return out, nil

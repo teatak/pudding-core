@@ -17,8 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/browser"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/home"
@@ -536,6 +538,31 @@ func TestRecordUsageCalibratesFromMatchingSessionRequest(t *testing.T) {
 	}
 	if otherUsage.InputCalibrationSamples != 0 || otherUsage.InputCalibrationFactor != 1 {
 		t.Fatalf("calibration leaked into another session: %+v", otherUsage)
+	}
+}
+
+func TestSessionUsageAfterProviderSwitch(t *testing.T) {
+	ctx := context.Background()
+	eng, db, _, sid := newTestEngine(t)
+	for _, tc := range []struct {
+		lastProvider, selectedProvider, model, contextSource, lastScope string
+	}{
+		{acp.Provider, "mock", "mock-model", "estimate", "turn"},
+		{codexaccount.Provider, acp.Provider, "flash", "agent", "request"},
+	} {
+		if _, err := db.RecordSessionUsage(ctx, sid, store.UsageRecordInput{Provider: tc.lastProvider, InputCachedTokens: 200}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{Provider: &tc.selectedProvider, Model: &tc.model}); err != nil {
+			t.Fatal(err)
+		}
+		usage, err := eng.SessionUsage(ctx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if usage.ContextSource != tc.contextSource || usage.LastUsageScope != tc.lastScope || usage.LastPromptTokens != 200 {
+			t.Fatalf("after switching from %s to %s: %+v", tc.lastProvider, tc.selectedProvider, usage)
+		}
 	}
 }
 

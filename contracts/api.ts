@@ -885,6 +885,7 @@ export const listPendingApprovalsResponse = z.object({ approvals: z.array(pendin
 
 export const sessionUsage = z.object({
   sessionID: z.string(),
+  contextSource: z.enum(["estimate", "agent"]).optional(),
   contextWindow: z.number(),
   contextEstimatedTokens: z.number(),
   contextRawEstimatedTokens: z.number(),
@@ -896,6 +897,7 @@ export const sessionUsage = z.object({
   toolsSchemaEstimatedTokens: z.number(),
   autoCompactThresholdTokens: z.number(),
   requestCount: z.number(),
+  lastUsageScope: z.enum(["request", "turn"]).optional(),
   lastPromptTokens: z.number(),
   lastInputUncachedTokens: z.number(),
   lastInputCachedTokens: z.number(),

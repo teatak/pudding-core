@@ -3856,6 +3856,9 @@ func TestGetSessionUsage(t *testing.T) {
 	if got.SessionID != sess.ID || got.RequestCount != 1 || got.LastPromptTokens != 60 || got.LastOutputTokens != 90 || got.CumulativeTotalTokens != 150 {
 		t.Fatalf("unexpected session usage: %+v", got)
 	}
+	if got.ContextSource != "estimate" || got.LastUsageScope != "request" {
+		t.Fatalf("unexpected usage sources: %+v", got)
+	}
 	if got.InputCalibrationSamples != 1 || got.InputCalibrationFactor != 0.6 || got.ContextEstimatedTokens >= got.ContextRawEstimatedTokens {
 		t.Fatalf("unexpected calibrated estimate: %+v", got)
 	}
