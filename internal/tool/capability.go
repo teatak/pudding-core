@@ -10,6 +10,11 @@ import (
 
 const RequestCapability = "builtin_request_capability"
 
+// IsRequestCapability accepts the current name and the name cached by older clients.
+func IsRequestCapability(name string) bool {
+	return name == RequestCapability || name == "request_capability"
+}
+
 type CapabilityRequest struct {
 	TargetMode       store.AgentMode `json:"targetMode"`
 	Reason           string          `json:"reason"`

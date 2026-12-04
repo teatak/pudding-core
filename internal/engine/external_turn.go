@@ -215,7 +215,7 @@ func (e *Engine) executeSessionTool(ctx context.Context, sid string, active *act
 		reply.PluginID = reply.Result.EndpointPluginID
 	}
 	reply.Mode = mode
-	reply.RefreshProjectRules = mode == store.ModeCode && (isCodeTool || mode != previousMode || (req.name == tool.RequestCapability && reply.Result.Ok))
+	reply.RefreshProjectRules = mode == store.ModeCode && (isCodeTool || mode != previousMode || (tool.IsRequestCapability(req.name) && reply.Result.Ok))
 	if ref, ok := tool.ReferencedSkill(reply.Result.Name, reply.Result.Ok, reply.Result.Content); ok {
 		state.skillRefs[ref.Key()] = ref
 	}

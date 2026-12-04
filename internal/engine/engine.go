@@ -2411,10 +2411,11 @@ func (e *Engine) executePendingTools(ctx context.Context, sessionID, turnID stri
 func (e *Engine) dispatchToolCall(ctx context.Context, sessionID, turnID string, mode store.AgentMode, allowedTools []provider.ToolDef, call tool.Call) (result tool.Result, nextMode store.AgentMode, contextChanged bool) {
 	nextMode = mode
 	// Preserve the stored call/result identity while authorizing and executing
-	// legacy content calls against the canonical tool definition.
+	// legacy calls against the canonical tool definition.
 	storedName := call.Name
 	call.Name = tool.NormalizeLegacyContentTool(call.Name)
-	if call.Name == tool.RequestCapability {
+	if tool.IsRequestCapability(call.Name) {
+		call.Name = tool.RequestCapability
 		var requestedMode store.AgentMode
 		var changed bool
 		result, requestedMode, changed = e.requestCapabilityApproval(ctx, sessionID, turnID, call, nextMode)

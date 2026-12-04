@@ -1293,6 +1293,29 @@ func TestExternalMCPProjectInstructionsDeferredUntilCodeTool(t *testing.T) {
 	if rules, _ := codeCall["projectInstructions"].(string); !strings.Contains(rules, projectRule) {
 		t.Fatalf("code tool call must deliver projectInstructions, got %v", codeCall)
 	}
+
+	extraRoot := t.TempDir()
+	const extraRule = "Keep reports in the newly authorized directory."
+	if err := os.WriteFile(filepath.Join(extraRoot, "AGENTS.md"), []byte(extraRule), 0600); err != nil {
+		t.Fatal(err)
+	}
+	approved := approveExternalMCPTurnForTest(t, fixture, sessionID)
+	cachedToolCall := post("/agent-mcp/call", credential, map[string]any{
+		"turnID": turnID,
+		"tool":   "request_capability",
+		"arguments": map[string]any{
+			"targetMode": "code", "reason": "Open another project folder", "projectDirs": []string{extraRoot},
+		},
+	}, 200)
+	if cachedToolCall["isError"] == true {
+		t.Fatalf("request with cached capability name failed: %v", cachedToolCall)
+	}
+	if err := <-approved; err != nil {
+		t.Fatal(err)
+	}
+	if rules, _ := cachedToolCall["projectInstructions"].(string); !strings.Contains(rules, extraRule) {
+		t.Fatalf("approved directory must deliver its project instructions, got %v", cachedToolCall)
+	}
 }
 
 func TestExternalMCPTurnRecoveryConflictHints(t *testing.T) {

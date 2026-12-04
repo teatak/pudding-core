@@ -40,7 +40,7 @@ func IsPluginLoad(name string) bool { return name == PluginLoad || name == legac
 func CurrentToolName(name string) string {
 	name = NormalizeStudioTool(NormalizeCollaborationTool(name))
 	switch {
-	case name == "request_capability":
+	case IsRequestCapability(name):
 		return RequestCapability
 	case name == legacyPluginLoad:
 		return PluginLoad
