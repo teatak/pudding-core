@@ -3840,7 +3840,12 @@ func TestGetSessionUsage(t *testing.T) {
 	srv, st := newTestServer(t)
 	sess := decodeJSON[store.Session](t, req(t, http.MethodPost, srv.URL+"/sessions",
 		map[string]string{"title": "x", "provider": "mock", "model": "m1"}))
-	if _, err := st.RecordSessionUsage(context.Background(), sess.ID, store.UsageRecordInput{
+	ctx := context.Background()
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: sess.ID, TurnID: "usage-turn", UserMessageID: "usage-message", ClientMessageID: "usage-send", UserText: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSessionUsage(ctx, sess.ID, store.UsageRecordInput{
+		TurnID:                "usage-turn",
 		Provider:              "mock",
 		Model:                 "m1",
 		EstimatedInputTokens:  100,
@@ -3852,12 +3857,19 @@ func TestGetSessionUsage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "usage-turn", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
 	got := decodeJSON[engine.SessionUsageInfo](t, req(t, http.MethodGet, srv.URL+"/sessions/"+sess.ID+"/usage", nil))
 	if got.SessionID != sess.ID || got.RequestCount != 1 || got.LastPromptTokens != 60 || got.LastOutputTokens != 90 || got.CumulativeTotalTokens != 150 {
 		t.Fatalf("unexpected session usage: %+v", got)
 	}
 	if got.ContextSource != "estimate" || got.LastUsageScope != "request" {
 		t.Fatalf("unexpected usage sources: %+v", got)
+	}
+	want := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 20, CacheCreationTokens: 30, OutputContentTokens: 40, OutputReasoningTokens: 50}
+	if got.LastTurnUsage == nil || *got.LastTurnUsage != want {
+		t.Fatalf("unexpected turn total: %+v", got.LastTurnUsage)
 	}
 	if got.InputCalibrationSamples != 1 || got.InputCalibrationFactor != 0.6 || got.ContextEstimatedTokens >= got.ContextRawEstimatedTokens {
 		t.Fatalf("unexpected calibrated estimate: %+v", got)

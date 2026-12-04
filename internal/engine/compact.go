@@ -207,7 +207,7 @@ func (e *Engine) compact(ctx context.Context, in CompactInput, resolved *resolve
 		progress.Phase = "finished"
 		defer e.hub.Publish(progress)
 	}
-	summary, err := e.summarizeCompactHistory(ctx, sessionID, resolved, client, effective, cold, strings.TrimSpace(in.Hint), summaryTokens, tool.HasDefinition(defs, tool.HistoryGetMessage))
+	summary, err := e.summarizeCompactHistory(ctx, sessionID, runningTurnID, resolved, client, effective, cold, strings.TrimSpace(in.Hint), summaryTokens, tool.HasDefinition(defs, tool.HistoryGetMessage))
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +393,7 @@ func messageInputTurnCount(msgs []*store.Message) int {
 	return len(seen)
 }
 
-func (e *Engine) generateCompactSummary(ctx context.Context, sessionID string, resolved *resolvedModel, client provider.Client, req provider.Request) (_ string, resultErr error) {
+func (e *Engine) generateCompactSummary(ctx context.Context, sessionID, turnID string, resolved *resolvedModel, client provider.Client, req provider.Request) (_ string, resultErr error) {
 	estimate, err := contextbuilder.EstimateRequest(req, resolved.protocol)
 	if err != nil {
 		return "", err
@@ -426,9 +426,10 @@ func (e *Engine) generateCompactSummary(ctx context.Context, sessionID string, r
 	}()
 	var out strings.Builder
 	var usage provider.UsageInfo
+	var usageTurnID string
 	defer func() {
 		// Normal requests calibrate against the unadjusted wire estimate.
-		e.recordUsage(context.Background(), sessionID, resolved.providerName, resolved.model, estimate.Total(), usage, 1)
+		e.recordUsage(context.Background(), sessionID, usageTurnID, resolved.providerName, resolved.model, estimate.Total(), usage, 1)
 	}()
 	for {
 		select {
@@ -439,6 +440,7 @@ func (e *Engine) generateCompactSummary(ctx context.Context, sessionID string, r
 				return "", errors.New("provider stream ended without terminal chunk")
 			}
 			if chunk.Usage != nil {
+				usageTurnID = turnID
 				mergeUsageInfo(&usage, *chunk.Usage)
 			}
 			if chunk.Err != nil {

@@ -898,6 +898,13 @@ export const sessionUsage = z.object({
   autoCompactThresholdTokens: z.number(),
   requestCount: z.number(),
   lastUsageScope: z.enum(["request", "turn"]).optional(),
+  lastTurnUsage: z.object({
+    inputUncachedTokens: z.number(),
+    inputCachedTokens: z.number(),
+    cacheCreationTokens: z.number(),
+    outputContentTokens: z.number(),
+    outputReasoningTokens: z.number(),
+  }).nullable().optional(),
   lastPromptTokens: z.number(),
   lastInputUncachedTokens: z.number(),
   lastInputCachedTokens: z.number(),

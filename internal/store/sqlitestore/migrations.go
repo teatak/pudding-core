@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 72
+	currentSchemaVersion       = 73
 )
 
 var (
@@ -35,6 +35,21 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 var schemaMigrations = map[int]schemaMigration{
+	73: func(tx *sql.Tx) error {
+		// ACP already reported a whole turn. Preserve its last known total
+		// when the recorded timestamp falls inside that native-provider turn.
+		_, err := tx.Exec(store.TurnUsageSchema + `
+			INSERT INTO turn_usage(turn_id,input_uncached_tokens,input_cached_tokens,cache_creation_tokens,output_content_tokens,output_reasoning_tokens)
+			SELECT t.id,s.last_input_uncached_tokens,s.last_input_cached_tokens,s.last_cache_creation_tokens,
+				s.last_output_content_tokens,s.last_output_reasoning_tokens
+			FROM session_usage s JOIN turns t ON t.id=(
+				SELECT min(id) FROM turns WHERE session_id=s.session_id AND provider=s.last_provider
+					AND created_at<=s.updated_at AND updated_at>=s.updated_at
+				HAVING count(*)=1)
+			WHERE s.last_provider='local_agent:antigravity'
+			ON CONFLICT(turn_id) DO NOTHING;`)
+		return err
+	},
 	72: func(tx *sql.Tx) error {
 		return addTableColumnIfMissing(tx, "sessions", "pending_title_turn_id", "TEXT NOT NULL DEFAULT ''")
 	},
@@ -698,6 +713,11 @@ func prepareSchemaWithHome(db *sql.DB, path, sourceHome string) error {
 					return err
 				}
 				version = currentSchemaVersion
+			} else if err := validateUnifiedSessionSchema(db, schemaV72Contract); err == nil {
+				if err := setSchemaVersion(db, 72); err != nil {
+					return err
+				}
+				version = 72
 			} else if err := validateUnifiedSessionSchema(db, schemaV70Contract); err == nil {
 				if err := setSchemaVersion(db, 70); err != nil {
 					return err
@@ -1141,9 +1161,18 @@ var schemaV70Contract = func() schemaContract {
 	return out
 }()
 
-var currentSchemaContract = func() schemaContract {
+var schemaV72Contract = func() schemaContract {
 	out := extendSchemaContract(schemaV70Contract, map[string][]string{"agy_conversations": {"agent_session_id", "session_id", "cleanup_after"}}, "idx_agy_conversations_owner")
+	out.tables["sessions"] = append(out.tables["sessions"], "pending_title_turn_id")
 	out.forbiddenTables = schemaV70Contract.forbiddenTables
+	return out
+}()
+
+var currentSchemaContract = func() schemaContract {
+	out := extendSchemaContract(schemaV72Contract, map[string][]string{
+		"turn_usage": {"turn_id", "input_uncached_tokens", "input_cached_tokens", "cache_creation_tokens", "output_content_tokens", "output_reasoning_tokens"},
+	})
+	out.forbiddenTables = schemaV72Contract.forbiddenTables
 	return out
 }()
 

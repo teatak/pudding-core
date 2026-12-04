@@ -19,7 +19,7 @@ const compactMinOutputTokens = 64
 // compaction exceeds the model window, fall back to rolling batches at
 // message/turn boundaries without truncating individual messages or splitting
 // single oversized items.
-func (e *Engine) summarizeCompactHistory(ctx context.Context, sessionID string, resolved *resolvedModel, client provider.Client, effective, source []*store.Message, hint string, target int, canReadHistory bool) (string, error) {
+func (e *Engine) summarizeCompactHistory(ctx context.Context, sessionID, turnID string, resolved *resolvedModel, client provider.Client, effective, source []*store.Message, hint string, target int, canReadHistory bool) (string, error) {
 	coldTurns := compactColdTurns(effective, canReadHistory)
 	history, err := compactHistoryText(effective, source, coldTurns)
 	if err != nil {
@@ -27,12 +27,12 @@ func (e *Engine) summarizeCompactHistory(ctx context.Context, sessionID string, 
 	}
 	req, err := compactSummaryRequest(resolved, history, hint, target)
 	if err == nil {
-		return e.generateCompactSummary(ctx, sessionID, resolved, client, req)
+		return e.generateCompactSummary(ctx, sessionID, turnID, resolved, client, req)
 	}
 	if !errors.Is(err, ErrContextBudget) {
 		return "", err
 	}
-	return e.summarizeCompactBatches(ctx, sessionID, resolved, client, effective, source, hint, target, coldTurns, err)
+	return e.summarizeCompactBatches(ctx, sessionID, turnID, resolved, client, effective, source, hint, target, coldTurns, err)
 }
 
 func compactColdTurns(effective []*store.Message, canReadHistory bool) map[string]bool {
@@ -68,7 +68,7 @@ func compactHistoryText(effective, source []*store.Message, coldTurns map[string
 
 func (e *Engine) summarizeCompactBatches(
 	ctx context.Context,
-	sessionID string,
+	sessionID, turnID string,
 	resolved *resolvedModel,
 	client provider.Client,
 	effective, source []*store.Message,
@@ -148,7 +148,7 @@ func (e *Engine) summarizeCompactBatches(
 		if err != nil {
 			return "", err
 		}
-		return e.generateCompactSummary(ctx, sessionID, resolved, client, req)
+		return e.generateCompactSummary(ctx, sessionID, turnID, resolved, client, req)
 	}
 	remaining := nonEmptySource
 	rolling := ""
@@ -159,7 +159,7 @@ func (e *Engine) summarizeCompactBatches(
 		}
 		full := rollingBatchHistory(rolling, remaining, effective, sourceIDs, hasRetain, coldTurns)
 		if req, ok := fitRequest(full, target, compactMinOutputTokens); ok {
-			return e.generateCompactSummary(ctx, sessionID, resolved, client, req)
+			return e.generateCompactSummary(ctx, sessionID, turnID, resolved, client, req)
 		}
 		if len(remaining) == 0 {
 			return generate(rolling, target) // Retained messages already survive verbatim.

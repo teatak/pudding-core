@@ -970,7 +970,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 	}
 	if result.Usage != nil {
 		u := result.Usage
-		e.recordUsage(context.Background(), id, resolved.providerName, resolved.model, 0, provider.UsageInfo{InputUncachedTokens: u.Input, InputCachedTokens: u.CachedRead, CacheCreationTokens: u.CachedWrite, OutputContentTokens: u.Output, OutputReasoningTokens: u.Thought}, result.Requests)
+		e.recordUsage(context.Background(), id, turnID, resolved.providerName, resolved.model, 0, provider.UsageInfo{InputUncachedTokens: u.Input, InputCachedTokens: u.CachedRead, CacheCreationTokens: u.CachedWrite, OutputContentTokens: u.Output, OutputReasoningTokens: u.Thought}, result.Requests)
 	}
 	if outputErr != nil {
 		return failed(fmt.Errorf("save ACP output: %w", outputErr))

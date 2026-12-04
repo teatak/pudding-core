@@ -27,6 +27,14 @@ func main() {
 	text := func(value string) {
 		notify("item/agentMessage/delta", map[string]string{"threadId": thread, "turnId": turn, "itemId": "response", "delta": value})
 	}
+	usage := func(last, total int) {
+		tokens := func(n int) map[string]int {
+			return map[string]int{"totalTokens": n, "inputTokens": n * 9 / 10, "cachedInputTokens": n / 5,
+				"cacheWriteInputTokens": n / 10, "outputTokens": n / 10, "reasoningOutputTokens": n / 20}
+		}
+		notify("thread/tokenUsage/updated", map[string]any{"threadId": thread, "turnId": turn,
+			"tokenUsage": map[string]any{"last": tokens(last), "total": tokens(total), "modelContextWindow": 100000}})
+	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	resumed := false
@@ -70,9 +78,16 @@ func main() {
 					complete("failed")
 				}
 			case input == "subsession first question" && !resumed:
+				usage(10000, 10000)
+				usage(12000, 22000)
+				usage(15000, 37000)
 				text("first answer from Codex")
 				complete("completed")
 			case input == "subsession follow-up" && resumed:
+				usage(15000, 37000) // replay the last known snapshot
+				usage(4000, 41000)
+				usage(4000, 41000)
+				usage(4000, 45000) // same-sized new call
 				text("second answer from resumed Codex")
 				complete("completed")
 			case input == "subsession retry":

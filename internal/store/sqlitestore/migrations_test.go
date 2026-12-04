@@ -20,6 +20,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		73: "7de154331ff2e0cff6ae7b6294628e2cab5209f1e1c9fed6b33d4a200eed9c86",
 		72: "c9b060e8d80291c76b831dd0e1d8b05adcab824daa9f99a862cd4af98d4965db",
 		71: "1125edbd3e7e11541c90ce5a863de0a6fbc988a2547b00e3d55a8e49933084b2",
 		70: "8d81d6abb00480df4d826bdbf9004d14e5a4cec9b6733724682ebbc6c5d94091",
@@ -105,6 +106,49 @@ func TestSchemaReleaseContract(t *testing.T) {
 	for version := range schemaMigrations {
 		if releasedFingerprints[version] == "" || version <= baselineSchemaVersion || version > currentSchemaVersion {
 			t.Fatalf("migration v%d has no supported destination", version)
+		}
+	}
+}
+
+func TestMigrateLastTurnUsage(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTestStore(t)
+	providers := []string{"local_agent:antigravity", "local_agent:codex", "api"}
+	for _, p := range providers {
+		createTestSession(t, st, p)
+		_, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: p, TurnID: "turn-" + p, Provider: p, ClientMessageID: "send", UserMessageID: "msg-" + p, UserText: "hello"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.RecordSessionUsage(ctx, p, store.UsageRecordInput{Provider: p, InputCachedTokens: 100, OutputReasoningTokens: 7}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "turn-" + p, Status: store.TurnCompleted}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.Exec("DROP TABLE turn_usage; PRAGMA user_version=72"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, p := range providers {
+		u, err := reopened.SessionUsage(ctx, p)
+		if err != nil || u.CumulativeTotalTokens() != 107 {
+			t.Fatalf("migrated session %s: %+v, %v", p, u, err)
+		}
+		if p == "local_agent:antigravity" {
+			if u.LastTurnUsage == nil || *u.LastTurnUsage != (store.TurnTokenUsage{InputCachedTokens: 100, OutputReasoningTokens: 7}) {
+				t.Fatalf("lost recorded ACP turn: %+v", u.LastTurnUsage)
+			}
+		} else if u.LastTurnUsage != nil {
+			t.Fatalf("single request became a turn total: %+v", u.LastTurnUsage)
 		}
 	}
 }

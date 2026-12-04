@@ -2411,7 +2411,9 @@ func TestSessionUsageRecordAndQuery(t *testing.T) {
 		t.Fatalf("empty session usage wrong: %+v", empty)
 	}
 
+	beginTestTurn(t, st, "sess_usage", "first", "first-msg", "first-send")
 	first, err := st.RecordSessionUsage(ctx, "sess_usage", store.UsageRecordInput{
+		TurnID:                "first",
 		Provider:              "profile-a",
 		Model:                 "model-a",
 		EstimatedInputTokens:  100,
@@ -2430,6 +2432,7 @@ func TestSessionUsageRecordAndQuery(t *testing.T) {
 	}
 
 	second, err := st.RecordSessionUsage(ctx, "sess_usage", store.UsageRecordInput{
+		TurnID:                "first",
 		Provider:              "profile-b",
 		Model:                 "model-b",
 		EstimatedInputTokens:  40,
@@ -2446,6 +2449,26 @@ func TestSessionUsageRecordAndQuery(t *testing.T) {
 		second.LastEstimatedInputTokens != 40 || second.LastInputUncachedTokens != 0 || second.LastInputTokens() != 1 ||
 		second.LastOutputTokens() != 5 || second.CumulativeTotalTokens() != 156 {
 		t.Fatalf("merged session usage wrong: %+v", second)
+	}
+
+	if second.LastTurnUsage != nil {
+		t.Fatalf("running turn reported as finished: %+v", second.LastTurnUsage)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "first", Status: store.TurnCancelled}); err != nil {
+		t.Fatal(err)
+	}
+	beginTestTurn(t, st, "sess_usage", "next", "next-msg", "next-send")
+	last, err := st.SessionUsage(ctx, "sess_usage")
+	want := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 21, CacheCreationTokens: 30, OutputContentTokens: 42, OutputReasoningTokens: 53}
+	if err != nil || last.LastTurnUsage == nil || *last.LastTurnUsage != want {
+		t.Fatalf("cancelled turn lost its reported tokens: %+v, %v", last, err)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "next", Status: store.TurnFailed}); err != nil {
+		t.Fatal(err)
+	}
+	last, err = st.SessionUsage(ctx, "sess_usage")
+	if err != nil || last.LastTurnUsage != nil || last.CumulativeTotalTokens() != 156 {
+		t.Fatalf("unreported turn inherited usage: %+v, %v", last, err)
 	}
 
 	if err := st.DeleteSession(ctx, "sess_usage"); err != nil {

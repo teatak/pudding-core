@@ -21,6 +21,7 @@ type LocalAgentState struct {
 	LastTurnID             string            `json:"lastTurnID"`
 	PendingQuestionID      string            `json:"pendingQuestionID,omitempty"`
 	ContextUsed            int               `json:"contextUsed"`
+	CodexReportedTotal     int               `json:"codexReportedTotal,omitempty"`
 	ContextSize            int               `json:"contextSize"`
 	Image                  bool              `json:"image"`
 	Audio                  bool              `json:"audio"`

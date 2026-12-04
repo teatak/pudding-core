@@ -2157,6 +2157,7 @@ type FinishTurnResult struct {
 }
 
 type UsageRecordInput struct {
+	TurnID                string
 	OccurredAt            time.Time
 	Provider              string
 	Model                 string
@@ -2185,6 +2186,14 @@ func (s UsageHourlyStat) TotalTokens() int {
 	return s.InputUncachedTokens + s.InputCachedTokens + s.CacheCreationTokens + s.OutputContentTokens + s.OutputReasoningTokens
 }
 
+type TurnTokenUsage struct {
+	InputUncachedTokens   int `json:"inputUncachedTokens"`
+	InputCachedTokens     int `json:"inputCachedTokens"`
+	CacheCreationTokens   int `json:"cacheCreationTokens"`
+	OutputContentTokens   int `json:"outputContentTokens"`
+	OutputReasoningTokens int `json:"outputReasoningTokens"`
+}
+
 type SessionUsageStat struct {
 	SessionID                       string    `json:"sessionID"`
 	RequestCount                    int       `json:"requestCount"`
@@ -2202,6 +2211,9 @@ type SessionUsageStat struct {
 	CumulativeOutputContentTokens   int       `json:"cumulativeOutputContentTokens"`
 	CumulativeOutputReasoningTokens int       `json:"cumulativeOutputReasoningTokens"`
 	UpdatedAt                       time.Time `json:"updatedAt"`
+
+	// A completed conversation turn with reported usage. Nil means its cost is unknown.
+	LastTurnUsage *TurnTokenUsage `json:"lastTurnUsage"`
 }
 
 func (s SessionUsageStat) LastInputTokens() int {

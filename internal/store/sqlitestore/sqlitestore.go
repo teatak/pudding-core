@@ -2017,6 +2017,18 @@ func (s *Store) RecordSessionUsage(ctx context.Context, sessionID string, in sto
 			inputUncached, inputCached, cacheCreation,
 			outputContent, outputReasoning, unixMS(now),
 		)
+		if err != nil || in.TurnID == "" {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO turn_usage(
+			turn_id,input_uncached_tokens,input_cached_tokens,cache_creation_tokens,output_content_tokens,output_reasoning_tokens
+		) VALUES(?,?,?,?,?,?) ON CONFLICT(turn_id) DO UPDATE SET
+			input_uncached_tokens=input_uncached_tokens+excluded.input_uncached_tokens,
+			input_cached_tokens=input_cached_tokens+excluded.input_cached_tokens,
+			cache_creation_tokens=cache_creation_tokens+excluded.cache_creation_tokens,
+			output_content_tokens=output_content_tokens+excluded.output_content_tokens,
+			output_reasoning_tokens=output_reasoning_tokens+excluded.output_reasoning_tokens`,
+			in.TurnID, inputUncached, inputCached, cacheCreation, outputContent, outputReasoning)
 		return err
 	})
 	if err != nil {
@@ -2036,6 +2048,25 @@ func (s *Store) SessionUsage(ctx context.Context, sessionID string) (*store.Sess
 		if errors.Is(err, sql.ErrNoRows) {
 			stat = &store.SessionUsageStat{SessionID: sessionID}
 			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// A standalone compaction has no user/system input. A finished turn
+		// without a usage report must not inherit the preceding turn's cost.
+		var usage store.TurnTokenUsage
+		err = tx.QueryRowContext(ctx, `SELECT input_uncached_tokens,input_cached_tokens,cache_creation_tokens,
+				output_content_tokens,output_reasoning_tokens FROM turn_usage WHERE turn_id=(
+			SELECT t.id FROM turns t WHERE t.session_id=? AND t.status!='running'
+				AND EXISTS(SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.turn_id=t.id AND m.role IN ('user','system'))
+			ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1)`, sessionID).Scan(
+			&usage.InputUncachedTokens, &usage.InputCachedTokens, &usage.CacheCreationTokens,
+			&usage.OutputContentTokens, &usage.OutputReasoningTokens)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err == nil {
+			stat.LastTurnUsage = &usage
 		}
 		return err
 	})

@@ -247,11 +247,22 @@ func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
 		return run
 	}
 	first := check(call("new", tool.AssistantTaskDispatch, map[string]string{"title": "Review", "prompt": "subsession first question"}), "first answer from Codex")
+	checkUsage := func(turn, cumulative, contextUsed int) {
+		t.Helper()
+		u, err := eng.localUsage(ctx, first.SessionID, codexaccount.Provider, "original")
+		want := store.TurnTokenUsage{InputUncachedTokens: turn * 6 / 10, InputCachedTokens: turn / 5, CacheCreationTokens: turn / 10,
+			OutputContentTokens: turn / 20, OutputReasoningTokens: turn / 20}
+		if err != nil || u.LastTurnUsage == nil || *u.LastTurnUsage != want || u.CumulativeTotalTokens != cumulative || u.ContextEstimatedTokens != contextUsed {
+			t.Fatalf("Codex turn usage %+v, session usage %+v, err %v", want, u, err)
+		}
+	}
+	checkUsage(37000, 37000, 15000)
 	follow := map[string]string{"task_id": first.TaskID, "prompt": "subsession follow-up"}
 	second := check(call("send", tool.AssistantTaskSend, follow), "second answer from resumed Codex")
 	if first.SessionID != second.SessionID {
 		t.Fatal("follow-up switched sessions")
 	}
+	checkUsage(8000, 45000, 4000)
 	setAccount("other")
 	other := *parent
 	other.config.LocalAgent = &provider.LocalAgentConfig{AccountID: "other", Source: "desktop"}

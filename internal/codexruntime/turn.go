@@ -14,6 +14,18 @@ type Input struct {
 	URL  string `json:"url,omitempty"`
 }
 type Tokens struct{ TotalTokens, InputTokens, CachedInputTokens, CacheWriteInputTokens, OutputTokens, ReasoningOutputTokens int }
+
+func (t Tokens) since(previous Tokens) Tokens {
+	return Tokens{
+		TotalTokens:           t.TotalTokens - previous.TotalTokens,
+		InputTokens:           t.InputTokens - previous.InputTokens,
+		CachedInputTokens:     t.CachedInputTokens - previous.CachedInputTokens,
+		CacheWriteInputTokens: t.CacheWriteInputTokens - previous.CacheWriteInputTokens,
+		OutputTokens:          t.OutputTokens - previous.OutputTokens,
+		ReasoningOutputTokens: t.ReasoningOutputTokens - previous.ReasoningOutputTokens,
+	}
+}
+
 type Usage struct {
 	Last               Tokens
 	Total              Tokens
@@ -26,12 +38,14 @@ type Result struct {
 	HasUsage bool
 }
 type Handlers struct {
-	Tool       func(item Item, raw json.RawMessage, completed bool) error
-	Approval   func(context.Context, string, Approval) string
-	Ready      func()
-	Delta      func(thought bool, text string) error
-	Steering   <-chan struct{}
-	TakeSteers func(seal bool) ([]Input, error)
+	PreviousTotalTokens int
+	RecordUsage         func(Tokens)
+	Tool                func(item Item, raw json.RawMessage, completed bool) error
+	Approval            func(context.Context, string, Approval) string
+	Ready               func()
+	Delta               func(thought bool, text string) error
+	Steering            <-chan struct{}
+	TakeSteers          func(seal bool) ([]Input, error)
 }
 type turn struct {
 	ID, Status string
@@ -173,6 +187,19 @@ func (c *Client) Run(ctx context.Context, thread, model, effort string, input []
 			continue
 		}
 		if m.Method == "thread/tokenUsage/updated" {
+			// A resumed thread already has a lifetime total. Start with this
+			// call, then take deltas between snapshots belonging to this turn.
+			previous := h.PreviousTotalTokens
+			spent := p.TokenUsage.Last
+			if res.HasUsage {
+				previous = res.Usage.Total.TotalTokens
+				if p.TokenUsage.Total.TotalTokens > previous {
+					spent = p.TokenUsage.Total.since(res.Usage.Total)
+				}
+			}
+			if h.RecordUsage != nil && p.TokenUsage.Total.TotalTokens != previous {
+				h.RecordUsage(spent)
+			}
 			res.Usage = p.TokenUsage
 			res.HasUsage = true
 			continue

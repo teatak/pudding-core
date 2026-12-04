@@ -135,6 +135,16 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	}
 	tools := codexToolTurn{engine: e, sessionID: id, turnID: turnID, parts: parts, calls: make(map[string]tool.Call)}
 	result, err := cli.Run(ctx, thread, resolved.model, cfg.ReasoningEffort, input, codexruntime.Handlers{
+		PreviousTotalTokens: state.CodexReportedTotal,
+		RecordUsage: func(u codexruntime.Tokens) {
+			e.recordUsage(context.WithoutCancel(ctx), id, turnID, resolved.providerName, resolved.model, 0, provider.UsageInfo{
+				InputUncachedTokens:   max(0, u.InputTokens-u.CachedInputTokens-u.CacheWriteInputTokens),
+				InputCachedTokens:     u.CachedInputTokens,
+				CacheCreationTokens:   u.CacheWriteInputTokens,
+				OutputContentTokens:   max(0, u.OutputTokens-u.ReasoningOutputTokens),
+				OutputReasoningTokens: u.ReasoningOutputTokens,
+			}, 1)
+		},
 		Tool: func(item codexruntime.Item, raw json.RawMessage, complete bool) error {
 			outputMu.Lock()
 			defer outputMu.Unlock()
@@ -187,10 +197,9 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		err = readErr
 	}
 	if result.HasUsage {
-		u := result.Usage.Last
 		state.ContextSize = result.Usage.ModelContextWindow
-		state.ContextUsed = u.TotalTokens
-		e.recordUsage(context.Background(), id, resolved.providerName, resolved.model, 0, provider.UsageInfo{InputUncachedTokens: max(0, u.InputTokens-u.CachedInputTokens-u.CacheWriteInputTokens), InputCachedTokens: u.CachedInputTokens, CacheCreationTokens: u.CacheWriteInputTokens, OutputContentTokens: max(0, u.OutputTokens-u.ReasoningOutputTokens), OutputReasoningTokens: u.ReasoningOutputTokens}, 1)
+		state.ContextUsed = result.Usage.Last.TotalTokens
+		state.CodexReportedTotal = result.Usage.Total.TotalTokens
 	}
 	if err == nil && (result.Status == "completed" || result.Status == "interrupted") {
 		state.LastTurnID = turnID

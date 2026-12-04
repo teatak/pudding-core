@@ -341,7 +341,7 @@ func TestCompactOversizedInputFailsBeforeProvider(t *testing.T) {
 		return compactChunks(provider.Chunk{Delta: "must not call", Done: true, Finish: provider.FinishStop}), nil
 	})
 	messages := []*store.Message{{ID: "large", Role: store.RoleUser, Text: strings.Repeat("source ", 12000)}}
-	summary, err := eng.summarizeCompactHistory(ctx, sid, resolved, client, messages, messages, "", 100, true)
+	summary, err := eng.summarizeCompactHistory(ctx, sid, "", resolved, client, messages, messages, "", 100, true)
 	if !errors.Is(err, ErrContextBudget) || calls != 0 || summary != "" {
 		t.Fatalf("oversized history must fail without splitting or calling provider: calls=%d error=%v", calls, err)
 	}
@@ -532,7 +532,7 @@ func TestCompactOversizedMultiTurnUsesRollingBatches(t *testing.T) {
 			calls = append(calls, req)
 			return compactChunks(provider.Chunk{Delta: "single source summarized.", Done: true, Finish: provider.FinishStop}), nil
 		})
-		summary, err := singleRetainEng.summarizeCompactHistory(ctx, singleRetainSID, resolved, client, msgs, msgs[:1], "", 512, true)
+		summary, err := singleRetainEng.summarizeCompactHistory(ctx, singleRetainSID, "", resolved, client, msgs, msgs[:1], "", 512, true)
 		if err != nil || summary == "" || len(calls) != 1 {
 			t.Fatalf("single source with large retain failed: summary=%q calls=%d err=%v", summary, len(calls), err)
 		}

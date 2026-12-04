@@ -499,7 +499,7 @@ func TestUsageChunkRecordsHourlyStats(t *testing.T) {
 
 func TestRecordUsageCalibratesFromMatchingSessionRequest(t *testing.T) {
 	eng, ms, _, sid := newTestEngine(t)
-	eng.recordUsage(context.Background(), sid, "mock", "mock-model", 100, provider.UsageInfo{
+	eng.recordUsage(context.Background(), sid, "", "mock", "mock-model", 100, provider.UsageInfo{
 		InputUncachedTokens: 130,
 	}, 1)
 
@@ -644,7 +644,7 @@ func TestProviderRequestCountRecordedWithoutUsageChunk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sessionUsage.RequestCount != 1 || sessionUsage.CumulativeTotalTokens != 0 {
+	if sessionUsage.RequestCount != 1 || sessionUsage.CumulativeTotalTokens != 0 || sessionUsage.LastTurnUsage != nil {
 		t.Fatalf("session usage wrong: %+v", sessionUsage)
 	}
 }
@@ -972,6 +972,11 @@ doneDrain:
 
 	if len(client.requests) != 2 {
 		t.Fatalf("want 2 provider calls, got %d", len(client.requests))
+	}
+	usage, err := eng.SessionUsage(ctx, sid)
+	wantUsage := store.TurnTokenUsage{InputUncachedTokens: 25_000, OutputContentTokens: 60}
+	if err != nil || usage.LastTurnUsage == nil || *usage.LastTurnUsage != wantUsage || usage.CumulativeTotalTokens != 25_060 || usage.LastPromptTokens != 15_000 {
+		t.Fatalf("tool-loop turn total and last prompt: %+v, %v", usage, err)
 	}
 	if !hasToolDef(client.requests[0].Tools, tool.TimeGetCurrent) {
 		t.Fatalf("tool definitions not injected: %+v", client.requests[0].Tools)
@@ -4305,6 +4310,7 @@ func (c *toolLoopClient) Stream(_ context.Context, req provider.Request) (<-chan
 	c.requests = append(c.requests, req)
 	out := make(chan provider.Chunk, 4)
 	if len(c.requests) == 1 {
+		out <- provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 10_000, OutputContentTokens: 20}}
 		out <- provider.Chunk{Tool: &provider.ToolCallChunk{
 			Index:     0,
 			CallID:    "call_time",
@@ -4320,6 +4326,7 @@ func (c *toolLoopClient) Stream(_ context.Context, req provider.Request) (<-chan
 			Finish: provider.FinishToolCalls,
 		}
 	} else {
+		out <- provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 15_000, OutputContentTokens: 40}}
 		out <- provider.Chunk{Part: provider.PartText, Delta: "工具结果已收到"}
 		out <- provider.Chunk{Done: true, Finish: provider.FinishStop}
 	}

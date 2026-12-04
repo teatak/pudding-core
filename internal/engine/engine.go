@@ -430,6 +430,9 @@ type SessionUsageInfo struct {
 	CumulativeOutputTokens          int       `json:"cumulativeOutputTokens"`
 	CumulativeTotalTokens           int       `json:"cumulativeTotalTokens"`
 	UpdatedAt                       time.Time `json:"updatedAt,omitempty"`
+
+	// A completed conversation turn with reported usage. Nil means its cost is unknown.
+	LastTurnUsage *store.TurnTokenUsage `json:"lastTurnUsage"`
 }
 
 func (e *Engine) AudioInputSupported(ctx context.Context, sessionID string) (bool, error) {
@@ -728,6 +731,7 @@ func recordedSessionUsage(stat *store.SessionUsageStat) *SessionUsageInfo {
 		scope = ""
 	}
 	return &SessionUsageInfo{
+		LastTurnUsage:                   stat.LastTurnUsage,
 		SessionID:                       stat.SessionID,
 		RequestCount:                    stat.RequestCount,
 		LastUsageScope:                  scope,
@@ -2105,6 +2109,14 @@ func (e *Engine) consumeStream(
 	terminal := "missing_terminal"
 	var streamErr error
 	defer func() {
+		if usageSeen || terminal == "done" {
+			// A completed request with no report still counts as a request.
+			usageTurnID := ""
+			if usageSeen {
+				usageTurnID = turnID
+			}
+			e.recordUsage(context.WithoutCancel(ctx), sessionID, usageTurnID, providerName, model, estimatedInputTokens, usage, 1)
+		}
 		attrs := []any{
 			"terminal", terminal, "finishReason", finish,
 			"usageSeen", usageSeen, "estimatedInputTokens", estimatedInputTokens,
@@ -2134,9 +2146,6 @@ func (e *Engine) consumeStream(
 					terminal, streamErr = "cancelled", ctx.Err()
 					return "", store.TurnCancelled, "", nil
 				}
-				if usageSeen {
-					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, usage, 1)
-				}
 				return "", store.TurnFailed, "provider stream ended without terminal chunk", nil
 			}
 			if chunk.Continuation != nil {
@@ -2151,9 +2160,6 @@ func (e *Engine) consumeStream(
 					terminal = "cancelled"
 					return "", store.TurnCancelled, "", nil
 				}
-				if usageSeen {
-					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, usage, 1)
-				}
 				errText := chunk.Err.Error()
 				var outputLimit *provider.OutputLimitError
 				if errors.As(chunk.Err, &outputLimit) {
@@ -2165,11 +2171,6 @@ func (e *Engine) consumeStream(
 				usageSeen = true
 			case chunk.Done:
 				terminal = "done"
-				if usageSeen {
-					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, usage, 1)
-				} else {
-					e.recordUsage(ctx, sessionID, providerName, model, estimatedInputTokens, provider.UsageInfo{}, 1)
-				}
 				return chunk.Finish, store.TurnRunning, "", continuation
 			case chunk.Tool != nil:
 				callID, name, argsDelta := parts.AppendTool(*chunk.Tool)
@@ -2231,7 +2232,7 @@ func mergeUsageInfo(dst *provider.UsageInfo, src provider.UsageInfo) {
 
 func (e *Engine) recordUsage(
 	ctx context.Context,
-	sessionID, providerName, model string,
+	sessionID, turnID, providerName, model string,
 	estimatedInputTokens int,
 	usage provider.UsageInfo,
 	requestCount int,
@@ -2240,6 +2241,7 @@ func (e *Engine) recordUsage(
 		return
 	}
 	in := store.UsageRecordInput{
+		TurnID:                turnID,
 		OccurredAt:            time.Now(),
 		Provider:              providerName,
 		Model:                 model,
