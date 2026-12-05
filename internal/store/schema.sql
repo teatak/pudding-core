@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS usage (
 
 CREATE TABLE IF NOT EXISTS session_usage (
     session_id                         TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    context_usage_invalidated          INTEGER NOT NULL DEFAULT 0,
     request_count                      INTEGER NOT NULL DEFAULT 0,
     last_provider                      TEXT    NOT NULL DEFAULT '',
     last_model                         TEXT    NOT NULL DEFAULT '',

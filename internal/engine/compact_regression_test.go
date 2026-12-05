@@ -348,17 +348,27 @@ func TestCompactOversizedInputFailsBeforeProvider(t *testing.T) {
 }
 
 func TestCompactEmptySummaryDoesNotChangeHistory(t *testing.T) {
-	eng, ms, _, sid := newTestEngine(t, mock.WithChunks([]provider.Chunk{{Done: true, Finish: provider.FinishStop}}))
+	eng, ms, _, sid := newTestEngine(t, mock.WithChunks([]provider.Chunk{{Done: true, Finish: provider.FinishStop,
+		Usage: &provider.UsageInfo{InputUncachedTokens: 20000},
+	}}))
 	defer eng.Stop()
 	for i := 0; i < 3; i++ {
 		appendEngineTestTurn(t, ms, sid, fmt.Sprint(i), strings.Repeat("facts ", 100), "answer")
 	}
+	eng.recordUsage(context.Background(), sid, "turn_2", "mock", "mock-model", 1000,
+		provider.UsageInfo{InputUncachedTokens: 1000, OutputContentTokens: 5}, 1)
 	if _, err := eng.Compact(context.Background(), CompactInput{SessionID: sid}); !errors.Is(err, ErrCompactSummaryEmpty) {
 		t.Fatalf("empty model output must differ from no history: %v", err)
 	}
 	messages, _ := ms.ListMessages(context.Background(), sid, 0)
 	if len(messages) != 6 {
 		t.Fatal("empty summary changed canonical history")
+	}
+	u, err := eng.SessionUsage(context.Background(), sid)
+	if err != nil || u.ContextUsedTokens == nil || *u.ContextUsedTokens != 1005 || u.InputCalibrationFactor != 1 ||
+		u.LastTurnUsage == nil || u.LastTurnUsage.InputUncachedTokens != 1000 || u.LastTurnUsage.OutputContentTokens != 5 ||
+		u.CumulativeTotalTokens != 21005 || u.RequestCount != 2 {
+		t.Fatalf("failed summary must preserve context/turn snapshots while charging its usage: %+v, %v", u, err)
 	}
 }
 
@@ -879,8 +889,12 @@ func TestCompactDuringToolLoopKeepsLatestExchangeAndContinues(t *testing.T) {
 	runner := &compactLargeTool{}
 	eng.tools = runner
 	normalCalls, runningCompacts := 0, 0
+	totalInput, totalOutput, lastInput := 0, 0, 0
 	eng.resolver = registry.Static(compactClientFunc(func(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
 		input := requestInputTokens(req)
+		u := &provider.UsageInfo{InputUncachedTokens: input, OutputContentTokens: 5}
+		totalInput += input
+		totalOutput += 5
 		output, ok := req.Config.MaxOutputTokens()
 		if !ok || output <= 0 || input+output > req.Config.ContextWindow {
 			t.Errorf("request exceeds window: input=%d output=%d window=%d", input, output, req.Config.ContextWindow)
@@ -889,9 +903,10 @@ func TestCompactDuringToolLoopKeepsLatestExchangeAndContinues(t *testing.T) {
 			if _, err := ms.RunningTurn(ctx, sid); err == nil {
 				runningCompacts++
 			}
-			return compactChunks(provider.Chunk{Delta: "Earlier checks completed; continue the current task.", Done: true, Finish: provider.FinishStop}), nil
+			return compactChunks(provider.Chunk{Delta: "Earlier checks completed; continue the current task.", Done: true, Finish: provider.FinishStop, Usage: u}), nil
 		}
 		normalCalls++
+		lastInput = input
 		calls, results := map[string]int{}, map[string]int{}
 		hasInput, hasLatest := false, normalCalls == 1
 		for _, msg := range req.Messages {
@@ -923,12 +938,12 @@ func TestCompactDuringToolLoopKeepsLatestExchangeAndContinues(t *testing.T) {
 			}
 		}
 		if normalCalls == 13 {
-			return compactChunks(provider.Chunk{Delta: "TASK_DONE"}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+			return compactChunks(provider.Chunk{Delta: "TASK_DONE"}, provider.Chunk{Usage: u}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
 		}
 		id := fmt.Sprintf("call_%d", normalCalls)
 		state := &provider.Continuation{Kind: provider.ContinuationOpenAIChat, Data: json.RawMessage(fmt.Sprintf("{\"content\":\"state %d\"}", normalCalls))}
 		return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{Index: 0, CallID: id, Name: tool.TimeGetCurrent, ArgsDelta: "{}"}},
-			provider.Chunk{Done: true, Finish: provider.FinishToolCalls, Continuation: state}), nil
+			provider.Chunk{Usage: u}, provider.Chunk{Done: true, Finish: provider.FinishToolCalls, Continuation: state}), nil
 	}))
 	res, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "input", Text: "KEEP_CURRENT_TASK"})
 	if err != nil {
@@ -949,6 +964,15 @@ func TestCompactDuringToolLoopKeepsLatestExchangeAndContinues(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("final canonical answer missing")
+	}
+	u, err := eng.SessionUsage(ctx, sid)
+	if err != nil || u.LastTurnUsage == nil || u.LastTurnUsage.InputUncachedTokens != totalInput ||
+		u.LastTurnUsage.OutputContentTokens != totalOutput || u.CumulativeTotalTokens != totalInput+totalOutput ||
+		u.RequestCount != normalCalls+runningCompacts {
+		t.Fatalf("turn/session accounting must include every normal and compaction request: %+v, %v", u, err)
+	}
+	if u.ContextUsedTokens == nil || *u.ContextUsedTokens != lastInput+5 || u.LastPromptTokens != lastInput {
+		t.Fatalf("used context must reflect the final request, not the whole turn: %+v", u)
 	}
 }
 

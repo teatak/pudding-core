@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 73
+	currentSchemaVersion       = 74
 )
 
 var (
@@ -35,6 +35,16 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 var schemaMigrations = map[int]schemaMigration{
+	74: func(tx *sql.Tx) error {
+		if err := addTableColumnIfMissing(tx, "session_usage", "context_usage_invalidated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+		// Older versions used summary requests as context/calibration snapshots.
+		_, err := tx.Exec(`UPDATE session_usage SET context_usage_invalidated=1,last_estimated_input_tokens=0
+			WHERE EXISTS(SELECT 1 FROM messages m WHERE m.session_id=session_usage.session_id
+				AND m.role='summary' AND m.created_at>=session_usage.updated_at)`)
+		return err
+	},
 	73: func(tx *sql.Tx) error {
 		// ACP already reported a whole turn. Preserve its last known total
 		// when the recorded timestamp falls inside that native-provider turn.
@@ -1172,6 +1182,7 @@ var currentSchemaContract = func() schemaContract {
 	out := extendSchemaContract(schemaV72Contract, map[string][]string{
 		"turn_usage": {"turn_id", "input_uncached_tokens", "input_cached_tokens", "cache_creation_tokens", "output_content_tokens", "output_reasoning_tokens"},
 	})
+	out.tables["session_usage"] = append(out.tables["session_usage"], "context_usage_invalidated")
 	out.forbiddenTables = schemaV72Contract.forbiddenTables
 	return out
 }()

@@ -3867,6 +3867,9 @@ func TestGetSessionUsage(t *testing.T) {
 	if got.ContextSource != "estimate" || got.LastUsageScope != "request" {
 		t.Fatalf("unexpected usage sources: %+v", got)
 	}
+	if got.ContextUsedTokens == nil || *got.ContextUsedTokens != 150 {
+		t.Fatalf("measured context missing from response: %+v", got)
+	}
 	want := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 20, CacheCreationTokens: 30, OutputContentTokens: 40, OutputReasoningTokens: 50}
 	if got.LastTurnUsage == nil || *got.LastTurnUsage != want {
 		t.Fatalf("unexpected turn total: %+v", got.LastTurnUsage)

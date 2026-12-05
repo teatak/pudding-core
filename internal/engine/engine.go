@@ -403,6 +403,7 @@ type SessionUsageInfo struct {
 	SessionID                       string    `json:"sessionID"`
 	ContextSource                   string    `json:"contextSource"`
 	ContextWindow                   int       `json:"contextWindow"`
+	ContextUsedTokens               *int      `json:"contextUsedTokens"`
 	ContextEstimatedTokens          int       `json:"contextEstimatedTokens"`
 	ContextRawEstimatedTokens       int       `json:"contextRawEstimatedTokens"`
 	InputCalibrationFactor          float64   `json:"inputCalibrationFactor"`
@@ -709,6 +710,12 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 	out := recordedSessionUsage(stat)
 	out.ContextSource = "estimate"
 	out.ContextWindow = contextWindow
+	// The latest matching request is a measured snapshot, distinct from the
+	// next request estimate. All-zero counters also occur when usage is absent.
+	used := stat.LastInputTokens() + stat.LastOutputTokens()
+	if !stat.ContextUsageInvalidated && stat.LastProvider == resolved.providerName && stat.LastModel == resolved.model && used > 0 {
+		out.ContextUsedTokens = &used
+	}
 	out.ContextEstimatedTokens = contextEstimatedTokens
 	out.ContextRawEstimatedTokens = estimate.Total()
 	out.InputCalibrationFactor = calibrationFactor
@@ -2240,9 +2247,8 @@ func (e *Engine) recordUsage(
 	if usage.Empty() && requestCount <= 0 {
 		return
 	}
-	in := store.UsageRecordInput{
+	e.recordUsageInput(ctx, sessionID, store.UsageRecordInput{
 		TurnID:                turnID,
-		OccurredAt:            time.Now(),
 		Provider:              providerName,
 		Model:                 model,
 		EstimatedInputTokens:  estimatedInputTokens,
@@ -2252,7 +2258,11 @@ func (e *Engine) recordUsage(
 		CacheCreationTokens:   usage.CacheCreationTokens,
 		OutputContentTokens:   usage.OutputContentTokens,
 		OutputReasoningTokens: usage.OutputReasoningTokens,
-	}
+	})
+}
+
+func (e *Engine) recordUsageInput(ctx context.Context, sessionID string, in store.UsageRecordInput) {
+	in.OccurredAt = time.Now()
 	if _, err := e.store.RecordUsage(ctx, in); err != nil {
 		slog.Warn("engine: record usage failed", "err", err)
 	}

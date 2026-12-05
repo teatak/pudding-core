@@ -1846,6 +1846,10 @@ func (s *Store) AppendCompactSummary(ctx context.Context, in store.AppendCompact
 		if err := insertMessageTx(ctx, tx, msg); err != nil {
 			return err
 		}
+		// The old request describes the context before this new summary boundary.
+		if _, err := tx.ExecContext(ctx, `UPDATE session_usage SET context_usage_invalidated=1 WHERE session_id=?`, in.SessionID); err != nil {
+			return err
+		}
 		ev := event.Event{
 			SessionID:          in.SessionID,
 			Kind:               kind,
@@ -1988,22 +1992,11 @@ func (s *Store) RecordSessionUsage(ctx context.Context, sessionID string, in sto
 		_, err := tx.ExecContext(ctx,
 			`INSERT INTO session_usage(
 				session_id,request_count,
-				last_provider,last_model,last_estimated_input_tokens,
-				last_input_uncached_tokens,last_input_cached_tokens,last_cache_creation_tokens,
-				last_output_content_tokens,last_output_reasoning_tokens,
 				cumulative_input_uncached_tokens,cumulative_input_cached_tokens,cumulative_cache_creation_tokens,
 				cumulative_output_content_tokens,cumulative_output_reasoning_tokens,updated_at
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			) VALUES(?,?,?,?,?,?,?,?)
 			ON CONFLICT(session_id) DO UPDATE SET
 				request_count=request_count+excluded.request_count,
-				last_provider=excluded.last_provider,
-				last_model=excluded.last_model,
-				last_estimated_input_tokens=excluded.last_estimated_input_tokens,
-				last_input_uncached_tokens=excluded.last_input_uncached_tokens,
-				last_input_cached_tokens=excluded.last_input_cached_tokens,
-				last_cache_creation_tokens=excluded.last_cache_creation_tokens,
-				last_output_content_tokens=excluded.last_output_content_tokens,
-				last_output_reasoning_tokens=excluded.last_output_reasoning_tokens,
 				cumulative_input_uncached_tokens=cumulative_input_uncached_tokens+excluded.cumulative_input_uncached_tokens,
 				cumulative_input_cached_tokens=cumulative_input_cached_tokens+excluded.cumulative_input_cached_tokens,
 				cumulative_cache_creation_tokens=cumulative_cache_creation_tokens+excluded.cumulative_cache_creation_tokens,
@@ -2011,12 +2004,21 @@ func (s *Store) RecordSessionUsage(ctx context.Context, sessionID string, in sto
 				cumulative_output_reasoning_tokens=cumulative_output_reasoning_tokens+excluded.cumulative_output_reasoning_tokens,
 				updated_at=excluded.updated_at`,
 			sessionID, requestCount,
-			strings.TrimSpace(in.Provider), strings.TrimSpace(in.Model), clampNonNegative(in.EstimatedInputTokens),
-			inputUncached, inputCached, cacheCreation,
-			outputContent, outputReasoning,
 			inputUncached, inputCached, cacheCreation,
 			outputContent, outputReasoning, unixMS(now),
 		)
+		if err != nil {
+			return err
+		}
+		if !in.AccountingOnly {
+			_, err = tx.ExecContext(ctx, `UPDATE session_usage SET
+				last_provider=?,last_model=?,last_estimated_input_tokens=?,
+				last_input_uncached_tokens=?,last_input_cached_tokens=?,last_cache_creation_tokens=?,
+				last_output_content_tokens=?,last_output_reasoning_tokens=?,context_usage_invalidated=0
+				WHERE session_id=?`,
+				strings.TrimSpace(in.Provider), strings.TrimSpace(in.Model), clampNonNegative(in.EstimatedInputTokens),
+				inputUncached, inputCached, cacheCreation, outputContent, outputReasoning, sessionID)
+		}
 		if err != nil || in.TurnID == "" {
 			return err
 		}
@@ -3255,7 +3257,7 @@ func scanUsageHourlyStat(row messageScanner) (*store.UsageHourlyStat, error) {
 
 func sessionUsageTx(ctx context.Context, tx *sql.Tx, sessionID string) (*store.SessionUsageStat, error) {
 	return scanSessionUsageStat(tx.QueryRowContext(ctx,
-		`SELECT session_id,request_count,
+		`SELECT session_id,request_count,context_usage_invalidated,
 			last_provider,last_model,last_estimated_input_tokens,
 			last_input_uncached_tokens,last_input_cached_tokens,last_cache_creation_tokens,
 			last_output_content_tokens,last_output_reasoning_tokens,
@@ -3272,6 +3274,7 @@ func scanSessionUsageStat(row messageScanner) (*store.SessionUsageStat, error) {
 	err := row.Scan(
 		&stat.SessionID,
 		&stat.RequestCount,
+		&stat.ContextUsageInvalidated,
 		&stat.LastProvider,
 		&stat.LastModel,
 		&stat.LastEstimatedInputTokens,

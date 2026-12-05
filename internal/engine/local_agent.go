@@ -1013,6 +1013,9 @@ func (e *Engine) localUsage(ctx context.Context, id, providerName, accountID str
 		return nil, err
 	}
 	out.ContextWindow = state.ContextSize
+	if state.ContextSize > 0 || state.ContextUsed > 0 {
+		out.ContextUsedTokens = &state.ContextUsed
+	}
 	out.ContextEstimatedTokens = state.ContextUsed
 	out.ContextRawEstimatedTokens = state.ContextUsed
 	return out, nil

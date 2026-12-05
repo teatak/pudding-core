@@ -353,6 +353,9 @@ func TestLocalAgentConversation(t *testing.T) {
 	if err != nil || usage.ContextWindow != 10000 || usage.ContextEstimatedTokens != 123 || usage.RequestCount != 1 || usage.LastPromptTokens != 20 || usage.LastOutputTokens != 10 {
 		t.Fatalf("usage: %+v %v", usage, err)
 	}
+	if usage.ContextUsedTokens == nil || *usage.ContextUsedTokens != 123 {
+		t.Fatalf("context must use agent occupancy instead of turn totals: %+v", usage)
+	}
 	wantTurnUsage := store.TurnTokenUsage{InputUncachedTokens: 20, OutputContentTokens: 7, OutputReasoningTokens: 3}
 	if usage.ContextSource != "agent" || usage.LastUsageScope != "turn" || usage.LastTurnUsage == nil || *usage.LastTurnUsage != wantTurnUsage || usage.CumulativeTotalTokens != 30 {
 		t.Fatalf("expected agent context and turn totals: %+v", usage)

@@ -495,6 +495,43 @@ func TestUsageChunkRecordsHourlyStats(t *testing.T) {
 	if sessionUsage.RequestCount != 1 || sessionUsage.LastPromptTokens != 60 || sessionUsage.LastOutputTokens != 90 || sessionUsage.CumulativeTotalTokens != 150 {
 		t.Fatalf("session usage wrong: %+v", sessionUsage)
 	}
+	if sessionUsage.ContextUsedTokens == nil || *sessionUsage.ContextUsedTokens != 150 {
+		t.Fatalf("context must include the last request's input and output: %+v", sessionUsage)
+	}
+}
+
+func TestSessionUsageMeasuredContext(t *testing.T) {
+	for _, tc := range []struct {
+		name, lastModel     string
+		input, output, want int
+	}{
+		{"latest request only", "mock-model", 200, 30, 230},
+		{"different model", "old-model", 200, 30, 0},
+		{"missing usage report", "mock-model", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _, _, sid := newTestEngine(t)
+			ctx := context.Background()
+			eng.recordUsage(ctx, sid, "", "mock", "mock-model", 100, provider.UsageInfo{InputUncachedTokens: 1000}, 1)
+			eng.recordUsage(ctx, sid, "", "mock", tc.lastModel, 100, provider.UsageInfo{
+				InputCachedTokens: tc.input, OutputContentTokens: tc.output,
+			}, 1)
+			usage, err := eng.SessionUsage(ctx, sid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == 0 {
+				if usage.ContextUsedTokens != nil {
+					t.Fatalf("unavailable context must not inherit earlier usage: %+v", usage)
+				}
+			} else if usage.ContextUsedTokens == nil || *usage.ContextUsedTokens != tc.want {
+				t.Fatalf("context must use the last request only, want %d: %+v", tc.want, usage)
+			}
+			if usage.ContextEstimatedTokens <= 0 || usage.CumulativeTotalTokens != 1000+tc.input+tc.output {
+				t.Fatalf("estimate and cumulative usage must remain independent: %+v", usage)
+			}
+		})
+	}
 }
 
 func TestRecordUsageCalibratesFromMatchingSessionRequest(t *testing.T) {
@@ -539,6 +576,9 @@ func TestRecordUsageCalibratesFromMatchingSessionRequest(t *testing.T) {
 	if otherUsage.InputCalibrationSamples != 0 || otherUsage.InputCalibrationFactor != 1 {
 		t.Fatalf("calibration leaked into another session: %+v", otherUsage)
 	}
+	if otherUsage.ContextUsedTokens != nil || otherUsage.ContextEstimatedTokens <= 0 {
+		t.Fatalf("a new session has an estimate but no measured context: %+v", otherUsage)
+	}
 }
 
 func TestSessionUsageAfterProviderSwitch(t *testing.T) {
@@ -562,6 +602,9 @@ func TestSessionUsageAfterProviderSwitch(t *testing.T) {
 		}
 		if usage.ContextSource != tc.contextSource || usage.LastUsageScope != tc.lastScope || usage.LastPromptTokens != 200 {
 			t.Fatalf("after switching from %s to %s: %+v", tc.lastProvider, tc.selectedProvider, usage)
+		}
+		if usage.ContextUsedTokens != nil {
+			t.Fatalf("context must not inherit another provider's usage: %+v", usage)
 		}
 	}
 }
@@ -650,11 +693,30 @@ func TestProviderRequestCountRecordedWithoutUsageChunk(t *testing.T) {
 }
 
 func TestCompactWritesSummaryAndContextBoundary(t *testing.T) {
-	eng, ms, _, sid := newTestEngine(t, mock.WithScript([]string{"## User Context\nremembered facts"}), mock.WithDelay(time.Millisecond))
+	eng, ms, _, sid := newTestEngine(t, mock.WithChunks([]provider.Chunk{{
+		Delta: "## User Context\nremembered facts", Done: true, Finish: provider.FinishStop,
+		Usage: &provider.UsageInfo{InputUncachedTokens: 2000, OutputContentTokens: 100},
+	}}), mock.WithDelay(time.Millisecond))
 	ctx := context.Background()
+	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{ID: "mock", Protocol: "openai-compatible",
+		Models: []store.ProviderModel{{ID: "mock-model", ContextWindow: 100_000}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.SetSettings(ctx, map[string]string{config.SettingCompactAutoThresholdPercent: "80"}); err != nil {
+		t.Fatal(err)
+	}
 	appendEngineTestTurn(t, ms, sid, "1", strings.Repeat("old user ", 100), "old assistant")
 	appendEngineTestTurn(t, ms, sid, "2", "tail user 1", "tail assistant 1")
 	appendEngineTestTurn(t, ms, sid, "3", "tail user 2", "tail assistant 2")
+	eng.recordUsage(ctx, sid, "turn_3", "mock", "mock-model", 90_000,
+		provider.UsageInfo{InputUncachedTokens: 90_000, OutputContentTokens: 10}, 1)
+	before, err := eng.SessionUsage(ctx, sid)
+	if err != nil || before.ContextUsedTokens == nil || *before.ContextUsedTokens != 90_010 || before.LastTurnUsage == nil {
+		t.Fatalf("missing measured context before compaction: %+v, %v", before, err)
+	}
+	if due, err := eng.autoCompactDue(ctx, sid); err != nil || !due {
+		t.Fatalf("pre-compaction measurement should cross threshold: %v, %v", due, err)
+	}
 
 	res, err := eng.Compact(ctx, CompactInput{SessionID: sid})
 	if err != nil {
@@ -695,6 +757,27 @@ func TestCompactWritesSummaryAndContextBoundary(t *testing.T) {
 	}
 	if !strings.Contains(joined, "tail user 1") || !strings.Contains(joined, "tail assistant 2") {
 		t.Fatalf("tail messages should remain raw: %v", texts)
+	}
+	after, err := eng.SessionUsage(ctx, sid)
+	if err != nil || after.ContextUsedTokens != nil || after.ContextEstimatedTokens <= 0 || after.ContextEstimatedTokens >= before.ContextEstimatedTokens {
+		t.Fatalf("compaction must invalidate used context and reduce the separate estimate: before=%+v after=%+v err=%v", before, after, err)
+	}
+	if after.LastPromptTokens != 90_000 || after.LastOutputTokens != 10 || after.InputCalibrationFactor != 1 ||
+		after.LastTurnUsage == nil || *after.LastTurnUsage != *before.LastTurnUsage || after.RequestCount != 2 || after.CumulativeTotalTokens != 92_110 {
+		t.Fatalf("summary usage replaced normal-request/turn accounting or was not charged: %+v", after)
+	}
+	stats, err := ms.UsageHourlyStats(ctx, time.Now().Add(-time.Hour), time.Time{})
+	if err != nil || len(stats) != 1 || stats[0].RequestCount != 2 || stats[0].TotalTokens() != after.CumulativeTotalTokens {
+		t.Fatalf("summary missing from hourly accounting: %+v, %v", stats, err)
+	}
+	if due, err := eng.autoCompactDue(ctx, sid); err != nil || due {
+		t.Fatalf("stale pre-compaction measurement must not trigger another compaction: %v, %v", due, err)
+	}
+	eng.recordUsage(ctx, sid, "", "mock", "mock-model", 500,
+		provider.UsageInfo{InputUncachedTokens: 500, OutputContentTokens: 20}, 1)
+	after, err = eng.SessionUsage(ctx, sid)
+	if err != nil || after.ContextUsedTokens == nil || *after.ContextUsedTokens != 520 {
+		t.Fatalf("next normal usage must restore measured context: %+v, %v", after, err)
 	}
 }
 
@@ -802,6 +885,7 @@ func TestAutoCompactDueUsesLastMeasuredPromptWhenEstimateIsLower(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := ms.RecordSessionUsage(ctx, sid, store.UsageRecordInput{
+		Provider: "mock", Model: "mock-model",
 		InputUncachedTokens: 90_000,
 	}); err != nil {
 		t.Fatal(err)

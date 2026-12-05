@@ -1613,6 +1613,9 @@ func TestAppendCompactSummaryPersistsMetadataAndEvent(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	createTestSession(t, st, "sess_compact")
+	if _, err := st.RecordSessionUsage(ctx, "sess_compact", store.UsageRecordInput{InputUncachedTokens: 100, OutputContentTokens: 10}); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := st.AppendCompactSummary(ctx, store.AppendCompactSummaryInput{
 		SessionID:       "sess_compact",
@@ -1653,6 +1656,10 @@ func TestAppendCompactSummaryPersistsMetadataAndEvent(t *testing.T) {
 	}
 	if len(events) != 1 || events[0].Kind != event.TurnCompleted || events[0].TurnID != "turn_compact" {
 		t.Fatalf("unexpected compact events: %+v", events)
+	}
+	u, err := st.SessionUsage(ctx, "sess_compact")
+	if err != nil || !u.ContextUsageInvalidated || u.CumulativeTotalTokens() != 110 || u.LastInputTokens() != 100 {
+		t.Fatalf("summary commit must invalidate context without discarding usage: %+v, %v", u, err)
 	}
 }
 
@@ -2454,12 +2461,21 @@ func TestSessionUsageRecordAndQuery(t *testing.T) {
 	if second.LastTurnUsage != nil {
 		t.Fatalf("running turn reported as finished: %+v", second.LastTurnUsage)
 	}
+	accounted, err := st.RecordSessionUsage(ctx, "sess_usage", store.UsageRecordInput{
+		AccountingOnly: true, TurnID: "first", Provider: "summarizer", Model: "summary-model",
+		InputUncachedTokens: 7, OutputContentTokens: 11,
+	})
+	if err != nil || accounted.LastProvider != second.LastProvider || accounted.LastModel != second.LastModel ||
+		accounted.LastEstimatedInputTokens != 40 || accounted.LastInputTokens() != 1 || accounted.LastOutputTokens() != 5 ||
+		accounted.CumulativeTotalTokens() != 174 || accounted.RequestCount != 4 {
+		t.Fatalf("accounting-only request must charge totals without replacing the snapshot: %+v, %v", accounted, err)
+	}
 	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "first", Status: store.TurnCancelled}); err != nil {
 		t.Fatal(err)
 	}
 	beginTestTurn(t, st, "sess_usage", "next", "next-msg", "next-send")
 	last, err := st.SessionUsage(ctx, "sess_usage")
-	want := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 21, CacheCreationTokens: 30, OutputContentTokens: 42, OutputReasoningTokens: 53}
+	want := store.TurnTokenUsage{InputUncachedTokens: 17, InputCachedTokens: 21, CacheCreationTokens: 30, OutputContentTokens: 53, OutputReasoningTokens: 53}
 	if err != nil || last.LastTurnUsage == nil || *last.LastTurnUsage != want {
 		t.Fatalf("cancelled turn lost its reported tokens: %+v, %v", last, err)
 	}
@@ -2467,7 +2483,7 @@ func TestSessionUsageRecordAndQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	last, err = st.SessionUsage(ctx, "sess_usage")
-	if err != nil || last.LastTurnUsage != nil || last.CumulativeTotalTokens() != 156 {
+	if err != nil || last.LastTurnUsage != nil || last.CumulativeTotalTokens() != 174 {
 		t.Fatalf("unreported turn inherited usage: %+v, %v", last, err)
 	}
 

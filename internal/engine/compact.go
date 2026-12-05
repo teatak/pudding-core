@@ -356,7 +356,7 @@ func (e *Engine) autoCompactDue(ctx context.Context, sessionID string) (bool, er
 		return false, err
 	}
 	effectiveTokens := usage.ContextEstimatedTokens
-	if usage.LastPromptTokens > effectiveTokens {
+	if usage.ContextUsedTokens != nil && usage.LastPromptTokens > effectiveTokens {
 		effectiveTokens = usage.LastPromptTokens
 	}
 	return usage.AutoCompactThresholdTokens > 0 && effectiveTokens >= usage.AutoCompactThresholdTokens, nil
@@ -428,8 +428,19 @@ func (e *Engine) generateCompactSummary(ctx context.Context, sessionID, turnID s
 	var usage provider.UsageInfo
 	var usageTurnID string
 	defer func() {
-		// Normal requests calibrate against the unadjusted wire estimate.
-		e.recordUsage(context.Background(), sessionID, usageTurnID, resolved.providerName, resolved.model, estimate.Total(), usage, 1)
+		// Charge the session and active turn, but keep normal-request context and calibration separate.
+		e.recordUsageInput(context.Background(), sessionID, store.UsageRecordInput{
+			AccountingOnly:        true,
+			TurnID:                usageTurnID,
+			Provider:              resolved.providerName,
+			Model:                 resolved.model,
+			RequestCount:          1,
+			InputUncachedTokens:   usage.InputUncachedTokens,
+			InputCachedTokens:     usage.InputCachedTokens,
+			CacheCreationTokens:   usage.CacheCreationTokens,
+			OutputContentTokens:   usage.OutputContentTokens,
+			OutputReasoningTokens: usage.OutputReasoningTokens,
+		})
 	}()
 	for {
 		select {

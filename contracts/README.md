@@ -35,6 +35,18 @@ The Go daemon embeds it through this package; desktop generates `web/contracts/`
 `api.ts` and `events.ts` are the TypeScript/Zod client validation definitions for the REST and SSE protocol.
 Server structs and lifecycle semantics remain owned by core; verify both sides when changing a wire field.
 
+Session usage separates `contextUsedTokens` from `contextEstimatedTokens`.
+For API models, used tokens are the latest matching provider/model request's
+reported input plus output, while estimated tokens describe the next request.
+For local agents, used tokens come from their context occupancy report.
+`contextUsedTokens: null` means no measurement is available; it is not zero.
+This is a reported snapshot, so edits and tools can change the next request
+estimate before another usage report arrives. Successful compaction invalidates
+the pre-compaction snapshot until the next normal request reports usage.
+Compaction costs still count toward session totals and, when performed within
+an active conversation turn, that turn's total. They do not replace the normal
+request snapshot or its input calibration.
+
 Protocol 69 adds persisted `ConversationTurn.localAgentContext` and the
 `turn.local_agent_context` SSE event for automatic ACP context handoff.
 Submission no longer accepts `localAgentHandoff` or returns a handoff confirmation.

@@ -20,6 +20,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		74: "2b8fa3650c19d9f51902c72dcc6b4d9961d43376e9f5b30d99203b85da6d055b",
 		73: "7de154331ff2e0cff6ae7b6294628e2cab5209f1e1c9fed6b33d4a200eed9c86",
 		72: "c9b060e8d80291c76b831dd0e1d8b05adcab824daa9f99a862cd4af98d4965db",
 		71: "1125edbd3e7e11541c90ce5a863de0a6fbc988a2547b00e3d55a8e49933084b2",
@@ -149,6 +150,62 @@ func TestMigrateLastTurnUsage(t *testing.T) {
 			}
 		} else if u.LastTurnUsage != nil {
 			t.Fatalf("single request became a turn total: %+v", u.LastTurnUsage)
+		}
+	}
+}
+
+func TestMigrateCompactedContextUsage(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTestStore(t)
+	cases := []struct {
+		id          string
+		summaryTime int64
+		invalidated bool
+	}{
+		{"no-summary", 0, false},
+		{"compacted-after-usage", 20, true},
+		{"usage-after-compaction", 5, false},
+	}
+	for _, tc := range cases {
+		createTestSession(t, st, tc.id)
+		if _, err := st.RecordSessionUsage(ctx, tc.id, store.UsageRecordInput{Provider: "api", Model: "model", EstimatedInputTokens: 80, InputUncachedTokens: 100, OutputContentTokens: 5}); err != nil {
+			t.Fatal(err)
+		}
+		if tc.summaryTime > 0 {
+			if _, err := st.AppendCompactSummary(ctx, store.AppendCompactSummaryInput{
+				SessionID: tc.id, TurnID: "turn-" + tc.id, MessageID: "summary-" + tc.id, ClientMessageID: "compact", Text: "summary",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.db.Exec(`UPDATE messages SET created_at=? WHERE session_id=?`, tc.summaryTime, tc.id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := st.db.Exec(`UPDATE session_usage SET updated_at=10;
+		ALTER TABLE session_usage DROP COLUMN context_usage_invalidated; PRAGMA user_version=73`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, tc := range cases {
+		u, err := reopened.SessionUsage(ctx, tc.id)
+		if err != nil || u.ContextUsageInvalidated != tc.invalidated || u.RequestCount != 1 || u.CumulativeTotalTokens() != 105 ||
+			u.LastProvider != "api" || u.LastModel != "model" || u.LastInputTokens() != 100 || u.LastOutputTokens() != 5 {
+			t.Fatalf("migration must preserve accounting and invalidate only stale context (%s): %+v, %v", tc.id, u, err)
+		}
+		wantEstimate := 80
+		if tc.invalidated {
+			wantEstimate = 0
+		}
+		if u.LastEstimatedInputTokens != wantEstimate {
+			t.Fatalf("summary calibration must be discarded, normal calibration preserved (%s): %+v", tc.id, u)
 		}
 	}
 }

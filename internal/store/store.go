@@ -2157,6 +2157,8 @@ type FinishTurnResult struct {
 }
 
 type UsageRecordInput struct {
+	// AccountingOnly charges session/turn totals without replacing the normal request snapshot.
+	AccountingOnly        bool
 	TurnID                string
 	OccurredAt            time.Time
 	Provider              string
@@ -2195,6 +2197,7 @@ type TurnTokenUsage struct {
 }
 
 type SessionUsageStat struct {
+	ContextUsageInvalidated         bool      `json:"contextUsageInvalidated"`
 	SessionID                       string    `json:"sessionID"`
 	RequestCount                    int       `json:"requestCount"`
 	LastProvider                    string    `json:"lastProvider"`

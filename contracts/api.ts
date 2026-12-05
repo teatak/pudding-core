@@ -887,6 +887,7 @@ export const sessionUsage = z.object({
   sessionID: z.string(),
   contextSource: z.enum(["estimate", "agent"]).optional(),
   contextWindow: z.number(),
+  contextUsedTokens: z.number().nullable().optional(),
   contextEstimatedTokens: z.number(),
   contextRawEstimatedTokens: z.number(),
   inputCalibrationFactor: z.number(),
