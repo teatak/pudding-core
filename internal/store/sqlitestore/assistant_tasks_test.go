@@ -401,6 +401,47 @@ func TestRootTasksKeepSessionBoundaries(t *testing.T) {
 	}
 }
 
+func TestRootTaskIdempotencyPreservesSourceAndTarget(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"source", "work", "other-work"} {
+		createTestSession(t, s, id)
+	}
+	beginTestTurn(t, s, "source", "source-turn", "source-msg", "source-input")
+	work, err := s.GetSession(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := store.AssignAssistantTaskInput{
+		AssistantSessionID: "source", SourceTurnID: "source-turn", CallID: "dispatch", Title: "Work", Session: work,
+		Input: store.QueueInputInput{SessionID: work.ID, ClientMessageID: "assigned", Text: "Work", Provider: "mock", Model: "mock", Mode: store.ModeChat},
+	}
+	assigned, err := s.AssignAssistantTask(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate, err := s.AssignAssistantTask(ctx, in); err != nil || duplicate.TaskID != assigned.TaskID {
+		t.Fatal("same source and target lost idempotency", duplicate, err)
+	}
+	for _, tc := range []struct{ name, source, target string }{
+		{"incoming assignment cannot be replayed as source", "work", "work"},
+		{"assignment cannot be replayed for another target", "source", "other-work"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replay := in
+			replay.AssistantSessionID = tc.source
+			replay.Session, err = s.GetSession(ctx, tc.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replay.Input.SessionID = tc.target
+			if _, err := s.AssignAssistantTask(ctx, replay); !errors.Is(err, store.ErrInvalidSessionRelation) {
+				t.Fatal("idempotent replay crossed session boundaries", err)
+			}
+		})
+	}
+}
+
 func TestFireAndForgetTasksNeverBecomePending(t *testing.T) {
 	for _, status := range []store.TurnStatus{store.TurnCompleted, store.TurnFailed, store.TurnCancelled} {
 		t.Run(string(status), func(t *testing.T) {

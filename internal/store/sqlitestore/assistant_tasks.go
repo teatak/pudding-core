@@ -191,6 +191,9 @@ func (s *Store) AssignAssistantTask(ctx context.Context, in store.AssignAssistan
 				return err
 			}
 			for _, r := range runs {
+				if r.AssistantSessionID != in.AssistantSessionID || r.SessionID != in.Session.ID {
+					continue
+				}
 				if r.TaskID == existing && r.SourceTurnID == in.SourceTurnID && r.ClientMessageID == in.Input.ClientMessageID {
 					copy := r
 					out = &copy
