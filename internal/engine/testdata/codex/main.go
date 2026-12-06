@@ -74,6 +74,18 @@ func main() {
 			turn = fmt.Sprintf("fixture-turn-%d", turns)
 			continued := resumed || turns > 1
 			input := msg.Params.Input[len(msg.Params.Input)-1].Text
+			if strings.HasPrefix(input, "Collaboration request from another conversation.") {
+				header, payload, ok := strings.Cut(input, "\n")
+				var request struct {
+					SourceSessionID string `json:"source_session_id"`
+					SourceTurnID    string `json:"source_turn_id"`
+					Prompt          string `json:"prompt"`
+				}
+				if !ok || !strings.Contains(header, "existing permissions") || json.Unmarshal([]byte(payload), &request) != nil || request.SourceSessionID == "" || request.SourceTurnID == "" || request.Prompt == "" {
+					os.Exit(4)
+				}
+				input = request.Prompt
+			}
 			reply(msg.ID, map[string]any{"turn": map[string]string{"id": turn, "status": "inProgress"}})
 			switch {
 			case input == "subsession fresh question":
