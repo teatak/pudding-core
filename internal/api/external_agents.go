@@ -346,6 +346,7 @@ func normalizeCatalogQueries(query string, queries []string) []string {
 
 func (s *Server) agentCatalog(ctx context.Context, sess *store.Session, b *store.ExternalAgentBinding, queries []string, namesOnly bool) (map[string]any, error) {
 	turnID, mode := s.engine.ExternalTurnContext(b, sess.ActiveMode)
+	ctx = engine.WithRequestSource(ctx, "external-agent")
 	return s.sessionToolCatalog(ctx, sess, turnID, mode, queries, namesOnly)
 }
 

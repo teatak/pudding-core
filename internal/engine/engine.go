@@ -502,6 +502,7 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		source, _ := ctx.Value(requestSourceKey{}).(string)
 		if (isInteractiveAgentSource(source) || isTaskAgentSource(source)) && (kind != "system" || in.retryOfTurnID != "" || in.collaborationWake != nil) {
 			resolved.config.ConversationSource = source
+
 			if err := resolved.refreshConfigJSON(); err != nil {
 				return nil, err
 			}
@@ -515,6 +516,21 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		client, err = e.resolver.Resolve(ctx, resolved.providerName)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrProviderConfig, err)
+		}
+	}
+	if in.collaborationWake != nil && len(in.collaborationWake.ModelConfig) > 0 {
+		var origin provider.ModelConfig
+		if err := json.Unmarshal(in.collaborationWake.ModelConfig, &origin); err != nil {
+			return nil, err
+		}
+		// A result-only wake keeps its local-agent admission source, while the
+		// original remote scope still restricts cross-conversation tools even
+		// if the user selected another provider before the result arrived.
+		if originalSource := remoteConversationOrigin(origin); originalSource != "" {
+			resolved.config.ConversationSource = originalSource
+			if err := resolved.refreshConfigJSON(); err != nil {
+				return nil, err
+			}
 		}
 	}
 	switch kind {
@@ -2483,6 +2499,9 @@ func (e *Engine) dispatchToolCall(ctx context.Context, sessionID, turnID string,
 }
 
 func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID string, mode store.AgentMode, call tool.Call) tool.Result {
+	if tool.IsSessionTool(call.Name) {
+		return e.executeSessionCollaboration(ctx, sessionID, turnID, mode, call)
+	}
 	if tool.IsAssistantTaskTool(call.Name) {
 		return e.executeAssistantTask(ctx, sessionID, turnID, call)
 	}

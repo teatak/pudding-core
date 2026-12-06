@@ -818,13 +818,19 @@ func TestAutoCompactRunsAfterCompletedTurn(t *testing.T) {
 	if _, err := ms.UpdateSession(ctx, sid, store.SessionUpdate{Title: &title}); err != nil {
 		t.Fatal(err)
 	}
+	fixed, err := eng.SessionUsage(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
 		ID:          "mock",
 		DisplayName: "mock",
 		Protocol:    "openai-compatible",
 		Models: []store.ProviderModel{{
-			ID:            "mock-model",
-			ContextWindow: 16000,
+			ID: "mock-model",
+			// The automatic target must fit the current fixed prompt/tools plus
+			// the retained tail and summary, while the long history exceeds it.
+			ContextWindow: (fixed.ContextEstimatedTokens + 2_000) * 100 / 30,
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -842,6 +848,13 @@ func TestAutoCompactRunsAfterCompletedTurn(t *testing.T) {
 
 	if _, err := ms.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "current", UserMessageID: "current-user", ClientMessageID: "c_auto", UserText: "new user"}); err != nil {
 		t.Fatal(err)
+	}
+	before, err := eng.SessionUsage(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.PromptOverheadEstimatedTokens >= before.AutoCompactThresholdTokens || before.ContextEstimatedTokens <= before.AutoCompactThresholdTokens {
+		t.Fatalf("test requires reducible history above the compact threshold: %+v", before)
 	}
 	eng.finishTurn(sid, "current", store.ModeChat, store.TurnCompleted, "", store.TextPart("new assistant"))
 	eng.Wait()
@@ -862,6 +875,13 @@ func TestAutoCompactRunsAfterCompletedTurn(t *testing.T) {
 	meta, _ := store.CompactMetadataFromMessage(summary)
 	if meta.SourceTurnCount != 2 || meta.TailTurnCount != 2 {
 		t.Fatalf("unexpected compact metadata: %+v", meta)
+	}
+	after, err := eng.SessionUsage(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ContextEstimatedTokens >= before.ContextEstimatedTokens || after.ContextEstimatedTokens > after.AutoCompactThresholdTokens {
+		t.Fatalf("automatic compaction must reduce context below its threshold: before=%+v after=%+v", before, after)
 	}
 }
 

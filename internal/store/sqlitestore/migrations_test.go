@@ -20,6 +20,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		75: "3aac5d0c8a7a2f25e1a764cd70d6d24e566413ffac8b32a9293a371feade19a4",
 		74: "2b8fa3650c19d9f51902c72dcc6b4d9961d43376e9f5b30d99203b85da6d055b",
 		73: "7de154331ff2e0cff6ae7b6294628e2cab5209f1e1c9fed6b33d4a200eed9c86",
 		72: "c9b060e8d80291c76b831dd0e1d8b05adcab824daa9f99a862cd4af98d4965db",

@@ -135,46 +135,73 @@ func TestAssistantDelegatesToAntigravityAndReceivesResults(t *testing.T) {
 }
 
 func TestAssistantTaskReturnsAfterSwitchingFromAPIToAntigravity(t *testing.T) {
-	ctx := WithRequestSource(context.Background(), "desktop")
-	eng, db, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"API_WORK_RESULT"})))
-	eng.attachmentHome = t.TempDir()
-	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
-	p, err := db.OpenAssistant(ctx, "Puddy", "mock", "model", store.AssistantAppearance{"version": 1})
-	if err != nil {
-		t.Fatal(err)
+	for _, source := range []string{"desktop", remoteConversationSource} {
+		t.Run(source, func(t *testing.T) {
+			ctx := WithRequestSource(context.Background(), "desktop")
+			eng, db, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"API_WORK_RESULT"})))
+			eng.attachmentHome = t.TempDir()
+			eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+			p, err := db.OpenAssistant(ctx, "Puddy", "mock", "model", store.AssistantAppearance{"version": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sid := p.Assistant.SessionID
+			if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", Provider: "mock", Model: "model", ModelConfig: mustJSON(provider.ModelConfig{ConversationSource: source}), UserText: "assign work"}); err != nil {
+				t.Fatal(err)
+			}
+			ctx = context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: "mock", model: "model", config: provider.ModelConfig{ConversationSource: source}})
+			result := eng.executeAssistantTask(ctx, sid, "assign", tool.Call{CallID: "new", Name: tool.AssistantTaskDispatch, Args: json.RawMessage(`{"title":"Review","prompt":"review"}`)})
+			if !result.Ok {
+				t.Fatal(result.Content)
+			}
+			eng.Wait()
+			agy, model := acp.Provider, "flash"
+			if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{Provider: &agy, Model: &model}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "assign", Status: store.TurnCompleted}); err != nil {
+				t.Fatal(err)
+			}
+			eng.wakeForAssistantTasks()
+			eng.Wait()
+			page, err := db.ListTurnsPage(ctx, sid, "", 3)
+			if err != nil || len(page.Turns) != 2 {
+				t.Fatalf("expected the returned work to start one more turn: %+v %v", page, err)
+			}
+			wake := page.Turns[1]
+			if wake.Provider != agy || wake.Model != model || wake.Status != store.TurnCompleted {
+				t.Fatalf("work result went to the wrong model: %+v", wake)
+			}
+			accepted, _, err := db.LookupSubmission(ctx, sid, wake.ClientMessageID)
+			if err != nil || accepted == nil {
+				t.Fatal("missing accepted result turn", err)
+			}
+			var config provider.ModelConfig
+			if err := json.Unmarshal(accepted.ModelConfig, &config); err != nil {
+				t.Fatal(err)
+			}
+			if config.LocalAgent == nil || config.LocalAgent.Source != assistantResultSource {
+				t.Fatal("result wake changed local-agent admission", config)
+			}
+			if source == remoteConversationSource && config.ConversationSource != source {
+				t.Fatal("provider switch lost remote scope", config)
+			}
+			wakeCtx := context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: agy, config: config})
+			defs, err := eng.ToolDefinitions(wakeCtx, sid, store.ModeChat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tool.HasDefinition(defs, tool.SessionRead) != (source == "desktop") {
+				t.Fatal("provider switch changed collaboration scope", source, defs)
+			}
+			for _, m := range wake.Messages {
+				if m.Role == store.RoleAssistant && strings.Contains(m.Text, "API_WORK_RESULT") {
+					return
+				}
+			}
+			t.Fatal("Antigravity did not receive the existing work result after the switch")
+		})
 	}
-	sid := p.Assistant.SessionID
-	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", Provider: "mock", Model: "model", ModelConfig: json.RawMessage(`{"conversationSource":"desktop"}`), UserText: "assign work"}); err != nil {
-		t.Fatal(err)
-	}
-	result := eng.executeAssistantTask(ctx, sid, "assign", tool.Call{CallID: "new", Name: tool.AssistantTaskDispatch, Args: json.RawMessage(`{"title":"Review","prompt":"review"}`)})
-	if !result.Ok {
-		t.Fatal(result.Content)
-	}
-	eng.Wait()
-	agy, model := acp.Provider, "flash"
-	if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{Provider: &agy, Model: &model}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "assign", Status: store.TurnCompleted}); err != nil {
-		t.Fatal(err)
-	}
-	eng.wakeForAssistantTasks()
-	eng.Wait()
-	page, err := db.ListTurnsPage(ctx, sid, "", 3)
-	if err != nil || len(page.Turns) != 2 {
-		t.Fatalf("expected the returned work to start one more turn: %+v %v", page, err)
-	}
-	wake := page.Turns[1]
-	if wake.Provider != agy || wake.Model != model || wake.Status != store.TurnCompleted {
-		t.Fatalf("work result went to the wrong model: %+v", wake)
-	}
-	for _, m := range wake.Messages {
-		if m.Role == store.RoleAssistant && strings.Contains(m.Text, "API_WORK_RESULT") {
-			return
-		}
-	}
-	t.Fatal("Antigravity did not receive the existing work result after the switch")
 }
 
 func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {

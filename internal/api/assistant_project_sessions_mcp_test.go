@@ -41,4 +41,30 @@ func TestDebugMCPAssistantProjectSessionDiscovery(t *testing.T) {
 	if json.Unmarshal([]byte(text), &listed) != nil || listed.ProjectID != project.ID || len(listed.Sessions) != 1 || listed.Sessions[0].ID != worker.ID || listed.Sessions[0].ActiveMode != store.ModeCode {
 		t.Fatalf("MCP did not discover the manually created project conversation: %s", text)
 	}
+	// Ordinary main-session bindings discover the common collaboration tools,
+	// while personal profile/project-management tools remain assistant-only.
+	peer := &store.Session{ID: "peer-project-session", Title: "Peer review", ProjectID: project.ID, Provider: "mock", Model: "mock-model"}
+	if err := fixture.store.CreateSession(ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	debugMCPBindingForTest(t, fixture.server.URL, map[string]string{"sessionID": worker.ID})
+	defs := debugMCPListForTest(t, fixture.server.URL)
+	for _, name := range []string{tool.SessionList, tool.SessionRead, tool.SessionSend} {
+		if _, ok := defs[name]; !ok {
+			t.Fatal("ordinary MCP binding is missing collaboration tool", name)
+		}
+	}
+	for name := range defs {
+		if tool.IsAssistantTool(name) {
+			t.Fatal("assistant-only tool leaked to ordinary MCP binding", name)
+		}
+	}
+	result = debugMCPCallForTest(t, fixture.server.URL, tool.SessionList, map[string]string{"query": "Peer"})
+	if len(result.Content) != 1 {
+		t.Fatal("unexpected ordinary discovery content", result.Content)
+	}
+	text, _ = result.Content[0]["text"].(string)
+	if json.Unmarshal([]byte(text), &listed) != nil || len(listed.Sessions) != 1 || listed.Sessions[0].ID != peer.ID {
+		t.Fatal("ordinary MCP did not discover its project peer", text)
+	}
 }

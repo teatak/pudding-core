@@ -573,5 +573,6 @@ CREATE TABLE IF NOT EXISTS assistant_task_dispatches (
  call_id TEXT NOT NULL,
  client_message_id TEXT NOT NULL UNIQUE,
  created_at INTEGER NOT NULL,
+ collect_result INTEGER NOT NULL DEFAULT 1,
  UNIQUE(source_turn_id,call_id)
 );

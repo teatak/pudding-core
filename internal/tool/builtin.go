@@ -375,7 +375,8 @@ func WithWeatherEndpoint(endpoint string) BuiltinOption {
 
 func BuiltinDefinitions() []provider.ToolDef {
 	defs := append(append(append(SubtaskDefinitions(), ScheduledTaskDefinitions()...), StudioDefinitions()...), builtinRunnerDefinitions()...)
-	return append(defs, AssistantDefinitions()...)
+	defs = append(defs, AssistantDefinitions()...)
+	return append(defs, SessionDefinitions()...)
 }
 
 const filePatchEditExample = `{"scope":"project","files":[{"path":"settings.go","action":"edit","hunks":[{"old_text":"func limit() int {\n\treturn 2","new_text":"func limit() int {\n\treturn 5"}]}]}`

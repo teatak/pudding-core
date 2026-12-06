@@ -10,6 +10,8 @@ import (
 )
 
 var chatCoreTools = map[string]bool{
+	SessionList:           true,
+	SessionRead:           true,
 	AssistantProject:      true,
 	AssistantTaskDispatch: true,
 	AssistantTaskList:     true,
@@ -26,7 +28,8 @@ var chatCoreTools = map[string]bool{
 }
 
 var workCoreTools = map[string]bool{
-	PlanUpdate: true,
+	PlanUpdate:  true,
+	SessionSend: true,
 }
 
 var codeCoreTools = map[string]bool{

@@ -121,7 +121,7 @@ export type ChildSession = z.infer<typeof childSession>;
 export const listChildSessionsResponse = z.object({ children: z.array(childSession) });
 
 export const assistantTask = z.object({
- taskID:z.string(), assistantSessionID:z.string(), sessionID:z.string(), title:z.string(), sourceTurnID:z.string(), clientMessageID:z.string(), turnID:z.string().optional(), status:z.enum(["queued","running","completed","failed","cancelled"]), summary:z.string().optional(), resultCollected:z.boolean(), createdAt:z.string(), pendingApprovals:z.number().int().nonnegative(), pendingUserInputs:z.number().int().nonnegative(),
+ taskID:z.string(), assistantSessionID:z.string(), sessionID:z.string(), title:z.string(), sourceTurnID:z.string(), clientMessageID:z.string(), turnID:z.string().optional(), status:z.enum(["queued","running","completed","failed","cancelled"]), summary:z.string().optional(), resultCollected:z.boolean(), collectResult:z.boolean().default(true), createdAt:z.string(), pendingApprovals:z.number().int().nonnegative(), pendingUserInputs:z.number().int().nonnegative(),
 });
 export type AssistantTask = z.infer<typeof assistantTask>;
 export const assistantTasksResponse = z.object({tasks:z.array(assistantTask)});
@@ -1603,3 +1603,4 @@ export const sessionPluginConnection = z.object({
  connectionID: z.string().optional(), required: z.boolean(), connections: z.array(pluginConnection),
 });
 export type SessionPluginConnection = z.infer<typeof sessionPluginConnection>;
+

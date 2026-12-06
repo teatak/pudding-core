@@ -259,7 +259,7 @@ func (s *Server) debugMCPSession(ctx context.Context, prepare bool) (*store.Sess
 }
 
 func isDebugMCPCompactDirectTool(name string) bool {
-	return debugMCPCompactCoreTools[name] || tool.IsAssistantTool(name)
+	return debugMCPCompactCoreTools[name] || tool.IsAssistantTool(name) || tool.IsSessionTool(name)
 }
 
 func debugMCPToolGroup(name string) string {
