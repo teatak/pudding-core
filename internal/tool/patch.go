@@ -32,6 +32,20 @@ const (
 	patchMaxPreparedItems = 128
 )
 
+type wireFilePatchArgs struct {
+	Scope             *string        `json:"scope,omitempty"`
+	ItemID            string         `json:"widget_id,omitempty"`
+	ExpectedDraftHash string         `json:"expectedDraftHash,omitempty"`
+	Files             []patchFileArg `json:"files,omitempty"`
+	Diff              *string        `json:"diff,omitempty"`
+	Relocate          *bool          `json:"relocate,omitempty"`
+	Path              *string        `json:"path,omitempty"`
+	OldText           *string        `json:"old_text,omitempty"`
+	NewText           *string        `json:"new_text,omitempty"`
+	Hunks             []patchHunkArg `json:"hunks,omitempty"`
+	StartLine         *int           `json:"start_line,omitempty"`
+}
+
 type filePatchArgs struct {
 	Scope             string         `json:"scope"`
 	ItemID            string         `json:"widget_id,omitempty"`
@@ -199,21 +213,70 @@ func normalizeFilePatchHunks(args *filePatchArgs) *toolArgumentError {
 }
 
 func decodeFilePatchArgs(raw json.RawMessage) (filePatchArgs, *toolArgumentError) {
-	var args filePatchArgs
-	if err := decodeToolArgumentObject(raw, &args, toolArgumentField{"scope", "string"}); err != nil {
-		return args, err
+	var wire wireFilePatchArgs
+	if err := decodeToolArgumentObject(raw, &wire); err != nil {
+		return filePatchArgs{}, err
 	}
+	scope := managedScopeProject
+	if wire.Scope != nil {
+		scope = *wire.Scope
+	} else if strings.TrimSpace(wire.ItemID) != "" || strings.TrimSpace(wire.ExpectedDraftHash) != "" {
+		scope = managedScopeWidget
+	}
+	args := filePatchArgs{
+		Scope:             scope,
+		ItemID:            wire.ItemID,
+		ExpectedDraftHash: wire.ExpectedDraftHash,
+		Files:             wire.Files,
+		Diff:              wire.Diff,
+		Relocate:          wire.Relocate,
+	}
+	hasShortcut := wire.Path != nil || wire.OldText != nil || wire.NewText != nil || wire.Hunks != nil || wire.StartLine != nil
 	var err *toolArgumentError
 	switch {
-	case args.Diff != nil && args.Files != nil:
+	case wire.Diff != nil && wire.Files != nil:
 		err = &toolArgumentError{kind: "conflicting_fields", field: "diff", detail: "files and diff are mutually exclusive", hint: "Provide either files or diff, not both."}
-	case args.Diff != nil:
-		args.Files, err = parseUnifiedPatch(*args.Diff, args.Relocate == nil || *args.Relocate)
-	case args.Relocate != nil:
-		err = &toolArgumentError{kind: "invalid_value", field: "relocate", detail: "top-level relocate applies only to diff input", hint: "For files input, set relocate on individual hunks."}
-	case args.Files == nil:
-		err = &toolArgumentError{kind: "missing_field", field: "files", expected: "array", detail: "files or diff is required", hint: "Provide a files array or a unified diff string."}
+	case hasShortcut && (wire.Files != nil || wire.Diff != nil):
+		err = &toolArgumentError{kind: "conflicting_fields", field: "path", detail: "top-level path/hunks/old_text/new_text cannot be combined with files or diff", hint: "Use either the single-file shortcut (path with old_text/new_text or hunks) or files/diff, not both."}
+	case hasShortcut:
+		switch {
+		case wire.Path == nil || strings.TrimSpace(*wire.Path) == "":
+			err = &toolArgumentError{kind: "path_required", field: "path", expected: "non-empty string", detail: "patch file path is required", hint: "Set a project file path and retry."}
+		case wire.Hunks != nil && (wire.OldText != nil || wire.NewText != nil):
+			err = &toolArgumentError{kind: "conflicting_fields", field: "hunks", detail: "top-level hunks cannot be combined with old_text/new_text", hint: "Provide either hunks or old_text/new_text, not both."}
+		case wire.Hunks != nil:
+			if wire.StartLine != nil {
+				err = &toolArgumentError{kind: "invalid_value", field: "start_line", detail: "top-level start_line applies only to old_text/new_text shortcut", hint: "Set start_line on individual entries inside hunks."}
+			} else if wire.Relocate != nil {
+				err = &toolArgumentError{kind: "invalid_value", field: "relocate", detail: "top-level relocate applies only to diff or old_text/new_text shortcut", hint: "Set relocate on individual entries inside hunks."}
+			} else {
+				args.Files = []patchFileArg{{Path: *wire.Path, Action: "edit", Hunks: wire.Hunks}}
+				err = normalizeFilePatchHunks(&args)
+			}
+		case wire.OldText != nil || wire.NewText != nil:
+			if wire.OldText == nil {
+				err = &toolArgumentError{kind: "hunk_old_lines_required", field: "old_text", expected: "string", detail: "old_text is required", hint: "Provide exact original old_text, or empty text with start_line to insert."}
+			} else if wire.NewText == nil {
+				err = &toolArgumentError{kind: "hunk_new_lines_required", field: "new_text", expected: "string", detail: "new_text is required", hint: "Provide replacement new_text, or empty text to delete old_text."}
+			} else {
+				args.Files = []patchFileArg{{Path: *wire.Path, Action: "edit", Hunks: []patchHunkArg{{StartLine: wire.StartLine, Relocate: wire.Relocate, OldText: wire.OldText, NewText: wire.NewText}}}}
+				err = normalizeFilePatchHunks(&args)
+			}
+		default:
+			err = &toolArgumentError{kind: "missing_field", field: "old_text", expected: "string", detail: "path shortcut requires old_text/new_text or hunks", hint: "Provide old_text and new_text (or hunks) for the target path."}
+		}
+	case wire.Diff != nil:
+		args.Files, err = parseUnifiedPatch(*wire.Diff, wire.Relocate == nil || *wire.Relocate)
+	case wire.Relocate != nil:
+		err = &toolArgumentError{kind: "invalid_value", field: "relocate", detail: "top-level relocate applies only to diff or old_text/new_text shortcut", hint: "For files input, set relocate on individual hunks."}
+	case wire.Files == nil:
+		err = &toolArgumentError{kind: "missing_field", field: "files", expected: "array", detail: "files, diff, or path shortcut is required", hint: "Provide path with old_text/new_text (or hunks), a files array, or a unified diff string."}
 	default:
+		for i := range args.Files {
+			if strings.TrimSpace(args.Files[i].Action) == "" && len(args.Files[i].Hunks) > 0 && args.Files[i].Content == nil {
+				args.Files[i].Action = "edit"
+			}
+		}
 		err = normalizeFilePatchHunks(&args)
 	}
 	if err != nil {
@@ -516,6 +579,132 @@ func restorePatchLineTabs(hunk patchHunkArg, lines []patchTextLine, filePath str
 	return hunk, nil
 }
 
+func commonLeadingWhitespace(lines []string) (string, bool) {
+	prefix := ""
+	hasNonBlank := false
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		leadingLen := 0
+		for leadingLen < len(line) && (line[leadingLen] == ' ' || line[leadingLen] == '\t') {
+			leadingLen++
+		}
+		leading := line[:leadingLen]
+		if !hasNonBlank {
+			prefix = leading
+			hasNonBlank = true
+			continue
+		}
+		n := min(len(prefix), len(leading))
+		i := 0
+		for i < n && prefix[i] == leading[i] {
+			i++
+		}
+		prefix = prefix[:i]
+	}
+	return prefix, hasNonBlank
+}
+
+// restorePatchBlockIndentation shifts a unique multi-line block whose relative
+// indentation matches verbatim but whose shared outer indentation differs.
+func restorePatchBlockIndentation(hunk patchHunkArg, lines []patchTextLine, filePath string, index int) (patchHunkArg, error) {
+	if hunk.oldEndings != nil || !hunk.allowsRelocation() || len(*hunk.OldLines) < 2 {
+		return hunk, nil
+	}
+	oldLines := *hunk.OldLines
+	newLines := *hunk.NewLines
+	requested := hunk.requestedStartLine()
+	if requested > 0 && requested-1+len(oldLines) <= len(lines) {
+		exactAtStart := true
+		for offset, expected := range oldLines {
+			if lines[requested-1+offset].text != expected {
+				exactAtStart = false
+				break
+			}
+		}
+		if exactAtStart {
+			return hunk, nil
+		}
+	}
+	if _, exactCount := patchExactCandidateLines(lines, oldLines); exactCount > 0 {
+		return hunk, nil
+	}
+	oldCommon, ok := commonLeadingWhitespace(oldLines)
+	if !ok {
+		return hunk, nil
+	}
+	for _, line := range newLines {
+		if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, oldCommon) {
+			return hunk, nil
+		}
+	}
+	deindentedOld := make([]string, len(oldLines))
+	for i, line := range oldLines {
+		if strings.TrimSpace(line) != "" {
+			deindentedOld[i] = strings.TrimPrefix(line, oldCommon)
+		}
+	}
+	window := make([]string, len(oldLines))
+	matches, matchStart, matchSrcCommon := 0, -1, ""
+	for i := 0; i+len(oldLines) <= len(lines); i++ {
+		blankMismatch := false
+		for j := range oldLines {
+			if (strings.TrimSpace(lines[i+j].text) == "") != (strings.TrimSpace(oldLines[j]) == "") {
+				blankMismatch = true
+				break
+			}
+			window[j] = lines[i+j].text
+		}
+		if blankMismatch {
+			continue
+		}
+		srcCommon, ok := commonLeadingWhitespace(window)
+		if !ok {
+			continue
+		}
+		matched := true
+		for j := range oldLines {
+			if strings.TrimSpace(oldLines[j]) == "" {
+				continue
+			}
+			if strings.TrimPrefix(window[j], srcCommon) != deindentedOld[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			matches++
+			matchStart = i
+			matchSrcCommon = srcCommon
+		}
+	}
+	if matches == 0 {
+		return hunk, nil
+	}
+	if matches > 1 {
+		return hunk, newPatchError("hunk_ambiguous_indentation", fmt.Sprintf("hunk %d matches %d blocks ignoring leading indentation in %s. Include exact surrounding lines and indentation to identify the target.", index+1, matches, filePath))
+	}
+	if (requested > 0 && requested != matchStart+1) || matchSrcCommon == oldCommon {
+		return hunk, nil
+	}
+	matchedOld := make([]string, len(oldLines))
+	for j := range oldLines {
+		matchedOld[j] = lines[matchStart+j].text
+	}
+	reindentedNew := make([]string, len(newLines))
+	for j, line := range newLines {
+		if strings.TrimSpace(line) == "" {
+			reindentedNew[j] = line
+			continue
+		}
+		reindentedNew[j] = matchSrcCommon + strings.TrimPrefix(line, oldCommon)
+	}
+	hunk.OldLines = &matchedOld
+	hunk.NewLines = &reindentedNew
+	return hunk, nil
+}
+
 func applyPatchHunks(content, filePath string, hunks []patchHunkArg) (string, []patchHunkRelocation, error) {
 	if len(hunks) == 0 || len(hunks) > patchMaxHunksPerFile {
 		return "", nil, newPatchError("invalid_hunks", "patch hunks must contain between 1 and 64 entries: "+filePath)
@@ -532,6 +721,10 @@ func applyPatchHunks(content, filePath string, hunks []patchHunkArg) (string, []
 	var relocations []patchHunkRelocation
 	for index, hunk := range hunks {
 		hunk, err := restorePatchLineTabs(hunk, lines, filePath, index)
+		if err != nil {
+			return "", nil, err
+		}
+		hunk, err = restorePatchBlockIndentation(hunk, lines, filePath, index)
 		if err != nil {
 			return "", nil, err
 		}

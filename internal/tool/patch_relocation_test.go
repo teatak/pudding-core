@@ -224,3 +224,83 @@ func TestPatchRelocationPreviewBounds(t *testing.T) {
 		t.Fatal("relocation preview exceeded budget")
 	}
 }
+
+func TestFilePatchMultilineBlockIndentationRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, original, oldText, newText, want, reason string
+		startLine                                      int
+	}{
+		{
+			name:     "omitted outer tabs on multiline block",
+			original: "func f() {\n\t\tif ok {\n\t\t\treturn 1\n\t\t}\n}\n",
+			oldText:  "if ok {\n\treturn 1\n}",
+			newText:  "if ok {\n\treturn 2\n}",
+			want:     "func f() {\n\t\tif ok {\n\t\t\treturn 2\n\t\t}\n}\n",
+		},
+		{
+			name:     "omitted outer spaces on multiline block",
+			original: "function f() {\n    if (ok) {\n      return 1;\n    }\n}\n",
+			oldText:  "if (ok) {\n  return 1;\n}",
+			newText:  "if (ok) {\n  return 2;\n}",
+			want:     "function f() {\n    if (ok) {\n      return 2;\n    }\n}\n",
+		},
+		{
+			name:     "partial outer tabs shifted by +1 tab",
+			original: "func f() {\n\t\tif ok {\n\t\t\treturn 1\n\t\t}\n}\n",
+			oldText:  "\tif ok {\n\t\treturn 1\n\t}",
+			newText:  "\tif ok {\n\t\treturn 2\n\t}",
+			want:     "func f() {\n\t\tif ok {\n\t\t\treturn 2\n\t\t}\n}\n",
+		},
+		{
+			name:     "two blocks at different indent levels fail as ambiguous",
+			original: "if ok {\n\treturn 1\n}\nfunc g() {\n\tif ok {\n\t\treturn 1\n\t}\n}\n",
+			oldText:  "  if ok {\n  \treturn 1\n  }",
+			newText:  "  if ok {\n  \treturn 2\n  }",
+			reason:   "hunk_ambiguous_indentation",
+		},
+		{
+			name:      "explicit wrong start_line does not relocate via inferred indentation",
+			original:  "head()\n\t\tif ok {\n\t\t\treturn 1\n\t\t}\n",
+			startLine: 1,
+			oldText:   "if ok {\n\treturn 1\n}",
+			newText:   "if ok {\n\treturn 2\n}",
+			reason:    "hunk_lines_mismatch",
+		},
+		{
+			name:     "replacement dedenting outside oldCommon stays exact",
+			original: "\t\tif ok {\n\t\t\treturn 1\n\t\t}\n",
+			oldText:  "\tif ok {\n\t\treturn 1\n\t}",
+			newText:  "if ok {\n\treturn 2\n}",
+			reason:   "hunk_lines_mismatch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "code.go")
+			writePatchTestFile(t, path, tc.original)
+			runner := NewBuiltinRunner()
+			defer runner.Close()
+			args := map[string]any{
+				"path":     "code.go",
+				"old_text": tc.oldText,
+				"new_text": tc.newText,
+			}
+			if tc.startLine != 0 {
+				args["start_line"] = tc.startLine
+			}
+			result := patchTestCall(runner, "indent", root, FilePatch, args)
+			if tc.reason != "" {
+				if result.Ok || decodeToolResult(t, result)["reason"] != tc.reason {
+					t.Fatalf("unexpected result: ok=%v content=%s", result.Ok, result.Content)
+				}
+				if readPatchTestFile(t, path) != tc.original {
+					t.Fatal("failed indentation recovery modified file")
+				}
+				return
+			}
+			if !result.Ok || readPatchTestFile(t, path) != tc.want {
+				t.Fatalf("multiline indentation recovery failed: ok=%v content=%s actual=%q want=%q", result.Ok, result.Content, readPatchTestFile(t, path), tc.want)
+			}
+		})
+	}
+}

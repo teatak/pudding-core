@@ -1,5 +1,7 @@
 package tool
 
+import "strings"
+
 const (
 	patchRecoveryMaxCandidates = 5
 	patchRecoveryContextLines  = 5
@@ -9,15 +11,17 @@ const (
 // Candidate matching is shared by recovery diagnostics and default exact
 // relocation. Only a unique exact non-empty block can be relocated.
 type patchHunkRecovery struct {
-	Path                string                     `json:"path"`
-	Hunk                int                        `json:"hunk"` // One-based, within this file.
-	StartLine           int                        `json:"startLine,omitempty"`
-	FileLineCount       int                        `json:"fileLineCount"`
-	ExactMatchCount     int                        `json:"exactMatchCount"`
-	Candidates          []patchRecoveryCandidate   `json:"candidates"`
-	CandidatesTruncated bool                       `json:"candidatesTruncated,omitempty"`
-	Mismatch            *patchHunkMismatch         `json:"mismatch,omitempty"`
-	Context             []patchRecoveryContextLine `json:"context"`
+	Path                    string                     `json:"path"`
+	Hunk                    int                        `json:"hunk"` // One-based, within this file.
+	StartLine               int                        `json:"startLine,omitempty"`
+	FileLineCount           int                        `json:"fileLineCount"`
+	ExactMatchCount         int                        `json:"exactMatchCount"`
+	Candidates              []patchRecoveryCandidate   `json:"candidates"`
+	CandidatesTruncated     bool                       `json:"candidatesTruncated,omitempty"`
+	NearCandidates          []patchRecoveryCandidate   `json:"nearCandidates,omitempty"`
+	NearCandidatesTruncated bool                       `json:"nearCandidatesTruncated,omitempty"`
+	Mismatch                *patchHunkMismatch         `json:"mismatch,omitempty"`
+	Context                 []patchRecoveryContextLine `json:"context"`
 }
 
 type patchRecoveryCandidate struct {
@@ -53,6 +57,15 @@ func newPatchHunkError(reason, detail, path string, index int, hunk patchHunkArg
 	}
 	for _, start := range candidates {
 		recovery.Candidates = append(recovery.Candidates, patchRecoveryCandidate{StartLine: start, Context: patchRecoveryContext(lines, start-1)})
+	}
+	if count == 0 {
+		if nearStarts, nearCount := patchNearCandidateLines(lines, oldLines); nearCount > 0 {
+			recovery.NearCandidates = make([]patchRecoveryCandidate, 0, len(nearStarts))
+			for _, start := range nearStarts {
+				recovery.NearCandidates = append(recovery.NearCandidates, patchRecoveryCandidate{StartLine: start, Context: patchRecoveryContext(lines, start-1)})
+			}
+			recovery.NearCandidatesTruncated = nearCount > len(nearStarts)
+		}
 	}
 	center := hunk.requestedStartLine() - 1
 	if mismatchOffset >= 0 {
@@ -92,27 +105,55 @@ func (r *patchHunkRecovery) hint() string {
 		matchHint = "One exact source block was found, but its diagnostic context is truncated."
 	} else if r.ExactMatchCount > 1 {
 		matchHint = "Multiple exact source blocks were found; use surrounding context to disambiguate, not proximity alone."
+	} else if len(r.NearCandidates) > 0 {
+		matchHint = "No exact non-empty source block was found, but matching lines with different indentation appear in recovery.nearCandidates; inspect their exact indentation."
 	}
 	return "No files were changed. " + matchHint + " Read a fresh builtin_file_slice with order=natural around the intended target, then rebuild hunks against the current pre-patch file. Do not use truncated diagnostic text as source lines."
 }
 
-func patchExactCandidateLines(lines []patchTextLine, oldLines []string, optionalEndings ...[]string) ([]int, int) {
-	candidates := make([]int, 0, patchRecoveryMaxCandidates)
+func patchNearCandidateLines(lines []patchTextLine, oldLines []string) ([]int, int) {
 	if len(oldLines) == 0 || len(oldLines) > len(lines) {
-		return candidates, 0
+		return nil, 0
 	}
-	// KMP over whole lines bounds the scan even for large, repetitive files.
-	// Equality is identical to the apply path, including whitespace and blank lines.
+	trimmedOld := make([]string, len(oldLines))
+	hasNonBlank := false
+	for i, line := range oldLines {
+		trimmed := strings.TrimSpace(line)
+		trimmedOld[i] = trimmed
+		if trimmed != "" {
+			hasNonBlank = true
+		}
+	}
+	if !hasNonBlank {
+		return nil, 0
+	}
+	return patchKMPCandidateLines(lines, len(trimmedOld),
+		func(i, j int) bool { return trimmedOld[i] == trimmedOld[j] },
+		func(line patchTextLine, i int) bool { return strings.TrimSpace(line.text) == trimmedOld[i] },
+	)
+}
+
+func patchExactCandidateLines(lines []patchTextLine, oldLines []string, optionalEndings ...[]string) ([]int, int) {
+	if len(oldLines) == 0 || len(oldLines) > len(lines) {
+		return make([]int, 0, patchRecoveryMaxCandidates), 0
+	}
 	var endings []string
 	if len(optionalEndings) > 0 {
 		endings = optionalEndings[0]
 	}
-	equalOld := func(i, j int) bool { return oldLines[i] == oldLines[j] && (endings == nil || endings[i] == endings[j]) }
-	equalLine := func(line patchTextLine, i int) bool {
-		return line.text == oldLines[i] && (endings == nil || line.ending == endings[i])
-	}
-	prefix := make([]int, len(oldLines))
-	for i, matched := 1, 0; i < len(oldLines); i++ {
+	return patchKMPCandidateLines(lines, len(oldLines),
+		func(i, j int) bool { return oldLines[i] == oldLines[j] && (endings == nil || endings[i] == endings[j]) },
+		func(line patchTextLine, i int) bool {
+			return line.text == oldLines[i] && (endings == nil || line.ending == endings[i])
+		},
+	)
+}
+
+func patchKMPCandidateLines(lines []patchTextLine, patternLen int, equalOld func(int, int) bool, equalLine func(patchTextLine, int) bool) ([]int, int) {
+	candidates := make([]int, 0, patchRecoveryMaxCandidates)
+	// KMP over whole lines bounds the scan even for large, repetitive files.
+	prefix := make([]int, patternLen)
+	for i, matched := 1, 0; i < patternLen; i++ {
 		for matched > 0 && !equalOld(i, matched) {
 			matched = prefix[matched-1]
 		}
@@ -129,10 +170,10 @@ func patchExactCandidateLines(lines []patchTextLine, oldLines []string, optional
 		if equalLine(line, matched) {
 			matched++
 		}
-		if matched == len(oldLines) {
+		if matched == patternLen {
 			count++
 			if len(candidates) < patchRecoveryMaxCandidates {
-				candidates = append(candidates, i-len(oldLines)+2)
+				candidates = append(candidates, i-patternLen+2)
 			}
 			matched = prefix[matched-1]
 		}

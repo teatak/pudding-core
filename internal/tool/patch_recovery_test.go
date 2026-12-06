@@ -19,10 +19,12 @@ type patchRecoveryPayload struct {
 		Hunk                int
 		StartLine           int
 		FileLineCount       int
-		ExactMatchCount     int
-		Candidates          []patchRecoveryCandidate
-		CandidatesTruncated bool
-		Mismatch            *struct {
+		ExactMatchCount         int
+		Candidates              []patchRecoveryCandidate
+		CandidatesTruncated     bool
+		NearCandidates          []patchRecoveryCandidate
+		NearCandidatesTruncated bool
+		Mismatch                *struct {
 			Line              int
 			Expected          string
 			Actual            string
@@ -244,4 +246,49 @@ func patchCandidateStarts(candidates []patchRecoveryCandidate) []int {
 		starts = append(starts, candidate.StartLine)
 	}
 	return starts
+}
+
+func TestFilePatchRecoveryNearCandidatesOnIndentationMismatch(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "notes.go")
+	writePatchTestFile(t, path, "func run() int {\n\t\tif ok {\n\t\t\treturn 1\n\t\t}\n\treturn 0\n}\n")
+	runner := NewBuiltinRunner()
+	defer runner.Close()
+	result := patchTestCall(runner, "near", root, FilePatch, map[string]any{
+		"path":     "notes.go",
+		"old_text": "  if ok {\n    return 1\n  }",
+		"new_text": "  if ok {\n    return 2\n  }",
+	})
+	payload := decodePatchRecovery(t, result)
+	r := payload.Recovery
+	if r.ExactMatchCount != 0 || len(r.Candidates) != 0 {
+		t.Fatalf("expected zero exact candidates: %s", result.Content)
+	}
+	if !slices.Equal(patchCandidateStarts(r.NearCandidates), []int{2}) || len(r.NearCandidates[0].Context) == 0 {
+		t.Fatalf("missing nearCandidates on indentation mismatch: %s", result.Content)
+	}
+	if r.NearCandidates[0].Context[1].Text != "\t\tif ok {" {
+		t.Fatalf("nearCandidates context did not show real tab lines: %+v", r.NearCandidates[0].Context)
+	}
+	if !strings.Contains(payload.Hint, "recovery.nearCandidates") {
+		t.Fatalf("hint did not mention recovery.nearCandidates: %s", payload.Hint)
+	}
+
+	// Oversized recovery payload must still preserve nearCandidates in model previews.
+	largeErr := map[string]any{
+		"ok": false, "reason": "hunk_lines_mismatch", "detail": "indent mismatch",
+		"padding": strings.Repeat("x", 20000),
+		"recovery": map[string]any{
+			"path": "notes.go", "hunk": 1, "fileLineCount": 6, "exactMatchCount": 0,
+			"candidates":     []any{},
+			"nearCandidates": r.NearCandidates,
+		},
+	}
+	preview := ModelResultContent(FilePatch, false, jsonString(largeErr), "t1", "c1", true)
+	decodedPreview := decodeToolResult(t, Result{Content: preview})
+	previewRecovery := decodedPreview["recovery"].(map[string]any)
+	near, ok := previewRecovery["nearCandidates"].([]any)
+	if !ok || len(near) != 1 || near[0].(map[string]any)["startLine"] != float64(2) {
+		t.Fatalf("truncated preview dropped nearCandidates: %s", preview)
+	}
 }

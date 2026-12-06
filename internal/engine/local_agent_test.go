@@ -1820,6 +1820,13 @@ func TestLocalHostPromptCodeSearchGuidanceScope(t *testing.T) {
 		if hasSearch != tc.wantSearch {
 			t.Fatalf("%s: search guidance = %v, want %v:\n%s", tc.id, hasSearch, tc.wantSearch, got)
 		}
+		hasEdit := strings.Contains(got, "builtin_file_patch") && strings.Contains(got, "builtin_file_write")
+		if hasEdit != tc.wantSearch {
+			t.Fatalf("%s: edit guidance = %v, want %v:\n%s", tc.id, hasEdit, tc.wantSearch, got)
+		}
+		if strings.Contains(strings.ToLower(got), "plan mode") {
+			t.Fatalf("%s: unexpected plan mode prohibition:\n%s", tc.id, got)
+		}
 		if !strings.Contains(got, "includeInstructions:false") {
 			t.Fatalf("%s: missing includeInstructions:false guidance:\n%s", tc.id, got)
 		}

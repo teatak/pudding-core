@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1107,4 +1108,108 @@ func assertNoPatchTempFiles(t *testing.T, root string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestFilePatchSingleFileShortcutsAndDefaults(t *testing.T) {
+	t.Run("flat single-hunk shortcut applies and integrates with policy and tracking", func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "notes.txt")
+		writePatchTestFile(t, path, "alpha\nbeta\ngamma\n")
+		raw := json.RawMessage(`{"path":"notes.txt","old_text":"beta","new_text":"BETA"}`)
+
+		risk, ok := ClassifyToolCall(FilePatch, raw)
+		if !ok || risk.Class != RiskClassWrite || risk.Scope != managedScopeProject || !slices.Equal(risk.Paths, []string{"notes.txt"}) {
+			t.Fatalf("unexpected risk classification for shortcut: ok=%v risk=%+v", ok, risk)
+		}
+		call := Call{SessionID: "shortcut", TurnID: "turn", CallID: "call-1", Name: FilePatch, Args: raw, ProjectDirs: []string{root}}
+		tracking, tracked := MutationTrackingForCall(call)
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantTarget := filepath.Join(resolvedRoot, "notes.txt")
+		if !tracked || !slices.Equal(tracking.Targets, []string{wantTarget}) {
+			t.Fatalf("unexpected mutation tracking for shortcut: tracked=%v tracking=%+v want=%q", tracked, tracking, wantTarget)
+		}
+
+		runner := NewBuiltinRunner()
+		defer runner.Close()
+		if _, err := runner.ApprovalDetails(context.Background(), call); err != nil {
+			t.Fatalf("ApprovalDetails failed: %v", err)
+		}
+		result := runner.Call(context.Background(), call)
+		if !result.Ok || readPatchTestFile(t, path) != "alpha\nBETA\ngamma\n" {
+			t.Fatalf("shortcut patch failed: ok=%v content=%s actual=%q", result.Ok, result.Content, readPatchTestFile(t, path))
+		}
+	})
+
+	t.Run("flat multi-hunk shortcut and files action/scope defaults", func(t *testing.T) {
+		root := t.TempDir()
+		path := filepath.Join(root, "notes.txt")
+		writePatchTestFile(t, path, "one\ntwo\nthree\nfour\n")
+		runner := NewBuiltinRunner()
+		defer runner.Close()
+
+		multi := patchTestCall(runner, "shortcut", root, FilePatch, map[string]any{
+			"path": "notes.txt",
+			"hunks": []map[string]any{
+				{"old_text": "one", "new_text": "ONE"},
+				{"old_text": "three", "new_text": "THREE"},
+			},
+		})
+		if !multi.Ok || readPatchTestFile(t, path) != "ONE\ntwo\nTHREE\nfour\n" {
+			t.Fatalf("multi-hunk shortcut failed: ok=%v content=%s actual=%q", multi.Ok, multi.Content, readPatchTestFile(t, path))
+		}
+
+		withDefaults := patchTestCall(runner, "shortcut", root, FilePatch, map[string]any{
+			"files": []map[string]any{{
+				"path":  "notes.txt",
+				"hunks": []map[string]any{{"old_text": "two", "new_text": "TWO"}},
+			}},
+		})
+		if !withDefaults.Ok || readPatchTestFile(t, path) != "ONE\nTWO\nTHREE\nfour\n" {
+			t.Fatalf("defaulted scope/action failed: ok=%v content=%s actual=%q", withDefaults.Ok, withDefaults.Content, readPatchTestFile(t, path))
+		}
+	})
+
+	t.Run("shortcut and scope validation errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, args, kind, field, expected string
+			hasOffset                           bool
+		}{
+			{name: "path and files conflict", args: `{"path":"notes.txt","files":[]}`, kind: "conflicting_fields", field: "path"},
+			{name: "hunks and old_text conflict", args: `{"path":"notes.txt","hunks":[{"old_text":"a","new_text":"b"}],"old_text":"a","new_text":"b"}`, kind: "conflicting_fields", field: "hunks"},
+			{name: "missing new_text", args: `{"path":"notes.txt","old_text":"a"}`, kind: "hunk_new_lines_required", field: "new_text", expected: "string"},
+			{name: "invalid scope", args: `{"scope":"bad","path":"notes.txt","old_text":"a","new_text":"b"}`, kind: "invalid_scope", field: "scope", expected: "project or widget"},
+			{name: "empty scope", args: `{"scope":"","path":"notes.txt","old_text":"a","new_text":"b"}`, kind: "invalid_scope", field: "scope", expected: "project or widget"},
+			{name: "null shortcut old_text", args: `{"path":"notes.txt","old_text":null,"new_text":"b"}`, kind: "invalid_type", field: "old_text", expected: "string", hasOffset: true},
+			{name: "null shortcut path", args: `{"path":null,"old_text":"a","new_text":"b"}`, kind: "invalid_type", field: "path", expected: "string", hasOffset: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				result := NewBuiltinRunner().Call(context.Background(), Call{
+					SessionID:   "shortcut_err",
+					TurnID:      "turn_err",
+					CallID:      "call_err",
+					Name:        FilePatch,
+					Args:        json.RawMessage(tc.args),
+					ProjectDirs: []string{t.TempDir()},
+				})
+				if result.Ok {
+					t.Fatalf("invalid args succeeded: %s", result.Content)
+				}
+				payload := decodeToolResult(t, result)
+				if payload["reason"] != "invalid_arguments" || payload["errorKind"] != tc.kind || payload["field"] != tc.field {
+					t.Fatalf("unexpected error payload: %+v", payload)
+				}
+				if tc.expected != "" && payload["expected"] != tc.expected {
+					t.Fatalf("expected=%v want %q: %+v", payload["expected"], tc.expected, payload)
+				}
+				if tc.hasOffset {
+					if offset, ok := payload["offset"].(float64); !ok || offset <= 0 {
+						t.Fatalf("missing parse offset: %+v", payload)
+					}
+				}
+			})
+		}
+	})
 }

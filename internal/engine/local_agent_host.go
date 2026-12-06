@@ -80,9 +80,9 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	if sess.PendingTitleTurnID != "" && sess.PendingTitleTurnID == turn.TurnID {
 		toolGuidance = `On this first user turn, immediately call run_tool with {"tool":"builtin_set_turn_topic","arguments":{"title":"<short title>"}} (2-12 Chinese characters or 2-6 words in the user's language; no discover_tools needed) before or alongside your first step; do not defer it to the end of a multi-step task. Otherwise do not call tools for greetings or requests that need no tools.`
 	}
-	codeSearchGuidance := ""
+	codeToolGuidance := ""
 	if antigravity && sess.ActiveMode == store.ModeCode {
-		codeSearchGuidance = " In Code mode, prefer Pudding's builtin_file_search, builtin_file_list, and builtin_code_* (LSP definition, references, symbols, diagnostics) over shell grep/find; fetch their schemas once in a single discover_tools(queries:[...]) batch and reuse them via run_tool."
+		codeToolGuidance = " In Code mode, prefer Pudding's builtin_file_search, builtin_file_list, and builtin_code_* (LSP definition, references, symbols, diagnostics) over shell grep/find, and prefer builtin_file_patch (single-file shortcut path+old_text/new_text, or files[] to batch same-root edits atomically) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo; fetch their schemas once in a single discover_tools(queries:[...]) batch and reuse them via run_tool."
 	}
 	current, err := json.Marshal(contextPayload)
 	if err != nil {
@@ -93,7 +93,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 		"Current projectInstructions and userInstructions (from <home>/pudding.md, lower priority than system/tool rules) are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
 		"%s%s Use discover_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema (set includeInstructions:false to list the catalog while skipping unchanged instructions); call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
 		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call run_tool directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
-		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server.\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, codeSearchGuidance, current), nil
+		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server.\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, codeToolGuidance, current), nil
 }
 
 // IncludeGuide compares the selected document, not the load operation's status or account metadata.

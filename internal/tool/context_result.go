@@ -125,13 +125,16 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 		// Keep the exact candidate coordinates even when diagnostic source lines
 		// require a preview. The canonical result remains the source for readback.
 		coordinates := make(map[string]json.RawMessage)
-		for _, key := range []string{"path", "hunk", "startLine", "fileLineCount", "exactMatchCount", "candidatesTruncated", "mismatch", "context"} {
+		for _, key := range []string{"path", "hunk", "startLine", "fileLineCount", "exactMatchCount", "candidatesTruncated", "nearCandidatesTruncated", "mismatch", "context"} {
 			if value, exists := recovery[key]; exists && len(value) <= 1024 {
 				coordinates[key] = value
 			}
 		}
-		var candidates []map[string]json.RawMessage
-		if json.Unmarshal(recovery["candidates"], &candidates) == nil {
+		copyCandidates := func(field string) {
+			var candidates []map[string]json.RawMessage
+			if json.Unmarshal(recovery[field], &candidates) != nil {
+				return
+			}
 			candidates = candidates[:min(len(candidates), patchRecoveryMaxCandidates)]
 			for _, candidate := range candidates {
 				for key, value := range candidate {
@@ -140,8 +143,10 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 					}
 				}
 			}
-			coordinates["candidates"] = resultJSON(candidates)
+			coordinates[field] = resultJSON(candidates)
 		}
+		copyCandidates("candidates")
+		copyCandidates("nearCandidates")
 		if len(coordinates) > 0 {
 			preview["recovery"] = coordinates
 		}
