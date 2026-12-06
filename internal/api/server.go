@@ -901,6 +901,9 @@ func (s *Server) archiveSession(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
+	// Queued assignments are already cancelled, even if joining work fails.
+	// An idle target has no finishing turn to notify their source conversations.
+	defer s.engine.AssignedWorkChanged()
 	children, err := s.cancelSessionWork(c.Request.Context(), id)
 	if err != nil {
 		return s.fail(c, err)

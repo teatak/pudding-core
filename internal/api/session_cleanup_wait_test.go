@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -374,6 +375,142 @@ func TestSessionArchiveCancelledWaitCanRetryCleanup(t *testing.T) {
 	default:
 	}
 	assertNoSessionLifecycleEntries(t, srv)
+}
+
+func TestSessionArchiveNotifiesQueuedAssignmentSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		collect bool
+	}{
+		{"collect", true},
+		{"no_collect", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ms := storetest.New(t)
+			if err := ms.PutProviderProfile(ctx, &store.ProviderProfile{
+				ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "m"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"source", "target"} {
+				if err := ms.CreateSession(ctx, &store.Session{
+					ID: id, Title: id, Provider: "mock", Model: "m",
+					ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			homeDir := t.TempDir()
+			hub := event.NewHub()
+			eng := engine.New(ms, hub, registry.Static(mock.New(mock.WithDelay(0))), ms, engine.WithAttachmentHome(homeDir))
+			t.Cleanup(func() { eng.Stop(); eng.Wait() })
+			srv := New(eng, ms, ms, hub).WithHome(homeDir)
+
+			// The user edits a queued message while the target's current turn
+			// finishes. That editing head keeps subsequent assignments queued.
+			if _, err := ms.BeginTurn(ctx, store.BeginTurnInput{
+				SessionID: "target", TurnID: "target-turn", ClientMessageID: "target-input",
+				UserMessageID: "target-message", UserText: "Current work", Mode: store.ModeWork,
+				Provider: "mock", Model: "m",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ms.QueueInput(ctx, store.QueueInputInput{
+				SessionID: "target", ClientMessageID: "draft", Text: "Next message",
+				Provider: "mock", Model: "m", Mode: store.ModeWork,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			editing := store.QueuedInputEditing
+			if _, err := ms.UpdateQueuedInput(ctx, store.UpdateQueuedInputInput{
+				SessionID: "target", ClientMessageID: "draft", Status: &editing,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ms.FinishTurn(ctx, store.FinishTurnInput{TurnID: "target-turn", Status: store.TurnCompleted, Mode: store.ModeWork}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ms.BeginTurn(ctx, store.BeginTurnInput{
+				SessionID: "source", TurnID: "source-turn", ClientMessageID: "source-input",
+				UserMessageID: "source-message", UserText: "Delegate work", Mode: store.ModeWork,
+				Provider: "mock", Model: "m", ModelConfig: []byte(`{"conversationSource":"desktop"}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			target, err := ms.GetSession(ctx, "target")
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := ms.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{
+				AssistantSessionID: "source", SourceTurnID: "source-turn", CallID: "send",
+				Title: "Queued review", Session: target, CollectResult: &tc.collect,
+				Input: store.QueueInputInput{
+					SessionID: "target", ClientMessageID: "assigned-input", Text: "Review the change",
+					Provider: "mock", Model: "m", Mode: store.ModeWork,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ms.FinishTurn(ctx, store.FinishTurnInput{TurnID: "source-turn", Status: store.TurnCompleted, Mode: store.ModeWork}); err != nil {
+				t.Fatal(err)
+			}
+			eng.TryDrainQueued("target")
+			queued, err := ms.ListQueuedInputs(ctx, "target")
+			if err != nil || len(queued) != 2 || queued[0].Status != store.QueuedInputEditing || queued[1].ClientMessageID != run.ClientMessageID || queued[1].Status != store.QueuedInputQueued {
+				t.Fatalf("idle target queue: %+v %v", queued, err)
+			}
+
+			request := httptest.NewRequest(http.MethodPost, "/sessions/target/archive", nil)
+			request.Header.Set("Authorization", "Bearer "+testToken)
+			response := httptest.NewRecorder()
+			srv.Handler(testToken, nil).ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("archive: %d %s", response.Code, response.Body.String())
+			}
+			// Only archive can start the result turn: no unrelated turn or
+			// recovery runs, and the test never explicitly collects results.
+			eng.Wait()
+			runs, err := ms.ListAssistantTaskRuns(ctx, "source")
+			if err != nil || len(runs) != 1 || runs[0].TaskID != run.TaskID || runs[0].Status != "cancelled" || runs[0].TurnID != "" || runs[0].ResultCollected != tc.collect {
+				t.Fatalf("archived assignment: %+v %v", runs, err)
+			}
+			turns, err := ms.ListTurnsPage(ctx, "source", "", 10)
+			wantTurns := 1
+			if tc.collect {
+				wantTurns++
+			}
+			if err != nil || len(turns.Turns) != wantTurns {
+				t.Fatalf("source turns: %+v %v, want %d", turns, err, wantTurns)
+			}
+			if tc.collect {
+				wake := turns.Turns[1]
+				if wake.ClientMessageID != "assistant_task_wake_"+run.ResultMessageID() || wake.Status != store.TurnCompleted {
+					t.Fatalf("unexpected result turn: %+v", wake)
+				}
+			}
+			messages, err := ms.ListMessages(ctx, "source", 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resultCount := 0
+			for _, message := range messages {
+				if message.Kind != "assistant_task_result" {
+					continue
+				}
+				resultCount++
+				if message.ID != run.ResultMessageID() || message.SessionID != "source" || message.Role != store.RoleSystem ||
+					!strings.Contains(message.Text, "task "+run.TaskID+",") ||
+					!strings.Contains(message.Text, "session target, dispatched input "+run.ClientMessageID+", turn , status cancelled.") {
+					t.Fatalf("incorrect cancellation receipt: %+v", message)
+				}
+			}
+			if resultCount != wantTurns-1 {
+				t.Fatalf("source received %d results, want %d", resultCount, wantTurns-1)
+			}
+		})
+	}
 }
 
 func TestSessionCleanupDeletesOnlyRequestedChild(t *testing.T) {
