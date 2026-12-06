@@ -119,6 +119,11 @@ func TestSandboxToolchainPATHApproval(t *testing.T) {
 		{`printf '%s\n' test && PATH="/usr/bin:$PATH" go test`, true},
 		{`printf "%s\n" test && PATH="/usr/bin:$PATH" go test`, true},
 		{`printf -- '-v%s' test && PATH="/usr/bin:$PATH" go test`, true},
+		{`cd web && PATH="/usr/bin:$PATH" npm run build -- --outDir "${TMPDIR:-/tmp}/dist"`, true},
+		{`PATH="/usr/bin:$PATH" npm run build -- --outDir "${TMPDIR-/tmp}/dist"`, true},
+		{`PATH="/usr/bin:$PATH" npm run build -- --outDir "${TMPDIR:=/tmp}/dist"`, false},
+		{`PATH="/usr/bin:$PATH" npm run build -- --outDir "${TMPDIR:-$(pwd)}/dist"`, false},
+		{`unset PATH && PATH="/usr/bin:$PATH" npm run build -- --outDir "${TMPDIR:-/tmp}/dist"`, false},
 	} {
 		raw, _ := json.Marshal(map[string]any{"scope": "project", "cwd": project, "command": tc.command})
 		risk, ok := ClassifyToolCallForProject(CommandRun, raw, roots)

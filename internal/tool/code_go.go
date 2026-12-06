@@ -15,6 +15,8 @@ import (
 
 const maxCodeDocumentBytes = 2 << 20
 
+var errUnsupportedCodeFile = errors.New("unsupported source file")
+
 type GoServerResolver func(languageRoot string) (lsp.ServerSpec, error)
 
 type resolvedCodeTarget struct {
@@ -88,6 +90,9 @@ func (r *BuiltinRunner) resolveCodeTarget(call Call, rawPath, language string, a
 	if language != "" && language != "go" && language != "typescript" {
 		return resolvedCodeTarget{}, fmt.Errorf("language_not_supported: %s", language)
 	}
+	if strings.TrimSpace(rawPath) == "" {
+		rawPath = "."
+	}
 	root, target, _, err := resolveProjectPath(call.ProjectDirs, rawPath, allowDirectory, false)
 	if err != nil {
 		return resolvedCodeTarget{}, err
@@ -123,7 +128,7 @@ func (r *BuiltinRunner) resolveCodeTarget(call Call, rawPath, language string, a
 	} else {
 		inferredLanguage, inferredDocumentID := codeLanguageForPath(target)
 		if inferredLanguage == "" {
-			return resolvedCodeTarget{}, errors.New("language_not_supported: target is not a supported source file")
+			return resolvedCodeTarget{}, fmt.Errorf("language_not_supported: %w %q. Use a Go, TypeScript/TSX, or JavaScript/JSX file.", errUnsupportedCodeFile, rawPath)
 		}
 		if language != "" && language != inferredLanguage {
 			return resolvedCodeTarget{}, fmt.Errorf("language_not_supported: %s does not match %s", language, filepath.Ext(target))

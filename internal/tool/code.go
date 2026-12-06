@@ -105,9 +105,9 @@ func (r *BuiltinRunner) codeSymbols(ctx context.Context, call Call) Result {
 	if err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
-	target, failed := r.codeTarget(out, call, args.Path, args.Language, true)
-	if failed != nil {
-		return *failed
+	target, err := r.resolveCodeTarget(call, args.Path, args.Language, true)
+	if err != nil {
+		return codeTargetError(out, err)
 	}
 	if unavailable := r.codeServiceUnavailable(out); unavailable != nil {
 		return *unavailable
@@ -386,15 +386,29 @@ func (r *BuiltinRunner) codeDiagnostics(ctx context.Context, call Call) Result {
 		state    lsp.DocumentState
 	}
 	targets := make([]diagnosticTarget, 0, len(args.Paths))
+	var checkedPaths, unsupportedPaths []string
 	for _, path := range args.Paths {
-		target, failed := r.codeTarget(out, call, path, args.Language, false)
-		if failed != nil {
-			return *failed
+		target, err := r.resolveCodeTarget(call, path, args.Language, false)
+		if errors.Is(err, errUnsupportedCodeFile) {
+			unsupportedPaths = append(unsupportedPaths, path)
+			continue
+		}
+		if err != nil {
+			return codeTargetError(out, err)
 		}
 		if len(targets) > 0 && targets[0].target.spec.Key != target.spec.Key {
 			return toolJSONError(out, "mixed_language_targets", "all diagnostic paths must use the same language root and server")
 		}
 		targets = append(targets, diagnosticTarget{target: target})
+		checkedPaths = append(checkedPaths, path)
+	}
+	if len(targets) == 0 {
+		return toolJSON(out, false, map[string]any{
+			"ok":               false,
+			"reason":           "language_not_supported",
+			"detail":           "None of the requested files are supported. Use Go, TypeScript/TSX, or JavaScript/JSX files.",
+			"unsupportedPaths": unsupportedPaths,
+		})
 	}
 	refreshed, failed := r.refreshCodeDocuments(ctx, out, call, targets[0].target)
 	if failed != nil {
@@ -470,6 +484,10 @@ func (r *BuiltinRunner) codeDiagnostics(ctx context.Context, call Call) Result {
 		return left.Column < right.Column
 	})
 	payload := codeBasePayload(targets[0].target)
+	if len(unsupportedPaths) > 0 {
+		payload["checkedPaths"] = checkedPaths
+		payload["unsupportedPaths"] = unsupportedPaths
+	}
 	payload["diagnostics"] = diagnostics
 	payload["diagnosticCount"] = len(diagnostics)
 	payload["fresh"] = fresh
@@ -483,9 +501,10 @@ func (r *BuiltinRunner) prepareCodePosition(ctx context.Context, out Result, cal
 	if unavailable := r.codeServiceUnavailable(out); unavailable != nil {
 		return resolvedCodeTarget{}, lsp.Document{}, nil, lsp.DocumentState{}, unavailable
 	}
-	target, failed := r.codeTarget(out, call, args.Path, args.Language, false)
-	if failed != nil {
-		return resolvedCodeTarget{}, lsp.Document{}, nil, lsp.DocumentState{}, failed
+	target, err := r.resolveCodeTarget(call, args.Path, args.Language, false)
+	if err != nil {
+		result := codeTargetError(out, err)
+		return resolvedCodeTarget{}, lsp.Document{}, nil, lsp.DocumentState{}, &result
 	}
 	refreshed, failed := r.refreshCodeDocuments(ctx, out, call, target)
 	if failed != nil {
@@ -561,31 +580,21 @@ func validateCodePositionArgs(out Result, args codePositionArgs) *Result {
 	return nil
 }
 
-func (r *BuiltinRunner) codeTarget(out Result, call Call, path, language string, allowDirectory bool) (resolvedCodeTarget, *Result) {
-	if strings.TrimSpace(path) == "" {
-		path = "."
-	}
-	target, err := r.resolveCodeTarget(call, path, language, allowDirectory)
-	if err == nil {
-		return target, nil
-	}
+func codeTargetError(out Result, err error) Result {
 	var unavailable *languageServerUnavailableError
 	if errors.As(err, &unavailable) {
-		result := codeUnavailableError(out, unavailable)
-		return resolvedCodeTarget{}, &result
+		return codeUnavailableError(out, unavailable)
 	}
 	if errors.Is(err, errProjectDirsRequired) || errors.Is(err, errProjectAbsolutePathRequired) || errors.Is(err, errProjectPathNotAllowed) || errors.Is(err, errProjectFilePathRequired) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-		result := filePathError(out, managedScopeProject, err)
-		return resolvedCodeTarget{}, &result
+		return filePathError(out, managedScopeProject, err)
 	}
 	reason := "language_root_not_found"
-	if strings.Contains(err.Error(), "language_ambiguous") {
+	if strings.HasPrefix(err.Error(), "language_ambiguous:") {
 		reason = "language_ambiguous"
-	} else if strings.Contains(err.Error(), "language_not_supported") {
+	} else if strings.HasPrefix(err.Error(), "language_not_supported:") {
 		reason = "language_not_supported"
 	}
-	result := toolJSONError(out, reason, err.Error())
-	return resolvedCodeTarget{}, &result
+	return toolJSONError(out, reason, err.Error())
 }
 
 func (r *BuiltinRunner) codeServiceUnavailable(out Result) *Result {

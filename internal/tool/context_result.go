@@ -298,7 +298,7 @@ func copyResultMetadata(out map[string]any, fields map[string]json.RawMessage) {
 		out["outputFiles"] = value
 	}
 	for _, key := range []string{
-		"scope", "path", "root", "projectRoot", "relativePath", "cwd", "start", "end", "lines", "origin", "order",
+		"scope", "path", "root", "projectRoot", "relativePath", "checkedPaths", "unsupportedPaths", "cwd", "start", "end", "lines", "origin", "order",
 		"complete", "skipped", "mutationPaths", "contentHash", "processID", "running", "status", "yielded", "nextOffset", "oldestOffset", "tailOffset", "hasMore", "background",
 		"outputMode", "includeIgnored", "recursive", "returnedCount", "fileCount", "diagnosticsTruncated", "testFailureCount", "testFailuresTruncated", "testExecutionStatus", "contextLines", "summaryOnly",
 		"reason", "error", "detail", "hint", "errorKind", "field", "expected", "allowedFields", "offset", "receivedBytes", "metric", "actual", "limit", "unit", "count", "allowedScopes", "projectRoots",

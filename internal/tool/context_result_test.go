@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -361,13 +362,14 @@ func TestAppliedPatchPreviewBoundsFileMetadataWithoutTruncatingPaths(t *testing.
 	}
 }
 
-func TestModelPreviewPreservesFileVersionAndRunningHandle(t *testing.T) {
+func TestModelPreviewPreservesToolResultMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		metadata map[string]any
 	}{
 		{FileRead, map[string]any{"contentHash": patchContentHash([]byte("body"))}},
 		{CommandRun, map[string]any{"processID": "proc_1", "running": true, "yielded": true, "nextOffset": float64(10)}},
+		{CodeDiagnostics, map[string]any{"checkedPaths": []any{"View.tsx"}, "unsupportedPaths": []any{"styles.css"}}},
 	} {
 		fields := map[string]any{"ok": true, "content": strings.Repeat("long body\n", 10000)}
 		for key, value := range tc.metadata {
@@ -376,7 +378,7 @@ func TestModelPreviewPreservesFileVersionAndRunningHandle(t *testing.T) {
 		got := ModelResultContent(tc.name, true, jsonString(fields), "turn", "call", true)
 		preview := decodeToolResult(t, Result{Content: got})
 		for key, value := range tc.metadata {
-			if preview[key] != value {
+			if !reflect.DeepEqual(preview[key], value) {
 				t.Fatalf("lost %s: %s", key, got)
 			}
 		}

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -421,5 +422,56 @@ func checkLoginPage(t *testing.T, resp *http.Response, copy loginPageCopy, headi
 	}
 	if title != heading || label != copy.returnLabel || href != returnURL {
 		t.Fatalf("unexpected heading %q or return action %q (%q)", title, label, href)
+	}
+}
+
+func TestResolveExecutableWindowsAndUnix(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	localAppData := filepath.Join(root, "AppData", "Local")
+	appData := filepath.Join(root, "AppData", "Roaming")
+
+	npmCmd := filepath.Join(appData, "npm", "codex.cmd")
+	if err := os.MkdirAll(filepath.Dir(npmCmd), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(npmCmd, []byte("@echo off\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExecutable("windows", home, localAppData, appData, npmCmd); got != "" {
+		t.Fatalf("windows .cmd shim should be ignored, got %q", got)
+	}
+
+	officialExe := filepath.Join(localAppData, "Programs", "OpenAI", "Codex", "bin", "codex.exe")
+	if err := os.MkdirAll(filepath.Dir(officialExe), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(officialExe, []byte("exe"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExecutable("windows", home, localAppData, appData, npmCmd); got != officialExe {
+		t.Fatalf("windows official installer fallback = %q, want %q", got, officialExe)
+	}
+
+	pathBin := filepath.Join(root, "custom", "codex.exe")
+	if got := resolveExecutable("windows", home, localAppData, appData, pathBin); got != pathBin {
+		t.Fatalf("PATH executable should take priority: got %q, want %q", got, pathBin)
+	}
+
+	unixBin := filepath.Join(home, ".local", "bin", "codex")
+	if err := os.MkdirAll(filepath.Dir(unixBin), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unixBin, []byte("#!/bin/sh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExecutable("linux", home, "", "", ""); got != "" {
+		t.Fatalf("non-executable unix fallback should be ignored, got %q", got)
+	}
+	if err := os.Chmod(unixBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveExecutable("linux", home, "", "", ""); got != unixBin {
+		t.Fatalf("executable unix fallback = %q, want %q", got, unixBin)
 	}
 }

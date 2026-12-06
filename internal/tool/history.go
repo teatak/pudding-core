@@ -108,6 +108,7 @@ func (r *BuiltinRunner) historyGetMessage(ctx context.Context, call Call) Result
 	out := Result{CallID: call.CallID, Name: call.Name}
 	var args struct {
 		MessageID string           `json:"message_id"`
+		TurnID    string           `json:"turn_id"`
 		SessionID string           `json:"session_id"`
 		ResultRef *ResultReference `json:"result_ref"`
 		resultReadOptions
@@ -120,25 +121,31 @@ func (r *BuiltinRunner) historyGetMessage(ctx context.Context, call Call) Result
 	if err := decoder.Decode(&args); err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
+	sessionID := strings.TrimSpace(args.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(call.SessionID)
+	}
+	messageID, turnID := strings.TrimSpace(args.MessageID), strings.TrimSpace(args.TurnID)
 	if args.ResultRef != nil {
-		if strings.TrimSpace(args.MessageID) != "" {
-			return toolJSONError(out, "invalid_arguments", "pass either message_id or result_ref, not both")
-		}
-		sessionID := strings.TrimSpace(args.SessionID)
-		if sessionID == "" {
-			sessionID = strings.TrimSpace(call.SessionID)
+		if messageID != "" || turnID != "" {
+			return toolJSONError(out, "invalid_arguments", "result_ref must be the only history selector")
 		}
 		return r.historyReadResult(ctx, out, sessionID, *args.ResultRef, args.resultReadOptions)
 	}
 	if args.resultReadOptions != (resultReadOptions{}) {
 		return toolJSONError(out, "invalid_arguments", "field, unit, query, offset and limit require result_ref")
 	}
-	messageID := strings.TrimSpace(args.MessageID)
+	if turnID != "" {
+		if messageID != "" {
+			return toolJSONError(out, "invalid_arguments", "turn_id must be the only history selector")
+		}
+		return r.historyTurnSummary(ctx, out, sessionID, turnID)
+	}
 	if messageID == "" {
 		return jsonToolResult(out, false, map[string]any{
 			"ok":        false,
 			"reason":    "missing_message_id",
-			"user_hint": "message_id cannot be empty.",
+			"user_hint": "Pass a message_id, turn_id or result_ref.",
 		})
 	}
 	if r.historyMessages == nil {
@@ -147,10 +154,6 @@ func (r *BuiltinRunner) historyGetMessage(ctx context.Context, call Call) Result
 			"reason":    "history_unavailable",
 			"user_hint": "history message lookup is not enabled in this environment.",
 		})
-	}
-	sessionID := strings.TrimSpace(args.SessionID)
-	if sessionID == "" {
-		sessionID = strings.TrimSpace(call.SessionID)
 	}
 	if sessionID == "" {
 		return jsonToolResult(out, false, map[string]any{
@@ -185,6 +188,57 @@ func (r *BuiltinRunner) historyGetMessage(ctx context.Context, call Call) Result
 	if truncated {
 		payload["truncated"] = true
 		payload["truncate_hint"] = "The response was truncated by the byte limit; use builtin_history_search for a narrower target."
+	}
+	return jsonToolResult(out, true, payload)
+}
+
+func (r *BuiltinRunner) historyTurnSummary(ctx context.Context, out Result, sessionID, turnID string) Result {
+	if sessionID == "" {
+		return toolJSONError(out, "missing_session_id", "turn lookup needs a session scope")
+	}
+	if r.historyTurns == nil {
+		return toolJSONError(out, "history_unavailable", "turn lookup is unavailable")
+	}
+	turn, err := r.historyTurns.GetConversationTurn(ctx, sessionID, turnID)
+	if errors.Is(err, store.ErrNotFound) {
+		return toolJSONError(out, "turn_not_found", "turn not found in this session")
+	}
+	if err != nil {
+		return toolJSONError(out, "read_failed", err.Error())
+	}
+	if turn == nil || turn.SessionID != sessionID || turn.ID != turnID {
+		return toolJSONError(out, "turn_not_found", "turn not found in this session")
+	}
+	compactions := 0
+	for _, msg := range turn.Messages {
+		if msg == nil || msg.Kind != store.MessageKindSummary {
+			continue
+		}
+		if _, ok := store.CompactMetadataFromMessage(msg); ok {
+			compactions++
+		}
+	}
+	payload := map[string]any{
+		"ok":                  true,
+		"session_id":          sessionID,
+		"turn_id":             turnID,
+		"status":              turn.Status,
+		"started_at":          turn.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"pudding_compactions": compactions,
+	}
+	if turn.Provider != "" {
+		payload["provider"] = turn.Provider
+	}
+	if turn.Status != store.TurnRunning {
+		payload["finished_at"] = turn.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		payload["duration_ms"] = turn.UpdatedAt.Sub(turn.CreatedAt).Milliseconds()
+	}
+	if turn.Error != "" {
+		detail, truncated := truncateUTF8Bytes(turn.Error, historyGetMessagePartMaxBytes)
+		payload["error"] = detail
+		if truncated {
+			payload["error_truncated"] = true
+		}
 	}
 	return jsonToolResult(out, true, payload)
 }
@@ -261,13 +315,16 @@ func historySearchMessagesPayload(hits []*store.Message, maxBytes int) ([]map[st
 		if msg.Kind != "" {
 			entry["kind"] = msg.Kind
 		}
+		if msg.TurnID != "" {
+			entry["turn_id"] = msg.TurnID
+		}
 		if textTruncated {
 			entry["truncated"] = true
 		}
 		if attachments := store.AttachmentsFromParts(msg.Parts); len(attachments) > 0 {
 			entry["attachments"] = historyAttachmentPayload(attachments)
 		}
-		entryBytes := len(msg.ID) + len(msg.SessionID) + len(msg.Role) + len(text) + 128
+		entryBytes := len(msg.ID) + len(msg.SessionID) + len(msg.TurnID) + len(msg.Role) + len(text) + 128
 		if used+entryBytes > maxBytes {
 			return out, true
 		}

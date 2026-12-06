@@ -1404,6 +1404,9 @@ func isBareCommand(executable string) bool {
 }
 
 func isLowRiskGitCommand(args []string) bool {
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "version") {
+		return true
+	}
 	for len(args) > 0 {
 		rawArg := strings.TrimSpace(args[0])
 		arg := strings.ToLower(rawArg)

@@ -171,13 +171,18 @@ func TestHistoryReadSchemaExposesFocusedSnapshotSelectors(t *testing.T) {
 	if err := json.Unmarshal(def.InputSchema, &schema); err != nil {
 		t.Fatal(err)
 	}
-	if len(schema.OneOf) != 0 || !strings.Contains(def.Description, "exactly one of message_id or result_ref") {
+	if len(schema.OneOf) != 0 || !strings.Contains(def.Description, "exactly one selector") {
 		t.Fatalf("history selector schema must use provider-compatible flat properties: schema=%s description=%q", def.InputSchema, def.Description)
+	}
+	for _, selector := range []string{"message_id", "turn_id", "result_ref"} {
+		if !strings.Contains(def.Description, selector) {
+			t.Fatalf("history description omits selector %s", selector)
+		}
 	}
 	if !reflect.DeepEqual(schema.Properties["unit"].Enum, []string{"chars", "lines", "items"}) {
 		t.Fatal("history unit schema and implementation disagree")
 	}
-	for _, name := range []string{"message_id", "result_ref", "field", "query", "offset", "limit", "session_id"} {
+	for _, name := range []string{"message_id", "turn_id", "result_ref", "field", "query", "offset", "limit", "session_id"} {
 		if _, ok := schema.Properties[name]; !ok {
 			t.Fatalf("missing history selector: %s", name)
 		}

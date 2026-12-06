@@ -120,15 +120,32 @@ func inheritsCommandPATH(file *syntax.File) bool {
 				known = known && (len(n.Args) == 1 || printfHasFormatOperand(n.Args[1]))
 			}
 		case *syntax.ParamExp:
-			if plainParameterName(n) == "" {
-				known = false
-			}
+			known = known && parameterReadsInheritedValue(n)
 		case *syntax.ArithmExp:
 			known = false
 		}
 		return known
 	})
 	return known
+}
+
+// A literal default reads a parameter without assigning to it. This check
+// only concerns PATH inheritance; it does not resolve any command operand.
+func parameterReadsInheritedValue(parameter *syntax.ParamExp) bool {
+	if parameter.Exp == nil {
+		return plainParameterName(parameter) != ""
+	}
+	switch parameter.Exp.Op {
+	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull:
+		if parameter.Exp.Word != nil && !isStaticCommandWord(parameter.Exp.Word) {
+			return false
+		}
+		base := *parameter
+		base.Exp = nil
+		return plainParameterName(&base) != ""
+	default:
+		return false
+	}
 }
 
 func printfHasFormatOperand(word *syntax.Word) bool {

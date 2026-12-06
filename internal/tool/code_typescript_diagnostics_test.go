@@ -11,10 +11,48 @@ import (
 	"github.com/teatak/pudding-core/internal/lsp"
 )
 
+func TestCodeDiagnosticsListsAllUnsupportedFiles(t *testing.T) {
+	root := t.TempDir()
+	writeCodeTestFile(t, filepath.Join(root, "styles.css"), "div { display: block; }")
+	writeCodeTestFile(t, filepath.Join(root, "index.html"), "<main></main>")
+	runner := testCodeRunner(&fakeCodeLanguageService{request: func(method string, _, _ any) error {
+		t.Fatalf("unexpected language server request %s for an unsupported batch", method)
+		return nil
+	}})
+	result := runner.Call(context.Background(), Call{
+		Name:        CodeDiagnostics,
+		Args:        json.RawMessage(`{"scope":"project","paths":["styles.css","index.html"]}`),
+		ProjectDirs: []string{root},
+	})
+	payload := decodeToolResult(t, result)
+	if result.Ok || payload["reason"] != "language_not_supported" || !reflect.DeepEqual(payload["unsupportedPaths"], []any{"styles.css", "index.html"}) || payload["diagnosticCount"] != nil {
+		t.Fatalf("expected both unsupported files and no diagnostic count: %s", result.Content)
+	}
+}
+
+func TestCodeDiagnosticsChecksProjectAccessBeforeSkippingUnsupportedFiles(t *testing.T) {
+	root := t.TempDir()
+	stylesheet := filepath.Join(t.TempDir(), "private.css")
+	writeCodeTestFile(t, stylesheet, "div {}")
+	writeCodeTestFile(t, filepath.Join(root, "View.tsx"), "export const title = 'ok'")
+	args, err := json.Marshal(codeDiagnosticsArgs{Scope: "project", Paths: []string{"View.tsx", stylesheet}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := testCodeRunner(&fakeCodeLanguageService{}).Call(context.Background(), Call{
+		Name: CodeDiagnostics, Args: args, ProjectDirs: []string{root},
+	})
+	payload := decodeToolResult(t, result)
+	if result.Ok || payload["reason"] != "path_not_authorized" || payload["unsupportedPaths"] != nil {
+		t.Fatalf("expected the project access error: %s", result.Content)
+	}
+}
+
 func TestTypeScriptDiagnosticsWaitsForCompleteSynchronousResults(t *testing.T) {
 	root := t.TempDir()
 	writeCodeTestFile(t, filepath.Join(root, "tsconfig.json"), `{"compilerOptions":{"strict":true}}`)
-	writeCodeTestFile(t, filepath.Join(root, "中文.ts"), "export const broken: string = 1\n")
+	writeCodeTestFile(t, filepath.Join(root, "中文.tsx"), "export const broken: string = 1\n")
+	writeCodeTestFile(t, filepath.Join(root, "styles.css"), "div { display: block; }")
 	var commands []string
 	service := &fakeCodeLanguageService{}
 	service.request = func(method string, params, result any) error {
@@ -29,7 +67,7 @@ func TestTypeScriptDiagnosticsWaitsForCompleteSynchronousResults(t *testing.T) {
 		if request["command"] != "typescript.tsserverRequest" || args[2].(map[string]any)["executionTarget"] != 0 {
 			t.Fatalf("not a synchronous semantic server request: %+v", request)
 		}
-		if args[1].(map[string]any)["file"] != serviceDocumentURI(root, "中文.ts") {
+		if args[1].(map[string]any)["file"] != serviceDocumentURI(root, "中文.tsx") {
 			t.Fatalf("wrong document: %+v", args[1])
 		}
 		command := args[0].(string)
@@ -49,16 +87,19 @@ func TestTypeScriptDiagnosticsWaitsForCompleteSynchronousResults(t *testing.T) {
 	}
 	runner := testCodeRunner(service)
 	result := runner.Call(context.Background(), Call{Name: CodeDiagnostics,
-		Args: json.RawMessage(`{"scope":"project","paths":["中文.ts"],"severity":["error"]}`), ProjectDirs: []string{root}})
+		Args: json.RawMessage(`{"scope":"project","paths":["styles.css","中文.tsx"],"severity":["error"]}`), ProjectDirs: []string{root}})
 	payload := decodeToolResult(t, result)
 	if !result.Ok || payload["diagnosticCount"] != float64(1) || payload["fresh"] != true {
 		t.Fatalf("incomplete diagnostics: %s", result.Content)
+	}
+	if !reflect.DeepEqual(payload["unsupportedPaths"], []any{"styles.css"}) || !reflect.DeepEqual(payload["checkedPaths"], []any{"中文.tsx"}) {
+		t.Fatalf("unexpected file coverage: %s", result.Content)
 	}
 	if !reflect.DeepEqual(commands, []string{"syntacticDiagnosticsSync", "semanticDiagnosticsSync", "suggestionDiagnosticsSync"}) {
 		t.Fatalf("diagnostic kinds: %v", commands)
 	}
 	diagnostic := payload["diagnostics"].([]any)[0].(map[string]any)
-	if diagnostic["line"] != float64(1) || diagnostic["column"] != float64(14) || diagnostic["endColumn"] != float64(20) || diagnostic["source"] != "typescript" || diagnostic["code"] != "2322" {
+	if diagnostic["relativePath"] != "中文.tsx" || diagnostic["line"] != float64(1) || diagnostic["column"] != float64(14) || diagnostic["endColumn"] != float64(20) || diagnostic["source"] != "typescript" || diagnostic["code"] != "2322" {
 		t.Fatalf("converted diagnostic: %+v", diagnostic)
 	}
 }

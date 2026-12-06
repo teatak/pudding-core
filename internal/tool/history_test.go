@@ -33,6 +33,7 @@ func TestHistorySearchDefaultsToCurrentSession(t *testing.T) {
 	src := &fakeHistorySource{hits: []*store.Message{{
 		ID:        "msg_1",
 		SessionID: "sess_1",
+		TurnID:    "turn_1",
 		Role:      store.RoleUser,
 		Kind:      store.MessageKindText,
 		Text:      "previous dashboard discussion",
@@ -52,6 +53,9 @@ func TestHistorySearchDefaultsToCurrentSession(t *testing.T) {
 	payload := decodeToolResult(t, res)
 	if payload["hit_count"] != float64(1) {
 		t.Fatalf("unexpected payload: %+v", payload)
+	}
+	if hit := payload["messages"].([]any)[0].(map[string]any); hit["turn_id"] != "turn_1" {
+		t.Fatalf("search hit does not identify its turn: %+v", hit)
 	}
 }
 

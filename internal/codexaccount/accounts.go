@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,21 +83,75 @@ func New(home string, cipher credentialstore.Cipher) *Service {
 }
 
 func cliInstalled() bool { return Executable() != "" }
+
 func Executable() string {
-	if p, err := exec.LookPath("codex"); err == nil && filepath.IsAbs(p) {
-		return p
+	pathExecutable, err := exec.LookPath("codex")
+	if err != nil {
+		pathExecutable = ""
 	}
 	home, _ := os.UserHomeDir()
-	paths := []string{filepath.Join(home, ".local", "bin", "codex")}
-	if runtime.GOOS == "darwin" {
-		paths = append(paths, "/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/Applications/Codex.app/Contents/Resources/codex", "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
+	return resolveExecutable(
+		runtime.GOOS,
+		home,
+		os.Getenv("LOCALAPPDATA"),
+		os.Getenv("APPDATA"),
+		pathExecutable,
+	)
+}
+
+func resolveExecutable(goos, home, localAppData, appData, pathExecutable string) string {
+	if pathExecutable != "" && filepath.IsAbs(pathExecutable) && (goos != "windows" || strings.EqualFold(filepath.Ext(pathExecutable), ".exe")) {
+		return pathExecutable
 	}
-	for _, p := range paths {
-		if f, e := os.Stat(p); e == nil && f.Mode().IsRegular() && f.Mode().Perm()&0111 != 0 {
-			return p
+	for _, p := range fallbackExecutables(goos, home, localAppData, appData) {
+		f, err := os.Stat(p)
+		if err != nil || !f.Mode().IsRegular() {
+			continue
 		}
+		if goos != "windows" && f.Mode().Perm()&0111 == 0 {
+			continue
+		}
+		return p
 	}
 	return ""
+}
+
+func fallbackExecutables(goos, home, localAppData, appData string) []string {
+	var paths []string
+	switch goos {
+	case "windows":
+		if localAppData != "" {
+			paths = append(paths,
+				filepath.Join(localAppData, "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
+				filepath.Join(localAppData, "OpenAI", "Codex", "bin", "codex.exe"),
+				filepath.Join(localAppData, "OpenAI", "Codex", "codex.exe"),
+			)
+		}
+		if home != "" {
+			paths = append(paths,
+				filepath.Join(home, ".local", "bin", "codex.exe"),
+				filepath.Join(home, ".cargo", "bin", "codex.exe"),
+			)
+		}
+		if appData != "" {
+			paths = append(paths, filepath.Join(appData, "npm", "codex.exe"))
+		}
+	case "darwin":
+		if home != "" {
+			paths = append(paths, filepath.Join(home, ".local", "bin", "codex"))
+		}
+		paths = append(paths,
+			"/opt/homebrew/bin/codex",
+			"/usr/local/bin/codex",
+			"/Applications/Codex.app/Contents/Resources/codex",
+			"/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+		)
+	default:
+		if home != "" {
+			paths = append(paths, filepath.Join(home, ".local", "bin", "codex"))
+		}
+	}
+	return paths
 }
 
 func (s *Service) load() (snapshot, error) {

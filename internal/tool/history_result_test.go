@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/store"
@@ -81,23 +82,48 @@ func TestResultReadPlainTextAndMissingSource(t *testing.T) {
 
 func TestHistoryGetMessageRequiresExactlyOneSelector(t *testing.T) {
 	runner := NewBuiltinRunner(WithHistorySearch(&fakeResultHistory{turn: &store.ConversationTurn{ID: "t1", SessionID: "s1"}}))
-	for name, args := range map[string]string{
-		"missing selector": `{}`,
-		"both selectors":   `{"message_id":"m1","result_ref":{"turn_id":"t1","call_id":"c1"}}`,
+	for _, tc := range []struct{ name, args, reason string }{
+		{"missing selector", `{}`, "missing_message_id"},
+		{"message and result", `{"message_id":"m1","result_ref":{"turn_id":"t1","call_id":"c1"}}`, "invalid_arguments"},
+		{"turn and message", `{"turn_id":"t1","message_id":"m1"}`, "invalid_arguments"},
+		{"turn and result", `{"turn_id":"t1","result_ref":{"turn_id":"t1","call_id":"c1"}}`, "invalid_arguments"},
+		{"turn with result options", `{"turn_id":"t1","limit":2}`, "invalid_arguments"},
+		{"turn in another session", `{"turn_id":"t1","session_id":"s2"}`, "turn_not_found"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			result := runner.Call(context.Background(), Call{SessionID: "s1", Name: HistoryGetMessage, Args: json.RawMessage(args)})
-			if result.Ok {
-				t.Fatalf("invalid selector accepted: %s", args)
-			}
-			payload := decodeToolResult(t, result)
-			if name == "missing selector" && payload["reason"] != "missing_message_id" {
-				t.Fatalf("missing selector reason = %v", payload["reason"])
-			}
-			if name == "both selectors" && payload["reason"] != "invalid_arguments" {
-				t.Fatalf("both selectors reason = %v", payload["reason"])
+		t.Run(tc.name, func(t *testing.T) {
+			result := runner.Call(context.Background(), Call{SessionID: "s1", Name: HistoryGetMessage, Args: json.RawMessage(tc.args)})
+			if result.Ok || decodeToolResult(t, result)["reason"] != tc.reason {
+				t.Fatalf("expected %s, got %s", tc.reason, result.Content)
 			}
 		})
+	}
+}
+
+func TestHistoryGetMessageReadsRecordedTurnStatus(t *testing.T) {
+	start := time.Date(2026, 11, 30, 1, 2, 3, 0, time.UTC)
+	turn := &store.ConversationTurn{
+		ID: "t1", SessionID: "s1", Status: store.TurnFailed, Provider: "local_agent:codex",
+		CreatedAt: start, UpdatedAt: start.Add(1250 * time.Millisecond), Error: "400 Bad Request",
+		Messages: []*store.Message{
+			{Kind: store.MessageKindText, Text: "private chat text"},
+			{Kind: store.MessageKindSummary, Metadata: store.CompactMessageMetadata([]string{"m1"}, nil)},
+			{Kind: store.MessageKindSummary, Metadata: json.RawMessage(`{"subagent_reset":{"version":1}}`)},
+		},
+	}
+	runner := NewBuiltinRunner(WithHistorySearch(&fakeResultHistory{turn: turn}))
+	call := Call{SessionID: "s1", Name: HistoryGetMessage, Args: json.RawMessage(`{"turn_id":"t1"}`)}
+	res := runner.Call(context.Background(), call)
+	data := decodeToolResult(t, res)
+	if !res.Ok || data["status"] != "failed" || data["error"] != turn.Error || data["provider"] != turn.Provider ||
+		data["started_at"] != start.Format(time.RFC3339Nano) || data["finished_at"] != turn.UpdatedAt.Format(time.RFC3339Nano) ||
+		data["duration_ms"] != float64(1250) || data["pudding_compactions"] != float64(1) || strings.Contains(res.Content, "private chat text") {
+		t.Fatalf("unexpected turn metadata: %s", res.Content)
+	}
+	turn.Status, turn.Error, turn.Messages = store.TurnRunning, "", nil
+	res = runner.Call(context.Background(), call)
+	data = decodeToolResult(t, res)
+	if !res.Ok || data["status"] != "running" || data["pudding_compactions"] != float64(0) || data["finished_at"] != nil || data["duration_ms"] != nil || data["error"] != nil {
+		t.Fatalf("unexpected in-progress metadata: %s", res.Content)
 	}
 }
 
