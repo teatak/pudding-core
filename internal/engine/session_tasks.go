@@ -22,8 +22,8 @@ type sessionTaskInput struct {
 
 type sessionTaskReceipt struct {
 	store.AssistantTaskRun
-	Delivery     string `json:"delivery"`
-	DeliveryNote string `json:"deliveryNote,omitempty"`
+	Delivery       string `json:"delivery"`
+	DeliveryDetail string `json:"deliveryDetail,omitempty"`
 }
 
 // Both the assistant's existing tools and ordinary-session collaboration use
@@ -36,10 +36,16 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 	if err != nil {
 		return fail(err)
 	}
-	// Preserve the accepted source scope through queued API-model work. This
-	// carries provenance only; no grants, profile or source history are copied.
-	if parent := parentTurnModel(ctx); parent != nil && resolved.config.LocalAgent == nil {
-		resolved.config.ConversationSource = childOrigin(parent.config)
+	// Carry request provenance through the queue without copying permissions.
+	origin, _ := ctx.Value(requestSourceKey{}).(string)
+	if parent := parentTurnModel(ctx); parent != nil {
+		origin = childOrigin(parent.config)
+		if remote := remoteConversationOrigin(parent.config); remote != "" {
+			origin = remote
+		}
+	}
+	if resolved.config.LocalAgent == nil || origin == "remote" || origin == remoteConversationSource {
+		resolved.config.ConversationSource = origin
 		if err := resolved.refreshConfigJSON(); err != nil {
 			return fail(err)
 		}
@@ -106,7 +112,7 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 		}
 		e.mu.Unlock()
 		if targetTurn == "" {
-			receipt.DeliveryNote = "The target has no active turn; the task was queued."
+			receipt.DeliveryDetail = "The target has no active turn; the task was queued."
 		} else {
 			steerCtx := ctx
 			if parent := parentTurnModel(ctx); parent != nil {
@@ -116,7 +122,7 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 			if err != nil {
 				// The durable queue input remains accepted when the target cannot
 				// receive steering. Never report that it was already steered.
-				receipt.DeliveryNote = "Steering was unavailable; the task remains queued: " + err.Error()
+				receipt.DeliveryDetail = "Steering was unavailable; the task remains queued: " + err.Error()
 			} else {
 				receipt.Delivery = "steer"
 				receipt.TurnID = steered.TurnID

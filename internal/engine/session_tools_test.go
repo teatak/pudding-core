@@ -197,7 +197,7 @@ func TestSessionSendQueueSteerAndCollectionChoice(t *testing.T) {
 				if receipt.Delivery != "queue" || receipt.Status != "queued" || len(active.pendingSteers) != 0 {
 					t.Fatal("queued work mislabeled as steered", receipt)
 				}
-				if delivery == "unsupported" && !strings.Contains(receipt.DeliveryNote, "cannot steer") {
+				if delivery == "unsupported" && !strings.Contains(receipt.DeliveryDetail, "cannot steer") {
 					t.Fatal("missing fallback explanation", receipt)
 				}
 				inputs, err := db.ListQueuedInputs(ctx, "target")
