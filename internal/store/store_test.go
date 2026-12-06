@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -452,5 +453,40 @@ func TestMarkUnsafeTurnFileChangeLayouts(t *testing.T) {
 	MarkUnsafeTurnFileChangeLayouts(independent)
 	if !independent[0].Reversible || !independent[1].Reversible {
 		t.Fatalf("independent files became irreversible: %+v", independent)
+	}
+}
+
+func TestIDFormatLowercaseCrockfordBase32(t *testing.T) {
+	idPattern := regexp.MustCompile(`^[a-z_]+_[0-9a-hjkmnp-tv-z]{12}$`)
+	legacyPattern := regexp.MustCompile(`^sess_request_[0-9a-f]{64}$`)
+
+	pageID := NewID("page")
+	if len(pageID) != len("page_")+12 || !idPattern.MatchString(pageID) {
+		t.Fatalf("NewID(\"page\") = %q, want prefix_<12 lowercase crockford base32>", pageID)
+	}
+	sessID := NewSessionID()
+	if len(sessID) != 17 || !strings.HasPrefix(sessID, SessionIDPrefix+"_") || !idPattern.MatchString(sessID) {
+		t.Fatalf("NewSessionID() = %q, want 17-char sess_<12 base32>", sessID)
+	}
+
+	reqID1 := RequestSessionID("req-1")
+	reqID1Again := RequestSessionID("req-1")
+	reqID2 := RequestSessionID("req-2")
+	if reqID1 != reqID1Again || reqID1 == reqID2 {
+		t.Fatalf("RequestSessionID determinism/uniqueness failed: req1=%q again=%q req2=%q", reqID1, reqID1Again, reqID2)
+	}
+	if len(reqID1) != 17 || !strings.HasPrefix(reqID1, SessionIDPrefix+"_") || !idPattern.MatchString(reqID1) {
+		t.Fatalf("RequestSessionID(\"req-1\") = %q, want 17-char sess_<12 base32>", reqID1)
+	}
+	for _, sample := range []string{pageID, sessID, reqID1, reqID2} {
+		suffix := sample[strings.LastIndexByte(sample, '_')+1:]
+		if strings.ContainsAny(suffix, "ilouILOU") {
+			t.Fatalf("unexpected ambiguous/uppercase char in %q", sample)
+		}
+	}
+
+	legacyID := LegacyRequestSessionID("req-1")
+	if !legacyPattern.MatchString(legacyID) {
+		t.Fatalf("LegacyRequestSessionID(\"req-1\") = %q, want legacy 77-char sess_request_<64hex>", legacyID)
 	}
 }

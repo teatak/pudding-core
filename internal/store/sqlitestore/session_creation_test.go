@@ -44,6 +44,9 @@ func TestCreateSessionOnceConcurrentAndRestart(t *testing.T) {
 		}
 		id = got
 	}
+	if id != store.RequestSessionID("stable-request") || len(id) != len("sess_")+12 {
+		t.Fatalf("unexpected idempotent session ID %q (want %q)", id, store.RequestSessionID("stable-request"))
+	}
 	sessions, err := st.ListSessions(ctx)
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("sessions: %v %v", sessions, err)
@@ -104,5 +107,33 @@ func TestCreateSessionOnceFailedCreationCanRetry(t *testing.T) {
 	other, err := st.CreateSessionOnce(ctx, "another-request", &store.Session{Provider: "mock", Model: "model"})
 	if err != nil || other.ID == first.ID {
 		t.Fatalf("independent request: %+v %v", other, err)
+	}
+}
+
+func TestCreateSessionOnceReplaysLegacyRequestID(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	legacyID := store.LegacyRequestSessionID("legacy-request")
+	if err := st.CreateSession(ctx, &store.Session{ID: legacyID, Title: "Legacy Session", Provider: "mock", Model: "model"}); err != nil {
+		t.Fatal(err)
+	}
+
+	replayed, err := st.CreateSessionOnce(ctx, "legacy-request", &store.Session{Title: "Ignored", Provider: "other", Model: "other"})
+	if err != nil {
+		t.Fatalf("replay legacy request: %v", err)
+	}
+	if replayed.ID != legacyID || replayed.Title != "Legacy Session" || replayed.Provider != "mock" {
+		t.Fatalf("legacy replay created or mutated session: %+v", replayed)
+	}
+	sessions, err := st.ListSessions(ctx)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("expected 1 session after legacy replay, got %v (%v)", sessions, err)
+	}
+
+	if _, err := st.ArchiveSession(ctx, legacyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSessionOnce(ctx, "legacy-request", &store.Session{Provider: "mock", Model: "model"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("archived legacy session should return ErrNotFound, got %v", err)
 	}
 }

@@ -2,10 +2,8 @@ package sqlitestore
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
-	"fmt"
 
 	"github.com/teatak/pudding-core/internal/store"
 )
@@ -17,13 +15,15 @@ func (s *Store) CreateSessionOnce(ctx context.Context, requestID string, session
 	if err := store.NormalizeRootSession(session); err != nil {
 		return nil, err
 	}
-	// The existing primary key holds the durable creation identity. Its separate
-	// namespace avoids collisions with server-generated IDs; no mapping is needed.
-	session.ID = fmt.Sprintf("sess_request_%x", sha256.Sum256([]byte(requestID)))
+	newID := store.RequestSessionID(requestID)
+	legacyID := store.LegacyRequestSessionID(requestID)
 	var out *store.Session
 	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		out, err = scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumnsAliasS+` FROM sessions s WHERE s.id=?`, session.ID))
+		out, err = scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumnsAliasS+` FROM sessions s WHERE s.id=?`, newID))
+		if errors.Is(err, sql.ErrNoRows) {
+			out, err = scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionSelectColumnsAliasS+` FROM sessions s WHERE s.id=?`, legacyID))
+		}
 		if err == nil {
 			if out.ArchivedAt != nil {
 				return store.ErrNotFound
@@ -33,6 +33,9 @@ func (s *Store) CreateSessionOnce(ctx context.Context, requestID string, session
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		// The existing primary key holds the durable creation identity. Its separate
+		// namespace avoids collisions with random IDs via domain-separated digest.
+		session.ID = newID
 		if err := createSessionTx(ctx, tx, session); err != nil {
 			return err
 		}

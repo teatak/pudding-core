@@ -204,7 +204,7 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 		return nil, err
 	}
 	providerName, model := inheritedWorkModel(ctx, parent)
-	child := &store.Session{ID: store.NewID("session"), Title: strings.TrimSpace(args.Title), Provider: providerName, Model: model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
+	child := &store.Session{ID: store.NewSessionID(), Title: strings.TrimSpace(args.Title), Provider: providerName, Model: model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
 	if args.Provider != "" {
 		if child.Provider != args.Provider || child.Model != args.Model {
 			child.ReasoningModelKey, child.ReasoningEffort = "", ""

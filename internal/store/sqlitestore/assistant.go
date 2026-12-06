@@ -182,7 +182,7 @@ func (s *Store) OpenAssistant(ctx context.Context, defaultName, provider, model 
 		if err != nil || out.Assistant.SessionID != "" || provider == "" {
 			return err
 		}
-		session := &store.Session{ID: store.NewID("sess"), Title: out.Assistant.Name, Provider: provider, Model: model}
+		session := &store.Session{ID: store.NewSessionID(), Title: out.Assistant.Name, Provider: provider, Model: model}
 		if session.Title == "" {
 			session.Title = defaultName
 		}

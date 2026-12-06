@@ -37,7 +37,7 @@ func TestFirstTopicRespectsExplicitTitle(t *testing.T) {
 	ctx := context.Background()
 	st, _ := openTestStore(t)
 	for _, named := range []bool{false, true} {
-		sid := store.NewID("session")
+		sid := store.NewSessionID()
 		sess := &store.Session{ID: sid, Provider: "mock", Model: "model"}
 		if named {
 			sess.Title = "hello"

@@ -39,7 +39,7 @@ func (s *Server) cloneSession(c *cart.Context) error {
 		return s.fail(c, store.ErrNotFound)
 	}
 
-	targetSessionID := store.NewID("sess")
+	targetSessionID := store.NewSessionID()
 	attachmentService := attachment.NewService(s.home)
 	replacements := make(map[string]store.Attachment)
 	copied := make([]store.AttachmentCleanupItem, 0)

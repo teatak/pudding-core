@@ -123,7 +123,7 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 				}
 				providerName, model := inheritedWorkModel(ctx, parent)
 				target = &store.Session{
-					ID: store.NewID("session"), Title: strings.TrimSpace(args.Title),
+					ID: store.NewSessionID(), Title: strings.TrimSpace(args.Title),
 					Provider: providerName, Model: model,
 					ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey,
 					ProjectID: args.ProjectID, ModeLease: store.ModeLeaseSession,

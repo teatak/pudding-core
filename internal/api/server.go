@@ -528,7 +528,7 @@ func (s *Server) createSession(c *cart.Context) error {
 			return badRequest(c, "invalid_client_request_id")
 		}
 	}
-	sess := &store.Session{ID: store.NewID("sess"), Title: req.Title, Provider: req.Provider, Model: req.Model, ProjectID: req.ProjectID, ApprovalMode: req.ApprovalMode}
+	sess := &store.Session{ID: store.NewSessionID(), Title: req.Title, Provider: req.Provider, Model: req.Model, ProjectID: req.ProjectID, ApprovalMode: req.ApprovalMode}
 	var err error
 	if req.ClientRequestID != nil {
 		sess, err = s.store.CreateSessionOnce(c.Request.Context(), *req.ClientRequestID, sess)
