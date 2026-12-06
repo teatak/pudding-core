@@ -144,6 +144,13 @@ func (e *Engine) closeLocalAgents(id string) {
 			delete(e.localAgents, key)
 		}
 	}
+	var codexTargets []*codexSessionRuntime
+	for key, r := range e.codexRuntimes {
+		if id == "" || id == key {
+			codexTargets = append(codexTargets, r)
+			delete(e.codexRuntimes, key)
+		}
+	}
 	e.localMu.Unlock()
 	for _, r := range targets {
 		r.mu.Lock()
@@ -152,6 +159,12 @@ func (e *Engine) closeLocalAgents(id string) {
 			r.client.Close()
 			r.client = nil
 		}
+		r.mu.Unlock()
+	}
+	for _, r := range codexTargets {
+		r.resetPending.Store(true)
+		r.mu.Lock()
+		e.closeCodexRuntimeLocked(r)
 		r.mu.Unlock()
 	}
 }
@@ -765,7 +778,7 @@ func (e *Engine) streamLocalTurn(ctx context.Context, id, turnID string, resolve
 		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: projectDigest, userInstructionsDigest: userDigest,
 	}
 	if r.hostSecret != "" && !answeringQuestion {
-		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, r.hostName)
+		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, r.hostName, true)
 		if err != nil {
 			return failed(err)
 		}

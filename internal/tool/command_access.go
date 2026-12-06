@@ -25,22 +25,31 @@ func PrepareCommandProjectAccess(call Call, risk ToolRisk, managedHome string) (
 		return nil, call, err
 	}
 	// Runtime-owned files (including other sessions' artifacts) cannot be
-	// promoted to general project directories by an operation approval.
+	// promoted to general project directories by an operation approval, and
+	// shared /tmp scratch paths should first receive concrete $TMPDIR /
+	// builtin_temp_workspace rewrite guidance instead of a directory prompt.
+	var managedRoot string
 	if managedHome != "" {
 		root, err := filepath.EvalSymlinks(managedHome)
 		if err != nil {
 			return nil, call, err
 		}
-		for _, path := range risk.requiredProjectPaths {
-			target := path
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(cwd, target)
-			}
+		managedRoot = root
+	}
+	for _, path := range risk.requiredProjectPaths {
+		target := path
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(cwd, target)
+		}
+		if isSharedSystemTempPath(target) {
+			return nil, call, nil
+		}
+		if managedRoot != "" {
 			resolved, err := resolveExistingParent(target)
 			if err != nil {
 				return nil, call, err
 			}
-			if pathInsideRoot(resolved, root) {
+			if pathInsideRoot(resolved, managedRoot) {
 				return nil, call, nil
 			}
 		}

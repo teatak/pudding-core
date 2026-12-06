@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"maps"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/codexaccount"
@@ -19,6 +21,103 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
 )
+
+type codexSessionRuntime struct {
+	mu           sync.Mutex
+	client       *codexruntime.Client
+	hostSecret   string
+	accountID    string
+	cwd          string
+	approvalMode store.ApprovalMode
+	hostEndpoint string
+	threadID     string
+	resetPending atomic.Bool
+
+	// Indexed under Engine.localMu for account/project-wide invalidation without
+	// blocking on an active turn's mutex.
+	metaAccountID string
+	metaProjectID string
+}
+
+func (e *Engine) codexRuntime(id string) *codexSessionRuntime {
+	e.localMu.Lock()
+	defer e.localMu.Unlock()
+	if e.codexRuntimes == nil {
+		e.codexRuntimes = map[string]*codexSessionRuntime{}
+	}
+	if e.codexRuntimes[id] == nil {
+		e.codexRuntimes[id] = &codexSessionRuntime{}
+	}
+	return e.codexRuntimes[id]
+}
+
+func (e *Engine) closeCodexRuntimeLocked(rt *codexSessionRuntime) {
+	if rt.client != nil {
+		e.revokeLocalHost(rt.hostSecret)
+		rt.client.Close()
+		rt.client = nil
+	}
+	rt.hostSecret = ""
+	rt.accountID = ""
+	rt.cwd = ""
+	rt.approvalMode = ""
+	rt.hostEndpoint = ""
+	rt.threadID = ""
+	rt.resetPending.Store(false)
+	e.localMu.Lock()
+	rt.metaAccountID = ""
+	rt.metaProjectID = ""
+	e.localMu.Unlock()
+}
+
+func (e *Engine) resetCodexRuntime(rt *codexSessionRuntime) {
+	if rt == nil {
+		return
+	}
+	rt.resetPending.Store(true)
+	if rt.mu.TryLock() {
+		e.closeCodexRuntimeLocked(rt)
+		rt.mu.Unlock()
+	}
+}
+
+func (e *Engine) resetCodexSession(sessionID string) {
+	e.localMu.Lock()
+	rt := e.codexRuntimes[sessionID]
+	e.localMu.Unlock()
+	e.resetCodexRuntime(rt)
+}
+
+func (e *Engine) resetCodexProject(projectID string) {
+	if projectID == "" {
+		return
+	}
+	e.localMu.Lock()
+	var targets []*codexSessionRuntime
+	for _, rt := range e.codexRuntimes {
+		if rt.metaProjectID == projectID {
+			targets = append(targets, rt)
+		}
+	}
+	e.localMu.Unlock()
+	for _, rt := range targets {
+		e.resetCodexRuntime(rt)
+	}
+}
+
+func (e *Engine) CloseCodexAccount(accountID string) {
+	e.localMu.Lock()
+	var targets []*codexSessionRuntime
+	for _, rt := range e.codexRuntimes {
+		if accountID == "" || rt.metaAccountID == accountID {
+			targets = append(targets, rt)
+		}
+	}
+	e.localMu.Unlock()
+	for _, rt := range targets {
+		e.resetCodexRuntime(rt)
+	}
+}
 
 func (e *Engine) codexInput(id string, input []store.ContentPart) ([]codexruntime.Input, error) {
 	// Share Pudding's text, UI reference and attachment resolution with the ACP path.
@@ -59,20 +158,16 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return fail(err)
 	}
 	defer release()
+	rt := e.codexRuntime(id)
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if err := e.auxCtx.Err(); err != nil {
+		return fail(err)
+	}
 	sum := sha256.Sum256([]byte(cfg.AccountID))
 	home := filepath.Join(e.attachmentHome, "local-agents", "codex", hex.EncodeToString(sum[:]))
 	prep, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	secret := ""
-	if e.localHostEndpoint != "" {
-		secret = e.registerLocalHost(id, codexruntime.HostName, false)
-		defer e.revokeLocalHost(secret)
-	}
-	cli, err := codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)
-	if err != nil {
-		return fail(err)
-	}
-	defer cli.Close()
 	state, err := e.store.GetLocalAgentState(ctx, id, codexaccount.Provider, cfg.AccountID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fail(err)
@@ -90,12 +185,63 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	if err != nil {
 		return fail(err)
 	}
-	thread, err := cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, session.ApprovalMode)
-	if err != nil {
-		return fail(err)
+	reuse := rt.client != nil &&
+		rt.client.Alive() &&
+		!rt.resetPending.Load() &&
+		rt.accountID == cfg.AccountID &&
+		rt.cwd == cfg.CWD &&
+		rt.approvalMode == session.ApprovalMode &&
+		rt.hostEndpoint == e.localHostEndpoint &&
+		rt.threadID != "" &&
+		rt.threadID == state.AgentSessionID
+	var cli *codexruntime.Client
+	var secret, thread string
+	if reuse {
+		cli = rt.client
+		secret = rt.hostSecret
+		thread = rt.threadID
+		cli.SetTokenProvider(credential.Token)
+	} else {
+		e.closeCodexRuntimeLocked(rt)
+		if e.localHostEndpoint != "" {
+			secret = e.registerLocalHost(id, codexruntime.HostName, false)
+		}
+		cli, err = codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)
+		if err != nil {
+			e.revokeLocalHost(secret)
+			return fail(err)
+		}
+		thread, err = cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, session.ApprovalMode)
+		if err != nil {
+			cli.Close()
+			e.revokeLocalHost(secret)
+			return fail(err)
+		}
+		rt.client = cli
+		rt.hostSecret = secret
+		rt.accountID = cfg.AccountID
+		rt.cwd = cfg.CWD
+		rt.approvalMode = session.ApprovalMode
+		rt.hostEndpoint = e.localHostEndpoint
+		rt.threadID = thread
+		rt.resetPending.Store(false)
+		e.localMu.Lock()
+		rt.metaAccountID = cfg.AccountID
+		rt.metaProjectID = session.ProjectID
+		e.localMu.Unlock()
 	}
+	closeRuntime := false
+	defer func() {
+		if rt.client != nil {
+			rt.client.SetTokenProvider(nil)
+		}
+		if closeRuntime || rt.resetPending.Load() || (rt.client != nil && !rt.client.Alive()) {
+			e.closeCodexRuntimeLocked(rt)
+		}
+	}()
 	state.AgentSessionID = thread
 	if err = e.store.PutLocalAgentState(ctx, state); err != nil {
+		closeRuntime = true
 		return fail(err)
 	}
 	cancel()
@@ -122,11 +268,20 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	var outputMu sync.Mutex
 	hostCtx, stopHost := context.WithCancel(ctx)
 	defer stopHost()
-	hostTurn := &LocalHostTurn{SessionID: id, TurnID: turnID, Context: hostCtx, mu: &outputMu, active: active, parts: parts, guideDigests: maps.Clone(state.GuideDigests)}
+	hostTurn := &LocalHostTurn{
+		SessionID:     id,
+		TurnID:        turnID,
+		Context:       hostCtx,
+		mu:            &outputMu,
+		active:        active,
+		parts:         parts,
+		guideDigests:  maps.Clone(state.GuideDigests),
+		readOnlyRoots: codexSystemSkillRoots(home),
+	}
 	if secret != "" {
 		hostTurn.projectRulesDigest = state.ProjectRulesDigest
 		hostTurn.userInstructionsDigest = state.UserInstructionsDigest
-		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, codexruntime.HostName)
+		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, codexruntime.HostName, false)
 		if err != nil {
 			return fail(err)
 		}
@@ -205,9 +360,11 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		state.LastTurnID = turnID
 	}
 	if saveErr := e.store.PutLocalAgentState(context.Background(), state); saveErr != nil {
+		closeRuntime = true
 		return fail(saveErr)
 	}
 	if err != nil {
+		closeRuntime = true
 		return fail(err)
 	}
 	switch result.Status {
@@ -217,4 +374,15 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return store.TurnCancelled, "", mode
 	}
 	return fail(fmt.Errorf("Codex turn ended with status %s", result.Status))
+}
+
+func codexSystemSkillRoots(codexHome string) []tool.ReadOnlyRoot {
+	codexHome = filepath.Clean(strings.TrimSpace(codexHome))
+	if codexHome == "" || !filepath.IsAbs(codexHome) {
+		return nil
+	}
+	return []tool.ReadOnlyRoot{{
+		Root:        filepath.Join(codexHome, "skills", ".system"),
+		BoundaryDir: codexHome,
+	}}
 }

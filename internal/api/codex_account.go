@@ -147,6 +147,9 @@ func (s *Server) codexAccountAction(c *cart.Context) error {
 		s.codex.Cancel()
 	case "logout":
 		e = s.codex.Logout(c.Request.Context(), input.ID)
+		if e == nil && s.engine != nil {
+			s.engine.CloseCodexAccount(input.ID)
+		}
 	default:
 		c.JSON(404, map[string]string{"error": "not_found"})
 		return nil

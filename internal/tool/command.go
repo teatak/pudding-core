@@ -532,13 +532,27 @@ func CommandBoundaryFailure(call Call, risk ToolRisk) (Result, bool) {
 	}
 	out := Result{CallID: call.CallID, Name: call.Name}
 	if len(risk.requiredProjectPaths) > 0 {
+		var tempPaths, readOnlyPaths, otherPaths []string
+		for _, path := range risk.requiredProjectPaths {
+			switch {
+			case isSharedSystemTempPath(path):
+				tempPaths = append(tempPaths, path)
+			case isPathInReadOnlyRoots(call.ReadOnlyRoots, path):
+				readOnlyPaths = append(readOnlyPaths, path)
+			default:
+				otherPaths = append(otherPaths, path)
+			}
+		}
+		detail := commandBoundaryProjectDetail(len(tempPaths) > 0, len(readOnlyPaths) > 0, len(otherPaths) > 0)
 		payload := map[string]any{
-			"ok":          false,
-			"reason":      "additional_project_access_required",
-			"detail":      "command references paths outside the authorized project directories; request those directories with " + RequestCapability + " and retry inside the sandbox",
-			"execution":   string(CommandExecutionSandbox),
-			"paths":       risk.requiredProjectPaths,
-			"projectDirs": commandProjectDirSuggestions(risk.requiredProjectPaths),
+			"ok":        false,
+			"reason":    "additional_project_access_required",
+			"detail":    detail,
+			"execution": string(CommandExecutionSandbox),
+			"paths":     risk.requiredProjectPaths,
+		}
+		if dirs := commandProjectDirSuggestions(otherPaths); len(dirs) > 0 {
+			payload["projectDirs"] = dirs
 		}
 		return toolJSON(out, false, payload), true
 	}
@@ -556,6 +570,31 @@ func CommandBoundaryFailure(call Call, risk ToolRisk) (Result, bool) {
 		return toolJSON(out, false, payload), true
 	}
 	return Result{}, false
+}
+
+func commandBoundaryProjectDetail(hasTemp, hasReadOnly, hasOther bool) string {
+	switch {
+	case hasTemp && !hasReadOnly && !hasOther:
+		return "command references the shared system temp directory (/tmp) outside the sandbox; use $TMPDIR for command-local temporary files, or call " + TempWorkspace + `(action="open") for temporary files reused by later tools instead of requesting /tmp access. Request /tmp with ` + RequestCapability + " only if the user explicitly asked to access an existing file there"
+	case hasReadOnly && !hasTemp && !hasOther:
+		return "command references built-in read-only files outside the authorized project directories; read them directly with " + FileRead + ", " + FileSlice + ", " + FileList + ", or " + FileSearch + ` (scope="project") instead of requesting directory access with ` + RequestCapability
+	case hasTemp || hasReadOnly:
+		var parts []string
+		if hasTemp {
+			parts = append(parts, "replace temporary /tmp paths with $TMPDIR (within one command) or "+TempWorkspace+`(action="open") (shared across tools)`)
+		}
+		if hasReadOnly {
+			parts = append(parts, "read built-in read-only files directly with "+FileRead+", "+FileSlice+", "+FileList+", or "+FileSearch+` (scope="project")`)
+		}
+		if hasOther {
+			parts = append(parts, "request only the remaining directories with "+RequestCapability+" before retrying inside the sandbox")
+		} else {
+			parts = append(parts, "do not request directory access with "+RequestCapability)
+		}
+		return "command references paths outside the authorized project directories; " + strings.Join(parts, "; ")
+	default:
+		return "command references paths outside the authorized project directories; request those directories with " + RequestCapability + " and retry inside the sandbox"
+	}
 }
 
 func commandProjectDirSuggestions(paths []string) []string {

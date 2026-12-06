@@ -488,15 +488,48 @@ func appendProjectInstructions(system prompt.Output, instructions []projectInstr
 	if len(instructions) == 0 {
 		return system
 	}
+	type instructionGroupKey struct {
+		body      string
+		truncated bool
+	}
+	type instructionGroup struct {
+		paths     []string
+		body      string
+		truncated bool
+	}
+	groups := make([]instructionGroup, 0, len(instructions))
+	groupIndex := make(map[instructionGroupKey]int, len(instructions))
+	for _, instruction := range instructions {
+		body := strings.TrimSpace(instruction.content)
+		key := instructionGroupKey{body: body, truncated: instruction.truncated}
+		fullPath := instruction.projectRoot + "/" + instruction.path
+		if idx, exists := groupIndex[key]; exists {
+			groups[idx].paths = append(groups[idx].paths, fullPath)
+			continue
+		}
+		groupIndex[key] = len(groups)
+		groups = append(groups, instructionGroup{
+			paths:     []string{fullPath},
+			body:      body,
+			truncated: instruction.truncated,
+		})
+	}
 	var content strings.Builder
 	content.WriteString("## Project Instructions\n\n")
 	content.WriteString("The root-level instruction files listed below were loaded for this Code context. Follow them for work in the corresponding root. An authorized root not listed here may still have an instruction file that must be read before changing it. More specific instruction files in child directories override root instructions within their directory scope.\n")
-	for _, instruction := range instructions {
-		content.WriteString("\n### `")
-		content.WriteString(instruction.projectRoot)
-		content.WriteString("/" + instruction.path + "`\n\n")
-		content.WriteString(strings.TrimSpace(instruction.content))
-		if instruction.truncated {
+	for _, group := range groups {
+		content.WriteString("\n### ")
+		for i, fullPath := range group.paths {
+			if i > 0 {
+				content.WriteString(", ")
+			}
+			content.WriteByte('`')
+			content.WriteString(fullPath)
+			content.WriteByte('`')
+		}
+		content.WriteString("\n\n")
+		content.WriteString(group.body)
+		if group.truncated {
 			content.WriteString("\n\n[Project instruction truncated by Pudding]")
 		}
 		content.WriteByte('\n')

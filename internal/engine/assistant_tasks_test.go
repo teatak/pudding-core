@@ -16,6 +16,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/credentialstore"
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
 	"github.com/teatak/pudding-core/internal/event"
@@ -309,6 +310,150 @@ func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
 	again, err := db.ListTurnsPage(ctx, sid, "", 5)
 	if err != nil || len(again.Turns) != 2 {
 		t.Fatalf("duplicate result: %+v %v", again, err)
+	}
+}
+
+func TestCodexSessionKeepAliveRemembersAcceptForSessionUntilRevoked(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	home, bin := t.TempDir(), t.TempDir()
+	exe := "codex"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	if output, err := exec.Command("go", "build", "-o", filepath.Join(bin, exe), "./testdata/codex").CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %s %v", output, err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cipher := credentialtest.Cipher{}
+	creds := credentialstore.NewScoped(home, "codex", cipher)
+	payload, _ := json.Marshal(map[string]any{"access_token": "fixture-active-account", "deadline": time.Now().Add(time.Hour)})
+	ref, err := creds.Write("original", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(map[string]any{"active": "original", "accounts": []any{map[string]any{"id": "original", "ref": ref, "planEnabled": true}}})
+	if err := os.WriteFile(filepath.Join(home, "config", "codex-accounts.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	db := storetest.New(t)
+	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(codexaccount.New(home, cipher)))
+	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	const sid = "codex-session-keepalive"
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: codexaccount.Provider, Model: "fixture-model", ApprovalMode: store.ApprovalAsk}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitApproval := func() ApprovalRequest {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if pending := eng.PendingApprovals(sid); len(pending) == 1 {
+				return pending[0]
+			}
+		}
+		t.Fatal("missing Codex approval request")
+		return ApprovalRequest{}
+	}
+	turnText := func(turnID string) string {
+		t.Helper()
+		view, err := db.GetConversationTurn(ctx, sid, turnID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		for _, m := range view.Messages {
+			if m.Role == store.RoleAssistant {
+				out.WriteString(m.Text)
+			}
+		}
+		return out.String()
+	}
+
+	// Turn 1: acceptForSession is offered with the command target and approved.
+	t1, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "c1", Text: "permission-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req1 := waitApproval()
+	var detail struct {
+		Options []acp.PermissionOption `json:"options"`
+	}
+	if err := json.Unmarshal(req1.Payload, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Options) != 3 ||
+		detail.Options[0].ID != "accept" || detail.Options[0].Kind != "allow_once" ||
+		detail.Options[1].ID != "acceptForSession" || detail.Options[1].Kind != "allow_session" || detail.Options[1].Name != "echo fixture" ||
+		detail.Options[2].ID != "decline" || detail.Options[2].Kind != "reject_once" {
+		t.Fatalf("unexpected Codex permission options: %+v", detail.Options)
+	}
+	if _, err := eng.ResolveLocalPermission(ctx, sid, req1.ID, "acceptForSession"); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	if got := turnText(t1.TurnID); !strings.Contains(got, "approval decision acceptForSession") {
+		t.Fatalf("turn 1 unexpected output: %q", got)
+	}
+
+	// Turn 2: reuses the live Codex process and skips the approval prompt.
+	t2, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "c2", Text: "permission-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	if got := turnText(t2.TurnID); !strings.Contains(got, "approval reused in session") {
+		t.Fatalf("turn 2 did not reuse session approval: %q", got)
+	}
+
+	// Revoking session approvals resets the idle Codex process so Turn 3 prompts again.
+	eng.RevokeCommandApprovals(sid)
+	t3, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "c3", Text: "permission-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3 := waitApproval()
+	if _, err := eng.ResolveLocalPermission(ctx, sid, req3.ID, "accept"); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	if got := turnText(t3.TurnID); !strings.Contains(got, "approval decision accept") {
+		t.Fatalf("turn 3 after revocation unexpected output: %q", got)
+	}
+
+	// Closing by account tears down the idle process cleanly.
+	eng.CloseCodexAccount("original")
+	rt := eng.codexRuntime(sid)
+	rt.mu.Lock()
+	alive := rt.client != nil && rt.client.Alive()
+	rt.mu.Unlock()
+	if alive {
+		t.Fatal("CloseCodexAccount left an idle Codex process alive")
+	}
+}
+
+func TestCodexSessionApprovalTargetFormatting(t *testing.T) {
+	if got := codexSessionApprovalTarget("item/commandExecution/requestApproval", codexruntime.Approval{
+		Command:        "/bin/sh -lc 'git status'",
+		CommandActions: []codexruntime.CommandAction{{Type: "unknown", Command: "git status"}},
+	}, nil); got != "git status" {
+		t.Fatalf("command action target = %q", got)
+	}
+	if got := codexSessionApprovalTarget("item/commandExecution/requestApproval", codexruntime.Approval{
+		Command:                "curl https://api.example.com",
+		NetworkApprovalContext: json.RawMessage(`{"host":"api.example.com","protocol":"https"}`),
+	}, nil); got != "https://api.example.com" {
+		t.Fatalf("network target = %q", got)
+	}
+	if got := codexSessionApprovalTarget("item/fileChange/requestApproval", codexruntime.Approval{
+		GrantRoot: "/repo/src",
+	}, []string{"/repo/src/a.go"}); got != "/repo/src" {
+		t.Fatalf("grantRoot target = %q", got)
+	}
+	if got := codexSessionApprovalTarget("item/fileChange/requestApproval", codexruntime.Approval{}, []string{"a.go", "b.go", "c.go"}); got != "a.go (+2)" {
+		t.Fatalf("multi-file target = %q", got)
 	}
 }
 

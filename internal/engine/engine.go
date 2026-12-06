@@ -93,6 +93,7 @@ type Engine struct {
 	codexAccounts       *codexaccount.Service
 	localMu             sync.Mutex
 	localAgents         map[string]*localAgentRuntime
+	codexRuntimes       map[string]*codexSessionRuntime
 	localAgentPaths     []string
 	localQuota          localAgentQuotaCache
 	agyCleanupWake      chan struct{}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexruntime"
@@ -98,6 +100,7 @@ func (t *codexToolTurn) finish(cancelled bool) error {
 func (t *codexToolTurn) permission(ctx context.Context, method string, p codexruntime.Approval) string {
 	name := "fileChange"
 	input := map[string]any{}
+	var changePaths []string
 	if method == "item/commandExecution/requestApproval" {
 		name = "commandExecution"
 		input["command"] = p.Command
@@ -107,6 +110,10 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 		var proposal struct{ Changes json.RawMessage }
 		if json.Unmarshal(call.Args, &proposal) == nil {
 			input["changes"] = proposal.Changes
+			changePaths = codexFileChangePaths(proposal.Changes)
+			if len(changePaths) > 0 {
+				input["paths"] = changePaths
+			}
 		}
 	}
 	if len(p.NetworkApprovalContext) > 0 && string(p.NetworkApprovalContext) != "null" {
@@ -118,13 +125,99 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 	if p.Reason != "" {
 		input["reason"] = p.Reason
 	}
+	options := []acp.PermissionOption{
+		{ID: "accept", Name: "Allow", Kind: "allow_once"},
+	}
+	if p.AllowsSessionDecision(method) {
+		target := codexSessionApprovalTarget(method, p, changePaths)
+		if target == "" {
+			target = "Allow for session"
+		}
+		options = append(options, acp.PermissionOption{ID: "acceptForSession", Name: target, Kind: "allow_session"})
+	}
+	options = append(options, acp.PermissionOption{ID: "decline", Name: "Deny", Kind: "reject_once"})
 	permission := acp.Permission{
 		ToolCall: acp.Update{ToolCallID: p.ItemID, Name: name, Title: p.Reason, RawInput: mustJSON(input)},
-		Options:  []acp.PermissionOption{{ID: "accept", Name: "Allow", Kind: "allow_once"}, {ID: "decline", Name: "Deny", Kind: "reject_once"}},
+		Options:  options,
 	}
 	out := t.engine.requestAgentPermission(ctx, t.sessionID, t.turnID, "Codex", "codex:"+p.ItemID, permission)
 	if out.Outcome == "selected" {
 		return out.OptionID
 	}
 	return "cancel"
+}
+
+func codexFileChangePaths(raw json.RawMessage) []string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var items []struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(raw, &items) != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	paths := make([]string, 0, len(items))
+	for _, item := range items {
+		path := strings.TrimSpace(item.Path)
+		if path == "" {
+			continue
+		}
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+func codexSessionApprovalTarget(method string, p codexruntime.Approval, changePaths []string) string {
+	if method == "item/commandExecution/requestApproval" {
+		if len(p.NetworkApprovalContext) > 0 && string(p.NetworkApprovalContext) != "null" {
+			var netCtx struct {
+				Host     string `json:"host"`
+				Protocol string `json:"protocol"`
+			}
+			if json.Unmarshal(p.NetworkApprovalContext, &netCtx) == nil && strings.TrimSpace(netCtx.Host) != "" {
+				host := strings.TrimSpace(netCtx.Host)
+				if proto := strings.TrimSpace(netCtx.Protocol); proto != "" {
+					return compactApprovalTarget(proto + "://" + host)
+				}
+				return compactApprovalTarget(host)
+			}
+		}
+		if len(p.CommandActions) == 1 && strings.TrimSpace(p.CommandActions[0].Command) != "" {
+			return compactApprovalTarget(p.CommandActions[0].Command)
+		}
+		if strings.TrimSpace(p.Command) != "" {
+			return compactApprovalTarget(p.Command)
+		}
+		return ""
+	}
+	if strings.TrimSpace(p.GrantRoot) != "" {
+		return compactApprovalTarget(p.GrantRoot)
+	}
+	if len(changePaths) == 1 {
+		return compactApprovalTarget(changePaths[0])
+	}
+	if len(changePaths) > 1 {
+		return compactApprovalTarget(fmt.Sprintf("%s (+%d)", changePaths[0], len(changePaths)-1))
+	}
+	return ""
+}
+
+func compactApprovalTarget(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	text := strings.Join(fields, " ")
+	const maxRunes = 72
+	runes := []rune(text)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes-1]) + "…"
+	}
+	return text
 }

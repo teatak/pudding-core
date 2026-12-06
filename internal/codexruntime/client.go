@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/store"
@@ -32,15 +33,21 @@ type rpcError struct {
 func (e *rpcError) Error() string { return fmt.Sprintf("Codex (%d): %s", e.Code, e.Message) }
 
 type Client struct {
-	cmd      *exec.Cmd
-	auth     *http.Server
-	in       io.WriteCloser
-	messages chan message
-	stop     chan struct{}
-	done     chan struct{}
-	err      error
-	seq      int
-	queued   []message
+	cmd       *exec.Cmd
+	auth      *http.Server
+	in        io.WriteCloser
+	writeMu   sync.Mutex
+	mu        sync.Mutex
+	active    bool
+	tokenMu   sync.Mutex
+	tokenFn   func() (string, error)
+	messages  chan message
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	err       error
+	seq       int
+	queued    []message
 }
 
 const HostName = "pudding"
@@ -94,12 +101,14 @@ func Open(ctx context.Context, binary, home, cwd string, token func() (string, e
 		in.Close()
 		return nil, err
 	}
-	auth, capability, err := serveAccessToken(token)
+	c := &Client{cmd: cmd, in: in, tokenFn: token, messages: make(chan message, 32), stop: make(chan struct{}), done: make(chan struct{})}
+	auth, capability, err := serveAccessToken(c.currentToken)
 	if err != nil {
 		in.Close()
 		out.Close()
 		return nil, err
 	}
+	c.auth = auth
 	cmd.Env = append(cmd.Env, tokenEnv+"="+capability)
 	if err = cmd.Start(); err != nil {
 		auth.Close()
@@ -108,7 +117,6 @@ func Open(ctx context.Context, binary, home, cwd string, token func() (string, e
 		return nil, err
 	}
 	cmd.Env = nil
-	c := &Client{cmd: cmd, auth: auth, in: in, messages: make(chan message, 32), stop: make(chan struct{}), done: make(chan struct{})}
 	go c.read(out)
 	err = c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "pudding", "title": "Pudding", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": false}}, nil)
 	if err == nil {
@@ -120,6 +128,42 @@ func Open(ctx context.Context, binary, home, cwd string, token func() (string, e
 	}
 	return c, nil
 }
+func (c *Client) SetTokenProvider(token func() (string, error)) {
+	c.tokenMu.Lock()
+	c.tokenFn = token
+	c.tokenMu.Unlock()
+}
+func (c *Client) currentToken() (string, error) {
+	c.tokenMu.Lock()
+	fn := c.tokenFn
+	c.tokenMu.Unlock()
+	if fn == nil {
+		return "", errors.New("no active Pudding Codex turn credential")
+	}
+	return fn()
+}
+func (c *Client) setActive(active bool) {
+	c.mu.Lock()
+	c.active = active
+	c.mu.Unlock()
+}
+func (c *Client) isActive() bool {
+	c.mu.Lock()
+	active := c.active
+	c.mu.Unlock()
+	return active
+}
+func (c *Client) Alive() bool {
+	if c == nil || c.done == nil {
+		return false
+	}
+	select {
+	case <-c.done:
+		return false
+	default:
+		return true
+	}
+}
 func (c *Client) read(r io.Reader) {
 	defer close(c.done)
 	scan := bufio.NewScanner(r)
@@ -130,6 +174,14 @@ read:
 		if err := json.Unmarshal(scan.Bytes(), &m); err != nil {
 			c.err = fmt.Errorf("invalid Codex message: %w", err)
 			break
+		}
+		// While idle between turns, drop unsolicited notifications and reject
+		// unexpected server requests so the stdout buffer never stalls.
+		if !c.isActive() && m.Method != "" {
+			if len(m.ID) > 0 {
+				_ = c.reject(m)
+			}
+			continue
 		}
 		select {
 		case c.messages <- m:
@@ -153,18 +205,42 @@ read:
 	close(c.messages)
 }
 func (c *Client) Close() {
-	_ = c.auth.Close()
-	_ = c.in.Close()
-	close(c.stop)
-	select {
-	case <-c.done:
-	case <-time.After(2 * time.Second):
-		_ = c.cmd.Process.Kill()
-		<-c.done
-	}
+	c.closeOnce.Do(func() {
+		c.SetTokenProvider(nil)
+		if c.auth != nil {
+			_ = c.auth.Close()
+		}
+		if c.in != nil {
+			c.writeMu.Lock()
+			_ = c.in.Close()
+			c.writeMu.Unlock()
+		}
+		if c.stop != nil {
+			close(c.stop)
+		}
+		if c.done != nil {
+			select {
+			case <-c.done:
+			case <-time.After(2 * time.Second):
+				if c.cmd != nil && c.cmd.Process != nil {
+					_ = c.cmd.Process.Kill()
+				}
+				<-c.done
+			}
+		}
+	})
 }
-func (c *Client) send(v any) error { return json.NewEncoder(c.in).Encode(v) }
+func (c *Client) send(v any) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return json.NewEncoder(c.in).Encode(v)
+}
 func (c *Client) call(ctx context.Context, method string, params any, result any) error {
+	wasActive := c.isActive()
+	if !wasActive {
+		c.setActive(true)
+		defer c.setActive(false)
+	}
 	c.seq++
 	id := strconv.Itoa(c.seq)
 	if err := c.send(map[string]any{"id": c.seq, "method": method, "params": params}); err != nil {

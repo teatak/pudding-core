@@ -15,6 +15,7 @@ func (s *Server) registerRemote(app *cart.Engine) {
 	app.Route("/remote/access").GET(s.remoteAccess)
 	app.Route("/remote/models").GET(s.remoteModels)
 	app.Route("/remote/models/antigravity").GET(s.remoteAntigravityModels)
+	app.Route("/remote/quota/antigravity").GET(s.remoteAntigravityQuota)
 	app.Route("/remote/models/codex").GET(s.remoteCodexModels)
 	app.Route("/remote/codex/account").GET(s.remoteCodexAccount)
 	app.Route("/remote/codex/account/select").POST(s.selectCodexAccount)

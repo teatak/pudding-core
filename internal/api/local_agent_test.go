@@ -440,6 +440,11 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				return requestFrom(t, source, method, path, body, expected, dst)
 			}
 			selectPath := "/" + source + "/codex/account/select"
+			var quotaErr map[string]string
+			request(http.MethodGet, "/remote/quota/antigravity?refresh=1", nil, http.StatusBadGateway, &quotaErr)
+			if quotaErr["error"] == "" || quotaErr["error"] == "local_agent_desktop_required" {
+				t.Fatalf("unexpected remote quota response for %s: %+v", source, quotaErr)
+			}
 			var accounts codexaccount.State
 			raw := request(http.MethodGet, "/remote/codex/account", nil, http.StatusOK, &accounts)
 			if len(accounts.Accounts) != 3 || accounts.Active != accountID || strings.Contains(raw, "private@example.test") || strings.Contains(raw, "fixture-active-account") {
@@ -967,6 +972,24 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		if catalog.Instructions[tool.PluginSkillReference+":"+plugin.BuiltinSkillAuthoringID].Content != loaded.Content {
 			t.Fatal("unfiltered catalog did not restore the complete loaded plugin document")
 		}
+	}
+	lightCatalogText := hostText("discover_tools", map[string]any{"includeInstructions": false})
+	var lightCatalog struct {
+		Tools               []string                       `json:"tools"`
+		Plugins             []map[string]any               `json:"plugins"`
+		Skills              []map[string]any               `json:"skills"`
+		Instructions        map[string]json.RawMessage     `json:"instructions"`
+		ProjectInstructions *string                        `json:"projectInstructions"`
+		UserInstructions    *string                        `json:"userInstructions"`
+	}
+	if err := json.Unmarshal([]byte(lightCatalogText), &lightCatalog); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(lightCatalog.Tools, tool.FileSearch) || len(lightCatalog.Plugins) == 0 || len(lightCatalog.Skills) == 0 {
+		t.Fatalf("lightweight catalog missing tools/plugins/skills: %s", lightCatalogText)
+	}
+	if lightCatalog.ProjectInstructions != nil || lightCatalog.UserInstructions != nil || len(lightCatalog.Instructions) != 0 || strings.Contains(lightCatalogText, "HOST_RULE_V2") || strings.Contains(lightCatalogText, "HOST_USER_V1") {
+		t.Fatalf("lightweight catalog repeated unchanged instructions: %s", lightCatalogText)
 	}
 	if text := hostText("discover_tools", query); !strings.Contains(text, `"name":"builtin_skill_validate"`) || !strings.Contains(text, "inputSchema") {
 		t.Fatalf("loaded plugin tool unavailable: %s", text)

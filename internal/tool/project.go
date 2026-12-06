@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/teatak/pudding-core/internal/projectpath"
@@ -64,6 +66,121 @@ func pathInsideRoot(path, root string) bool {
 
 func resolveExistingParent(path string) (string, error) {
 	return projectpath.ResolveExistingParent(path)
+}
+
+type sharedTempPathNotAllowedError struct {
+	err error
+}
+
+func (e *sharedTempPathNotAllowedError) Error() string { return e.err.Error() }
+func (e *sharedTempPathNotAllowedError) Unwrap() error { return e.err }
+
+func isSharedSystemTempRoot(dir string) bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	switch filepath.Clean(strings.TrimSpace(dir)) {
+	case "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSharedSystemTempPath(rawPath string) bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
+		return false
+	}
+	if isSharedSystemTempRoot(cleaned) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		if isSharedSystemTempRoot(resolved) {
+			return true
+		}
+		if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+			return false
+		}
+	}
+	if parent, err := resolveExistingParent(cleaned); err == nil {
+		return isSharedSystemTempRoot(parent)
+	}
+	return false
+}
+
+func validateReadOnlyRoot(entry ReadOnlyRoot) (string, bool) {
+	root := filepath.Clean(strings.TrimSpace(entry.Root))
+	if root == "" || !filepath.IsAbs(root) {
+		return "", false
+	}
+	if boundary := strings.TrimSpace(entry.BoundaryDir); boundary != "" {
+		boundary = filepath.Clean(boundary)
+		if !filepath.IsAbs(boundary) {
+			return "", false
+		}
+		rel, err := filepath.Rel(boundary, root)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+		current := boundary
+		for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+			if part == "" || part == "." {
+				continue
+			}
+			current = filepath.Join(current, part)
+			info, err := os.Lstat(current)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return "", false
+			}
+		}
+		canonicalBoundary, err := filepath.EvalSymlinks(boundary)
+		if err != nil {
+			return "", false
+		}
+		canonicalRoot, err := filepath.EvalSymlinks(root)
+		if err != nil || canonicalRoot == canonicalBoundary || !pathInsideRoot(canonicalRoot, canonicalBoundary) {
+			return "", false
+		}
+		return canonicalRoot, true
+	}
+	info, err := os.Lstat(root)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", false
+	}
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	return canonicalRoot, true
+}
+
+func resolveReadOnlyProjectPath(entries []ReadOnlyRoot, rawPath string, allowRoot, allowMissing bool) (string, string, string, error) {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
+		return "", "", "", errProjectPathNotAllowed
+	}
+	roots := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if canonical, ok := validateReadOnlyRoot(entry); ok {
+			roots = append(roots, canonical)
+		}
+	}
+	if len(roots) == 0 {
+		return "", "", "", errProjectPathNotAllowed
+	}
+	return resolveProjectPath(roots, cleaned, allowRoot, allowMissing)
+}
+
+func isPathInReadOnlyRoots(entries []ReadOnlyRoot, rawPath string) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	_, _, _, err := resolveReadOnlyProjectPath(entries, rawPath, true, false)
+	return err == nil
 }
 
 func jsonString(v any) string {

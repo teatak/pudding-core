@@ -61,6 +61,7 @@ type resolvedFilePath struct {
 	target    string
 	rel       string
 	project   bool
+	readOnly  bool
 	widgetID  string
 	draftHash string
 }
@@ -120,7 +121,7 @@ func (r *BuiltinRunner) fileList(ctx context.Context, call Call) Result {
 			return projectRootListResult(out, projectRoots, maxEntries)
 		}
 	}
-	resolved, err := r.resolveFilePath(call, args.Scope, args.Path, false, true, false)
+	resolved, err := r.resolveReadableFilePath(call, args.Scope, args.Path, true, false, false)
 	if err != nil {
 		return filePathError(out, args.Scope, err)
 	}
@@ -130,6 +131,19 @@ func (r *BuiltinRunner) fileList(ctx context.Context, call Call) Result {
 	entries, err := os.ReadDir(resolved.target)
 	if err != nil {
 		return fileIOError(out, "read_dir_failed", resolved.target, err)
+	}
+	if resolved.readOnly {
+		visible := entries[:0]
+		for _, entry := range entries {
+			if entry.Type()&os.ModeSymlink != 0 {
+				target, linkErr := filepath.EvalSymlinks(filepath.Join(resolved.target, entry.Name()))
+				if linkErr != nil || !pathInsideRoot(target, resolved.root) {
+					continue
+				}
+			}
+			visible = append(visible, entry)
+		}
+		entries = visible
 	}
 	if args.Scope == managedScopeSkill || args.Scope == managedScopePlugin || args.Scope == managedScopeTemp || args.Scope == managedScopeWidget {
 		visible := entries[:0]
@@ -222,7 +236,7 @@ func (r *BuiltinRunner) fileStat(call Call) Result {
 		return toolArgumentFailure(out, err)
 	}
 	args.Scope = strings.TrimSpace(args.Scope)
-	resolved, err := r.resolveFileEntryPath(call, args.Scope, args.Path, false, true, true)
+	resolved, err := r.resolveReadableFilePath(call, args.Scope, args.Path, true, true, true)
 	if err != nil {
 		return filePathError(out, args.Scope, err)
 	}
@@ -291,7 +305,7 @@ func (r *BuiltinRunner) fileSearch(ctx context.Context, call Call) Result {
 	if args.CaseSensitive != nil {
 		caseSensitive = *args.CaseSensitive
 	}
-	resolved, err := r.resolveFilePath(call, args.Scope, args.Path, false, true, false)
+	resolved, err := r.resolveReadableFilePath(call, args.Scope, args.Path, true, false, false)
 	if err != nil {
 		return filePathError(out, args.Scope, err)
 	}
@@ -429,7 +443,7 @@ func (r *BuiltinRunner) fileSlice(call Call) Result {
 		return toolArgumentFailure(out, err)
 	}
 	args.Scope = strings.TrimSpace(args.Scope)
-	resolved, err := r.resolveFilePath(call, args.Scope, args.Path, false, false, false)
+	resolved, err := r.resolveReadableFilePath(call, args.Scope, args.Path, false, false, false)
 	if err != nil {
 		return filePathError(out, args.Scope, err)
 	}
@@ -535,7 +549,7 @@ func (r *BuiltinRunner) fileRead(call Call) Result {
 		return toolArgumentFailure(out, err)
 	}
 	args.Scope = strings.TrimSpace(args.Scope)
-	resolved, err := r.resolveFilePath(call, args.Scope, args.Path, false, false, false)
+	resolved, err := r.resolveReadableFilePath(call, args.Scope, args.Path, false, false, false)
 	if err != nil {
 		return filePathError(out, args.Scope, err)
 	}
@@ -982,6 +996,24 @@ func copyFileDir(src, dst string) error {
 	})
 }
 
+func (r *BuiltinRunner) resolveReadableFilePath(call Call, scope, rawPath string, allowRoot, allowMissing, preserveEntry bool) (resolvedFilePath, error) {
+	resolved, err := r.resolveFilePathMode(call, scope, rawPath, false, allowRoot, allowMissing, preserveEntry)
+	if err == nil {
+		return resolved, nil
+	}
+	if isProjectFileScope(scope) && len(call.ReadOnlyRoots) > 0 && filepath.IsAbs(strings.TrimSpace(rawPath)) &&
+		(errors.Is(err, errProjectPathNotAllowed) || errors.Is(err, errProjectDirsRequired)) {
+		roRoot, roTarget, roRel, roErr := resolveReadOnlyProjectPath(call.ReadOnlyRoots, rawPath, allowRoot, allowMissing)
+		if roErr == nil {
+			return resolvedFilePath{root: roRoot, target: roTarget, rel: roRel, project: true, readOnly: true}, nil
+		}
+		if !errors.Is(roErr, errProjectPathNotAllowed) {
+			return resolvedFilePath{}, roErr
+		}
+	}
+	return resolvedFilePath{}, err
+}
+
 func (r *BuiltinRunner) resolveFilePath(call Call, scope, rawPath string, requireWritable, allowRoot, allowMissing bool) (resolvedFilePath, error) {
 	return r.resolveFilePathMode(call, scope, rawPath, requireWritable, allowRoot, allowMissing, false)
 }
@@ -1006,6 +1038,9 @@ func (r *BuiltinRunner) resolveFilePathMode(call Call, scope, rawPath string, re
 		}
 		root, target, rel, err := resolve(call.ProjectDirs, rawPath, allowRoot, allowMissing)
 		if err != nil {
+			if errors.Is(err, errProjectPathNotAllowed) && isSharedSystemTempPath(rawPath) {
+				return resolvedFilePath{}, &sharedTempPathNotAllowedError{err: err}
+			}
 			return resolvedFilePath{}, err
 		}
 		return resolvedFilePath{root: root, target: target, rel: rel, project: true}, nil
@@ -1071,7 +1106,12 @@ func projectPathErrorPayload(err error) map[string]any {
 	hint := "Inspect the filesystem error for the selected path."
 	switch reason {
 	case "path_not_authorized":
-		hint = "The path is outside authorized project directories. Request access only if this is the intended target."
+		var tempErr *sharedTempPathNotAllowedError
+		if errors.As(err, &tempErr) {
+			hint = `The path is under the shared system temp directory (/tmp), which is outside authorized project directories. For temporary files shared across tools, call ` + TempWorkspace + `(action="open") and use scope="temp" (or its returned absolutePath). For command-local temporary files, use $TMPDIR inside ` + CommandRun + `. Request /tmp with ` + RequestCapability + ` only if the user explicitly asked to access an existing file there.`
+		} else {
+			hint = "The path is outside authorized project directories. Request access only if this is the intended target."
+		}
 	case "project_dirs_required":
 		hint = "No project directories are authorized. Use " + RequestCapability + " with targetMode=code and projectDirs, then ask the user to approve it for this turn if temporary access is enough."
 	case "absolute_path_required":

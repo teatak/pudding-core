@@ -107,7 +107,7 @@ func (e *Engine) ResolveLocalPermission(ctx context.Context, sid, id, optionID s
 	delete(e.approvals, id)
 	e.mu.Unlock()
 	status := "denied"
-	if kind == "allow_once" || kind == "allow_always" {
+	if kind == "allow_once" || kind == "allow_always" || kind == "allow_session" {
 		status = "approved"
 	}
 	e.hub.Publish(event.Event{SessionID: sid, TurnID: pending.req.TurnID, CallID: pending.req.CallID, Kind: event.ApprovalResolved, ApprovalID: id, ApprovalKind: pending.req.Kind, Status: status})

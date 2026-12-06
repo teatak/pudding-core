@@ -15,7 +15,7 @@ type localAgentQuotaCache struct {
 }
 
 func (e *Engine) LocalAgentQuota(ctx context.Context, refresh bool) (acp.QuotaSnapshot, error) {
-	if !IsDesktopRequest(ctx) {
+	if !interactiveAgentRequest(ctx) {
 		return acp.QuotaSnapshot{}, ErrLocalAgentDesktop
 	}
 	cache := &e.localQuota

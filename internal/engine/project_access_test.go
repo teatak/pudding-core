@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/teatak/pudding-core/internal/sessionworkspace"
 	"os"
@@ -10,9 +11,11 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -517,5 +520,150 @@ func TestTurnDirectoryWorkspaceExpiresWithoutPersisting(t *testing.T) {
 	workspace, err = eng.SessionWorkspace(ctx, "s", "", sessionworkspace.ScratchExisting)
 	if err != nil || len(workspace.RootDirs) != 1 || workspace.RootDirs[0] != workspace.ScratchRoot || !reflect.DeepEqual(workspace.RootSources[workspace.ScratchRoot], []string{"scratch"}) {
 		t.Fatalf("expired turn directory remained visible: %+v %v", workspace, err)
+	}
+}
+
+func TestCommandSharedTempPathDoesNotPromptForDirectoryApproval(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX project sandbox; Windows host approval is tested separately")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ms := storetest.New(t)
+	hub := event.NewHub()
+	root := t.TempDir()
+	if err := ms.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{root}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.CreateSession(ctx, &store.Session{ApprovalMode: store.ApprovalAuto, ID: "s", Provider: "mock", Model: "mock", ProjectID: "p", ActiveMode: store.ModeCode}); err != nil {
+		t.Fatal(err)
+	}
+	calls := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true}}
+	eng := New(ms, hub, registry.Static(mock.New()), ms, WithTools(&approvalDetailsRecordingToolRunner{recordingToolRunner: calls}))
+	t.Cleanup(eng.Stop)
+
+	raw, _ := json.Marshal(map[string]any{"scope": "project", "command": "printf hi > /tmp/pudding-no-prompt.cjs"})
+	result := eng.executeAllowedTool(ctx, "s", "turn", store.ModeCode, tool.Call{SessionID: "s", TurnID: "turn", Name: tool.CommandRun, CallID: "cmd", Args: raw})
+	if result.Ok || len(calls.calls) != 0 {
+		t.Fatalf("command referencing /tmp should fail at boundary without execution: %+v calls=%d", result, len(calls.calls))
+	}
+	if !strings.Contains(result.Content, "additional_project_access_required") || !strings.Contains(result.Content, "$TMPDIR") || !strings.Contains(result.Content, tool.TempWorkspace) {
+		t.Fatalf("expected structured /tmp rewrite guidance, got %s", result.Content)
+	}
+}
+
+func TestCodexLocalHostTurnAllowsCurrentSystemSkillsReadOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	project := t.TempDir()
+	codexHome := filepath.Join(homeDir, "local-agents", "codex", "account-a")
+	otherCodexHome := filepath.Join(homeDir, "local-agents", "codex", "account-b")
+	skillFile := filepath.Join(codexHome, "skills", ".system", "openai-docs", "SKILL.md")
+	otherSkillFile := filepath.Join(otherCodexHome, "skills", ".system", "openai-docs", "SKILL.md")
+	for path, body := range map[string]string{
+		skillFile:      "# openai-docs\ncurrent account skill\n",
+		otherSkillFile: "# openai-docs\nother account skill\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ms := storetest.New(t)
+	hub := event.NewHub()
+	runner := tool.NewBuiltinRunner(tool.WithHomeDir(homeDir))
+	t.Cleanup(func() { _ = runner.Close() })
+	eng := New(ms, hub, registry.Static(mock.New()), ms, WithTools(runner), WithAttachmentHome(homeDir))
+	t.Cleanup(eng.Stop)
+	if err := ms.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{project}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.CreateSession(ctx, &store.Session{ID: "s", Provider: "mock", Model: "mock", ProjectID: "p", ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession, ApprovalMode: store.ApprovalAsk}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.BeginTurn(ctx, store.BeginTurnInput{SessionID: "s", TurnID: "t1", UserMessageID: "u1", ClientMessageID: "c1", UserText: "read skill", Mode: store.ModeCode}); err != nil {
+		t.Fatal(err)
+	}
+
+	turn := &LocalHostTurn{
+		SessionID:     "s",
+		TurnID:        "t1",
+		Context:       ctx,
+		mu:            new(sync.Mutex),
+		active:        &activeTurn{turnID: "t1"},
+		parts:         &turnPartAccumulator{},
+		readOnlyRoots: codexSystemSkillRoots(codexHome),
+	}
+	readArgs, _ := json.Marshal(map[string]any{"scope": "project", "path": skillFile, "start": 1, "end": 20})
+	reply, err := eng.CallLocalHost(ctx, turn, tool.FileSlice, readArgs)
+	if err != nil || !reply.Result.Ok || !strings.Contains(reply.Result.Content, "current account skill") {
+		t.Fatalf("current Codex account system skill read failed in Ask mode: err=%v result=%+v", err, reply.Result)
+	}
+
+	otherArgs, _ := json.Marshal(map[string]any{"scope": "project", "path": otherSkillFile})
+	otherReply, err := eng.CallLocalHost(ctx, turn, tool.FileRead, otherArgs)
+	if err != nil || otherReply.Result.Ok || !strings.Contains(otherReply.Result.Content, "path_not_authorized") {
+		t.Fatalf("other Codex account system skill must be denied: err=%v result=%+v", err, otherReply.Result)
+	}
+
+	// Switch to Auto so file_write reaches the runner without blocking on Ask approval.
+	auto := store.ApprovalAuto
+	if _, err := ms.UpdateSession(ctx, "s", store.SessionUpdate{ApprovalMode: &auto}); err != nil {
+		t.Fatal(err)
+	}
+	writeArgs, _ := json.Marshal(map[string]any{"scope": "project", "path": skillFile, "content": "overwrite"})
+	writeReply, err := eng.CallLocalHost(ctx, turn, tool.FileWrite, writeArgs)
+	if err != nil || writeReply.Result.Ok || !strings.Contains(writeReply.Result.Content, "path_not_authorized") {
+		t.Fatalf("writing system skill must be denied: err=%v result=%+v", err, writeReply.Result)
+	}
+	if runtime.GOOS != "windows" {
+		cmdArgs, _ := json.Marshal(map[string]any{"scope": "project", "command": "cat " + skillFile})
+		cmdReply, err := eng.CallLocalHost(ctx, turn, tool.CommandRun, cmdArgs)
+		if err != nil || cmdReply.Result.Ok || !strings.Contains(cmdReply.Result.Content, tool.FileRead) || strings.Contains(cmdReply.Result.Content, `"projectDirs"`) {
+			t.Fatalf("shell read of system skill should redirect to file tools without prompting: err=%v result=%+v", err, cmdReply.Result)
+		}
+	}
+
+	nonCodexTurn := &LocalHostTurn{
+		SessionID: "s",
+		TurnID:    "t1",
+		Context:   ctx,
+		mu:        new(sync.Mutex),
+		active:    &activeTurn{turnID: "t1"},
+		parts:     &turnPartAccumulator{},
+	}
+	plainArgs, _ := json.Marshal(map[string]any{"scope": "project", "path": skillFile})
+	plainReply, err := eng.CallLocalHost(ctx, nonCodexTurn, tool.FileRead, plainArgs)
+	if err != nil || plainReply.Result.Ok || !strings.Contains(plainReply.Result.Content, "path_not_authorized") {
+		t.Fatalf("non-Codex turn must not read Codex system skills: err=%v result=%+v", err, plainReply.Result)
+	}
+}
+
+func TestLocalAgentQuotaAllowsRemoteConversationOnlyWhenElevated(t *testing.T) {
+	ms := storetest.New(t)
+	eng := New(ms, event.NewHub(), registry.Static(mock.New()), ms)
+	t.Cleanup(eng.Stop)
+	eng.localAgentPaths = []string{}
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{"missing source", context.Background(), ErrLocalAgentDesktop},
+		{"un-elevated remote", WithRequestSource(context.Background(), "remote"), ErrLocalAgentDesktop},
+		{"desktop", WithRequestSource(context.Background(), "desktop"), acp.ErrQuotaCLIUnavailable},
+		{"elevated remote", AllowRemoteConversation(WithRequestSource(context.Background(), "remote")), acp.ErrQuotaCLIUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := eng.LocalAgentQuota(tc.ctx, true)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("LocalAgentQuota err = %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

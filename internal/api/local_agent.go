@@ -21,8 +21,16 @@ func (s *Server) localAgentCatalog(c *cart.Context) error {
 }
 
 func (s *Server) localAgentQuota(c *cart.Context) error {
+	return s.writeLocalAgentQuota(c, c.Request.Context())
+}
+
+func (s *Server) remoteAntigravityQuota(c *cart.Context) error {
+	return s.writeLocalAgentQuota(c, engine.AllowRemoteConversation(c.Request.Context()))
+}
+
+func (s *Server) writeLocalAgentQuota(c *cart.Context, ctx context.Context) error {
 	c.Response.Header().Set("Cache-Control", "no-store")
-	quota, err := s.engine.LocalAgentQuota(c.Request.Context(), c.Request.URL.Query().Get("refresh") == "1")
+	quota, err := s.engine.LocalAgentQuota(ctx, c.Request.URL.Query().Get("refresh") == "1")
 	if err == nil {
 		c.JSON(http.StatusOK, quota)
 		return nil

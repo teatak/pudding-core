@@ -41,11 +41,12 @@ type LocalHostTurn struct {
 
 	projectRulesDigest     string
 	userInstructionsDigest string
+	readOnlyRoots          []tool.ReadOnlyRoot
 }
 
 // Resolve live instructions before the model runs, so refreshing them does not
 // require a catalog round trip. Tool discovery and schemas remain on demand.
-func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostName string) (string, error) {
+func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostName string, antigravity bool) (string, error) {
 	sess, err := e.store.GetSession(ctx, turn.SessionID)
 	if err != nil {
 		return "", err
@@ -77,7 +78,11 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	}
 	toolGuidance := "Do not call tools for greetings or other requests that need no tools."
 	if sess.PendingTitleTurnID != "" && sess.PendingTitleTurnID == turn.TurnID {
-		toolGuidance = tool.FirstTurnTitleInstruction + " Otherwise do not call tools for greetings or requests that need no tools."
+		toolGuidance = `On this first user turn, immediately call run_tool with {"tool":"builtin_set_turn_topic","arguments":{"title":"<short title>"}} (2-12 Chinese characters or 2-6 words in the user's language; no discover_tools needed) before or alongside your first step; do not defer it to the end of a multi-step task. Otherwise do not call tools for greetings or requests that need no tools.`
+	}
+	codeSearchGuidance := ""
+	if antigravity && sess.ActiveMode == store.ModeCode {
+		codeSearchGuidance = " In Code mode, prefer Pudding's builtin_file_search, builtin_file_list, and builtin_code_* (LSP definition, references, symbols, diagnostics) over shell grep/find; fetch their schemas once in a single discover_tools(queries:[...]) batch and reuse them via run_tool."
 	}
 	current, err := json.Marshal(contextPayload)
 	if err != nil {
@@ -86,9 +91,9 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	return fmt.Sprintf("You are running inside Pudding. The %s MCP server provides this conversation's tools, including access to its attachments, plugins, and widgets. "+
 		"For a requested tool test, report the specified tool's actual result or unavailability. Honor a denied operation across tools. "+
 		"Current projectInstructions and userInstructions (from <home>/pudding.md, lower priority than system/tool rules) are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
-		"%s Use discover_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema; call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
+		"%s%s Use discover_tools only when you need to discover a tool, plugin or Skill, or lack a tool's exact inputSchema (set includeInstructions:false to list the catalog while skipping unchanged instructions); call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
 		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call run_tool directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
-		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server.\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, current), nil
+		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server.\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, codeSearchGuidance, current), nil
 }
 
 // IncludeGuide compares the selected document, not the load operation's status or account metadata.
@@ -274,7 +279,7 @@ func (e *Engine) CallLocalHost(ctx context.Context, turn *LocalHostTurn, name st
 	if name == tool.CommandRun {
 		callCtx = tool.WithCommandTurnContext(callCtx, turn.Context)
 	}
-	reply, _, err := e.executeSessionTool(callCtx, turn.SessionID, turn.active, &turn.state, turn.parts, externalRequest{name: name, args: args}, "")
+	reply, _, err := e.executeSessionTool(callCtx, turn.SessionID, turn.active, &turn.state, turn.parts, externalRequest{name: name, args: args, readOnlyRoots: turn.readOnlyRoots}, "")
 	if err != nil || !reply.Result.Ok || name != tool.SubtaskWait {
 		return reply, err
 	}

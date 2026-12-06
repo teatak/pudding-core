@@ -1788,3 +1788,40 @@ func TestLocalHostTurnUserInstructionsSync(t *testing.T) {
 		t.Fatal("subsequent empty user instructions must be skipped")
 	}
 }
+
+func TestLocalHostPromptCodeSearchGuidanceScope(t *testing.T) {
+	ctx := context.Background()
+	ms := storetest.New(t)
+	e := New(ms, event.NewHub(), registry.Static(mock.New()), ms, WithAttachmentHome(t.TempDir()))
+	t.Cleanup(e.Stop)
+	if err := ms.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{t.TempDir()}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		id          string
+		mode        store.AgentMode
+		projectID   string
+		antigravity bool
+		wantSearch  bool
+	}{
+		{id: "agy-code", mode: store.ModeCode, projectID: "p", antigravity: true, wantSearch: true},
+		{id: "agy-chat", mode: store.ModeChat, antigravity: true, wantSearch: false},
+		{id: "codex-code", mode: store.ModeCode, projectID: "p", antigravity: false, wantSearch: false},
+	} {
+		if err := ms.CreateSession(ctx, &store.Session{ID: tc.id, Provider: acp.Provider, Model: "flash", ProjectID: tc.projectID, ActiveMode: tc.mode}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := e.localHostPrompt(ctx, &LocalHostTurn{SessionID: tc.id, TurnID: "turn-1"}, "pudding_host_test", tc.antigravity)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.id, err)
+		}
+		hasSearch := strings.Contains(got, "builtin_file_search") && strings.Contains(got, "builtin_code_*")
+		if hasSearch != tc.wantSearch {
+			t.Fatalf("%s: search guidance = %v, want %v:\n%s", tc.id, hasSearch, tc.wantSearch, got)
+		}
+		if !strings.Contains(got, "includeInstructions:false") {
+			t.Fatalf("%s: missing includeInstructions:false guidance:\n%s", tc.id, got)
+		}
+	}
+}

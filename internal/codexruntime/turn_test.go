@@ -227,3 +227,65 @@ func TestNativeToolApprovalRouting(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalAllowsSessionDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		raw    string
+		want   bool
+	}{
+		{
+			name:   "command with execpolicy amendment",
+			method: "item/commandExecution/requestApproval",
+			raw:    `{"kind":"command","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["echo","hi"]}},"cancel"]}`,
+			want:   true,
+		},
+		{
+			name:   "command with explicit acceptForSession",
+			method: "item/commandExecution/requestApproval",
+			raw:    `{"kind":"command","availableDecisions":["accept","acceptForSession","decline"]}`,
+			want:   true,
+		},
+		{
+			name:   "command with omitted availableDecisions",
+			method: "item/commandExecution/requestApproval",
+			raw:    `{"command":"git status"}`,
+			want:   true,
+		},
+		{
+			name:   "command restricted to accept/decline/cancel",
+			method: "item/commandExecution/requestApproval",
+			raw:    `{"kind":"command","availableDecisions":["accept","decline","cancel"]}`,
+			want:   false,
+		},
+		{
+			name:   "managed humanCommand checkpoint",
+			method: "item/commandExecution/requestApproval",
+			raw:    `{"kind":"humanCommand","availableDecisions":["accept","acceptForSession","cancel"]}`,
+			want:   false,
+		},
+		{
+			name:   "writeStdin prompt",
+			method: "item/commandExecution/requestApproval",
+			raw:    `{"kind":"writeStdin"}`,
+			want:   false,
+		},
+		{
+			name:   "fileChange prompt",
+			method: "item/fileChange/requestApproval",
+			raw:    `{"grantRoot":"/tmp/proj"}`,
+			want:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p Approval
+			if err := json.Unmarshal([]byte(tc.raw), &p); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.AllowsSessionDecision(tc.method); got != tc.want {
+				t.Fatalf("AllowsSessionDecision(%s) = %v, want %v", tc.method, got, tc.want)
+			}
+		})
+	}
+}

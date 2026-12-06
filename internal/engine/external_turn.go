@@ -25,12 +25,13 @@ type externalTurn struct {
 }
 
 type externalRequest struct {
-	ctx     context.Context
-	name    string
-	args    json.RawMessage
-	finish  store.TurnStatus
-	summary string
-	reply   chan externalResponse
+	ctx           context.Context
+	name          string
+	args          json.RawMessage
+	readOnlyRoots []tool.ReadOnlyRoot
+	finish        store.TurnStatus
+	summary       string
+	reply         chan externalResponse
 }
 
 type ExternalToolReply struct {
@@ -208,7 +209,14 @@ func (e *Engine) executeSessionTool(ctx context.Context, sid string, active *act
 			break
 		}
 	}
-	call := tool.Call{SessionID: sid, TurnID: active.turnID, CallID: store.NewID("call"), Name: req.name, Args: req.args}
+	call := tool.Call{
+		SessionID:     sid,
+		TurnID:        active.turnID,
+		CallID:        store.NewID("call"),
+		Name:          req.name,
+		Args:          req.args,
+		ReadOnlyRoots: append([]tool.ReadOnlyRoot(nil), req.readOnlyRoots...),
+	}
 	previousMode := mode
 	reply.Result, mode, err = e.executeDirectToolCall(ctx, mode, defs, parts, call)
 	if reply.Result.EndpointPluginID != "" {

@@ -19,7 +19,7 @@ func localHostTools(antigravity bool) []debugMCPTool {
 		runDescription += ` In Code mode, to show a generated image from an authorized project or temp path in chat, call builtin_attachment_present once with {"scope":"project"|"temp","path":"<path>"}. Pudding displays it in chat; omit its local path and Markdown image from your reply.`
 	}
 	return []debugMCPTool{
-		{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction. Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16}},"additionalProperties":false}`)},
+		{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction (set includeInstructions:false to list the catalog while skipping unchanged instructions). Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
 		{Name: "run_tool", Description: runDescription, InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
 	}
 }
@@ -86,25 +86,28 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		return nil, errors.New(`arguments must be an object. Example: discover_tools({"query":"builtin_file_read"}) or run_tool({"tool":"builtin_file_read","arguments":{"path":"README.md"}})`)
 	}
 	var (
-		queries  []string
-		toolName string
-		toolArgs json.RawMessage
+		queries             []string
+		includeInstructions *bool
+		toolName            string
+		toolArgs            json.RawMessage
 	)
 	switch name {
 	case "discover_tools":
 		var in struct {
-			Query   string   `json:"query"`
-			Queries []string `json:"queries"`
+			Query               string   `json:"query"`
+			Queries             []string `json:"queries"`
+			IncludeInstructions *bool    `json:"includeInstructions"`
 		}
 		decode := json.NewDecoder(bytes.NewReader(args))
 		decode.DisallowUnknownFields()
 		if err := decode.Decode(&in); err != nil {
-			return nil, fmt.Errorf("invalid arguments for discover_tools: %w. Allowed properties: query (optional string), queries (optional array of strings). Example: discover_tools({\"query\":\"builtin_file_read\"})", err)
+			return nil, fmt.Errorf("invalid arguments for discover_tools: %w. Allowed properties: query (optional string), queries (optional array of strings), includeInstructions (optional boolean). Example: discover_tools({\"query\":\"builtin_file_read\"})", err)
 		}
 		if len(in.Queries) > maxAgentCatalogQueries {
 			return nil, fmt.Errorf("invalid arguments for discover_tools: queries accepts at most %d items", maxAgentCatalogQueries)
 		}
 		queries = normalizeCatalogQueries(in.Query, in.Queries)
+		includeInstructions = in.IncludeInstructions
 	case "run_tool":
 		var in struct {
 			Tool      string          `json:"tool"`
@@ -141,9 +144,13 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		if err != nil {
 			return nil, err
 		}
+		fullInstructions := len(queries) == 0
+		if includeInstructions != nil {
+			fullInstructions = *includeInstructions
+		}
 		if rules, ok := catalog["projectInstructions"].(string); ok {
 			changed := turn.SyncProjectRules(rules)
-			if len(queries) > 0 && !changed {
+			if !fullInstructions && !changed {
 				delete(catalog, "projectInstructions")
 			}
 		}
@@ -152,11 +159,11 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 			return nil, err
 		}
 		userChanged := turn.SyncUserInstructions(userInstructions)
-		if (len(queries) == 0 && userInstructions != "") || userChanged {
+		if (fullInstructions && userInstructions != "") || userChanged {
 			catalog["userInstructions"] = userInstructions
 		}
 		guides := catalog["instructions"].(map[string]json.RawMessage)
-		if err := turn.FilterGuides(guides, len(queries) == 0); err != nil {
+		if err := turn.FilterGuides(guides, fullInstructions); err != nil {
 			return nil, err
 		}
 		// Lifecycle identifiers belong to the host, not model arguments.

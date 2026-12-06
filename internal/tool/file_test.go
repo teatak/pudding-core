@@ -952,6 +952,201 @@ func TestBuiltinFileProjectRejectsOutsideRoot(t *testing.T) {
 	}
 }
 
+func TestBuiltinFileProjectSharedTempHint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shared /tmp guidance")
+	}
+	root := t.TempDir()
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	t.Cleanup(func() { _ = runner.Close() })
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: FileRead, args: map[string]any{"scope": "project", "path": "/tmp/pudding-file-hint-test.txt"}},
+		{name: FileWrite, args: map[string]any{"scope": "project", "path": "/tmp/pudding-file-hint-test.txt", "content": "x"}},
+	} {
+		raw, _ := json.Marshal(tc.args)
+		res := runner.Call(context.Background(), Call{Name: tc.name, Args: raw, ProjectDirs: []string{root}})
+		if res.Ok {
+			t.Fatalf("%s targeting /tmp should fail: %+v", tc.name, res)
+		}
+		payload := decodeToolResult(t, res)
+		hint, _ := payload["hint"].(string)
+		if payload["reason"] != "path_not_authorized" || !strings.Contains(hint, TempWorkspace) || !strings.Contains(hint, "$TMPDIR") {
+			t.Fatalf("%s expected /tmp rewrite hint, got %+v", tc.name, payload)
+		}
+	}
+}
+
+func TestBuiltinFileReadOnlyRootsStrictScopeAndSymlinkBoundary(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "readme.txt"), []byte("project doc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexHome := t.TempDir()
+	systemSkillDir := filepath.Join(codexHome, "skills", ".system")
+	openaiDocsDir := filepath.Join(systemSkillDir, "openai-docs")
+	userSkillDir := filepath.Join(codexHome, "skills", "custom")
+	otherAccountSkillDir := filepath.Join(t.TempDir(), "skills", ".system", "openai-docs")
+	outsideDir := t.TempDir()
+	for _, dir := range []string{openaiDocsDir, userSkillDir, otherAccountSkillDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skillFile := filepath.Join(openaiDocsDir, "SKILL.md")
+	authFile := filepath.Join(codexHome, "auth.json")
+	userSkillFile := filepath.Join(userSkillDir, "SKILL.md")
+	otherAccountSkill := filepath.Join(otherAccountSkillDir, "SKILL.md")
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	for file, body := range map[string]string{
+		skillFile:         "# openai-docs\nline two\n",
+		authFile:          `{"token":"secret"}`,
+		userSkillFile:     "user skill",
+		otherAccountSkill: "other account",
+		outsideFile:       "outside secret",
+	} {
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	escapeFile := filepath.Join(openaiDocsDir, "escape-file.md")
+	escapeDir := filepath.Join(openaiDocsDir, "escape-dir")
+	danglingLink := filepath.Join(openaiDocsDir, "dangling.md")
+	if err := os.Symlink(outsideFile, escapeFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, escapeDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "missing.txt"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	roRoots := []ReadOnlyRoot{{Root: systemSkillDir, BoundaryDir: codexHome}}
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	t.Cleanup(func() { _ = runner.Close() })
+	call := func(name string, args map[string]any) Result {
+		raw, _ := json.Marshal(args)
+		return runner.Call(context.Background(), Call{
+			Name:          name,
+			Args:          raw,
+			ProjectDirs:   []string{project},
+			ReadOnlyRoots: roRoots,
+		})
+	}
+
+	// Single-root relative project reads and root listing remain untouched.
+	if res := call(FileRead, map[string]any{"scope": "project", "path": "readme.txt"}); !res.Ok {
+		t.Fatalf("relative project read regressed: %+v", res)
+	}
+	if res := call(FileList, map[string]any{"scope": "project", "path": "."}); !res.Ok || strings.Contains(res.Content, ".system") {
+		t.Fatalf("project root list should not expose read-only roots: %+v", res)
+	}
+
+	// Read-only file tools can inspect current account skills/.system directly.
+	if res := call(FileRead, map[string]any{"scope": "project", "path": skillFile}); !res.Ok || !strings.Contains(res.Content, "openai-docs") {
+		t.Fatalf("file_read on system skill failed: %+v", res)
+	}
+	if res := call(FileSlice, map[string]any{"scope": "project", "path": skillFile, "start": 1, "end": 10}); !res.Ok || !strings.Contains(res.Content, "line two") {
+		t.Fatalf("file_slice on system skill failed: %+v", res)
+	}
+	if res := call(FileStat, map[string]any{"scope": "project", "path": skillFile}); !res.Ok || !strings.Contains(res.Content, `"exists":true`) {
+		t.Fatalf("file_stat on system skill failed: %+v", res)
+	}
+	if res := call(FileSearch, map[string]any{"scope": "project", "path": systemSkillDir, "query": "line two"}); !res.Ok || !strings.Contains(res.Content, "SKILL.md") {
+		t.Fatalf("file_search on system skill failed: %+v", res)
+	}
+	listRes := call(FileList, map[string]any{"scope": "project", "path": openaiDocsDir})
+	if !listRes.Ok || !strings.Contains(listRes.Content, "SKILL.md") || strings.Contains(listRes.Content, "escape-file.md") || strings.Contains(listRes.Content, "escape-dir") || strings.Contains(listRes.Content, "dangling.md") {
+		t.Fatalf("file_list should show real skill files and hide escaping symlinks: %+v", listRes)
+	}
+	if res := call(FileList, map[string]any{"scope": "project", "path": systemSkillDir, "recursive": true}); !res.Ok || !strings.Contains(res.Content, "SKILL.md") || strings.Contains(res.Content, "escape-file.md") {
+		t.Fatalf("recursive file_list on system skills failed: %+v", res)
+	}
+
+	// Write/mutating tools must never gain write access through ReadOnlyRoots.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{FileWrite, map[string]any{"scope": "project", "path": skillFile, "content": "mutated"}},
+		{FileDelete, map[string]any{"scope": "project", "path": skillFile}},
+		{FileMove, map[string]any{"scope": "project", "from_path": skillFile, "to_path": filepath.Join(project, "stolen.md")}},
+		{FileCopy, map[string]any{"from": map[string]any{"scope": "project", "path": skillFile}, "to": map[string]any{"scope": "project", "path": "stolen.md"}}},
+	} {
+		if res := call(tc.name, tc.args); res.Ok || decodeToolResult(t, res)["reason"] != "path_not_authorized" {
+			t.Fatalf("%s must reject read-only system skill target: %+v", tc.name, res)
+		}
+	}
+	patchRaw, _ := json.Marshal(map[string]any{
+		"scope": "project",
+		"files": []map[string]any{{"action": "edit", "path": skillFile, "hunks": []map[string]any{{"old_lines": []string{"line two"}, "new_lines": []string{"pwned"}}}}},
+	})
+	if _, err := runner.ApprovalDetails(context.Background(), Call{
+		SessionID:     "codex",
+		CallID:        "patch_skill",
+		Name:          FilePatch,
+		Args:          patchRaw,
+		ProjectDirs:   []string{project},
+		ReadOnlyRoots: roRoots,
+	}); err == nil {
+		t.Fatal("builtin_file_patch ApprovalDetails must reject read-only system skill target")
+	}
+
+	// Sibling files, traversal, other accounts, and symlink escapes must be rejected.
+	for _, denied := range []string{
+		authFile,
+		userSkillFile,
+		otherAccountSkill,
+		filepath.Join(systemSkillDir, "..", "..", "auth.json"),
+		escapeFile,
+		filepath.Join(escapeDir, "secret.txt"),
+	} {
+		for _, name := range []string{FileRead, FileSlice, FileStat} {
+			res := call(name, map[string]any{"scope": "project", "path": denied})
+			if res.Ok || decodeToolResult(t, res)["reason"] != "path_not_authorized" {
+				t.Fatalf("%s must reject %q: %+v", name, denied, res)
+			}
+		}
+	}
+
+	// If an intermediate directory or .system itself is a symlink, refuse all reads.
+	symlinkHome := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(symlinkHome, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outsideDir, ".system"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkTarget := filepath.Join(symlinkHome, "skills", ".system", "secret.md")
+	if err := os.WriteFile(filepath.Join(outsideDir, ".system", "secret.md"), []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{"scope": "project", "path": symlinkTarget})
+	res := runner.Call(context.Background(), Call{
+		Name:          FileRead,
+		Args:          raw,
+		ProjectDirs:   []string{project},
+		ReadOnlyRoots: []ReadOnlyRoot{{Root: filepath.Join(symlinkHome, "skills", ".system"), BoundaryDir: symlinkHome}},
+	})
+	if res.Ok || decodeToolResult(t, res)["reason"] != "path_not_authorized" {
+		t.Fatalf("symlinked intermediate skills dir must be rejected: %+v", res)
+	}
+
+	// CommandBoundaryFailure redirects shell reads of built-in read-only docs to file tools.
+	cmdRaw, _ := json.Marshal(map[string]any{"scope": "project", "command": "cat " + skillFile})
+	risk, ok := ClassifyToolCallForProject(CommandRun, cmdRaw, []string{project})
+	if !ok || len(risk.requiredProjectPaths) == 0 {
+		t.Fatalf("expected outside path risk for shell cat of skill: %+v ok=%v", risk, ok)
+	}
+	failure, failed := CommandBoundaryFailure(Call{Name: CommandRun, Args: cmdRaw, ProjectDirs: []string{project}, ReadOnlyRoots: roRoots}, risk)
+	if !failed || !strings.Contains(failure.Content, FileRead) || strings.Contains(failure.Content, `"projectDirs"`) {
+		t.Fatalf("expected file-read redirect without projectDirs suggestion, got: %s", failure.Content)
+	}
+}
+
 func TestBuiltinFileProjectRequiresDirs(t *testing.T) {
 	res := NewBuiltinRunner(WithHomeDir(t.TempDir())).Call(context.Background(), Call{
 		Name: FileList,

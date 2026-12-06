@@ -101,6 +101,7 @@ func (e *Engine) RevokeCommandApprovals(sessionID string) {
 	e.mu.Lock()
 	defer func() {
 		e.mu.Unlock()
+		e.resetCodexSession(sessionID)
 		e.hub.Publish(event.Event{Kind: event.SessionDirectoriesChanged, SessionID: sessionID})
 	}()
 	if e.commandDiagnosticsEnabled {
@@ -117,16 +118,16 @@ func (e *Engine) RevokeCommandApprovals(sessionID string) {
 
 func (e *Engine) InvalidateSessionCommandApprovals(sessionID string) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.commandDiagnosticsEnabled {
 		e.commandReuseDiagnosticLocked(sessionID).lastReset = "scope_changed"
 	}
 	delete(e.commandGrants, sessionID)
+	e.mu.Unlock()
+	e.resetCodexSession(sessionID)
 }
 
 func (e *Engine) RevokeProjectCommandApprovals(projectID string) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	for id, state := range e.sessionProjectAccess {
 		if state.projectID == projectID {
 			delete(e.sessionProjectAccess, id)
@@ -145,6 +146,8 @@ func (e *Engine) RevokeProjectCommandApprovals(projectID string) {
 			delete(e.commandGrants, id)
 		}
 	}
+	e.mu.Unlock()
+	e.resetCodexProject(projectID)
 }
 
 func commandApprovalReasons(risk tool.ToolRisk) []string {

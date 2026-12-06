@@ -49,6 +49,30 @@ func TestLoadProjectRootInstructionsSkipsBinaryAndSymlink(t *testing.T) {
 	}
 }
 
+func TestAppendProjectContextDeduplicatesIdenticalRootInstructions(t *testing.T) {
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	rootC := t.TempDir()
+	shared := "# Shared Rules\n\nFollow the shared workspace contract.\n"
+	distinct := "# Distinct Rules\n\nOnly applies to root B.\n"
+	writeProjectInstructionTestFile(t, rootA, "AGENTS.md", shared)
+	writeProjectInstructionTestFile(t, rootB, "AGENTS.md", distinct)
+	writeProjectInstructionTestFile(t, rootC, "AGENTS.md", "\n"+shared+"\n")
+
+	got := AppendProjectContext("", []string{rootA, rootB, rootC})
+	wantSharedHeading := "### `" + rootA + "/AGENTS.md`, `" + rootC + "/AGENTS.md`"
+	if !strings.Contains(got, wantSharedHeading) {
+		t.Fatalf("expected shared heading %q in:\n%s", wantSharedHeading, got)
+	}
+	if strings.Count(got, "Follow the shared workspace contract.") != 1 {
+		t.Fatalf("shared instruction body duplicated:\n%s", got)
+	}
+	wantDistinctHeading := "### `" + rootB + "/AGENTS.md`"
+	if !strings.Contains(got, wantDistinctHeading) || strings.Count(got, "Only applies to root B.") != 1 {
+		t.Fatalf("distinct instruction missing or duplicated:\n%s", got)
+	}
+}
+
 func writeProjectInstructionTestFile(t *testing.T, root, name, content string) {
 	t.Helper()
 	path := filepath.Join(root, filepath.FromSlash(name))

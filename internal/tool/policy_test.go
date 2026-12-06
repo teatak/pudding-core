@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -703,5 +704,63 @@ func TestClassifyCommandTracksLogicalCWDAndNormalizesOutsidePaths(t *testing.T) 
 	)
 	if err != nil || plan != nil {
 		t.Fatalf("relative path into managedHome must not be promoted: plan=%+v err=%v", plan, err)
+	}
+}
+
+func TestCommandSharedTempPathReturnsRewriteGuidanceInsteadOfPromotingAccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shared /tmp guidance")
+	}
+	root := t.TempDir()
+	other := t.TempDir()
+
+	for _, tc := range []struct {
+		name           string
+		command        string
+		wantProjectDir string
+	}{
+		{name: "direct /tmp file", command: "printf ok > /tmp/pudding-scratch-guidance.cjs"},
+		{name: "missing /tmp subdir", command: "mkdir -p /tmp/pudding-missing-subdir-guidance && printf ok > /tmp/pudding-missing-subdir-guidance/a.cjs"},
+		{name: "mixed /tmp and external dir", command: "cat " + filepath.Join(other, "in.txt") + " > /tmp/pudding-scratch-guidance.cjs", wantProjectDir: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{"scope": "project", "command": tc.command})
+			call := Call{Name: CommandRun, ProjectDirs: []string{root}, Args: raw}
+			risk, ok := ClassifyToolCallForProject(CommandRun, raw, []string{root})
+			if !ok || risk.LowRisk || len(risk.requiredProjectPaths) == 0 {
+				t.Fatalf("expected outside path risk for %q: %+v ok=%v", tc.command, risk, ok)
+			}
+			plan, _, err := PrepareCommandProjectAccess(call, risk, "")
+			if err != nil || plan != nil {
+				t.Fatalf("shared /tmp path must not auto-promote into directory approval: plan=%+v err=%v", plan, err)
+			}
+			failure, failed := CommandBoundaryFailure(call, risk)
+			if !failed {
+				t.Fatalf("expected boundary failure for %q", tc.command)
+			}
+			var payload struct {
+				Reason      string   `json:"reason"`
+				Detail      string   `json:"detail"`
+				ProjectDirs []string `json:"projectDirs"`
+			}
+			if err := json.Unmarshal([]byte(failure.Content), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Reason != "additional_project_access_required" {
+				t.Fatalf("unexpected reason: %s", failure.Content)
+			}
+			if !strings.Contains(payload.Detail, "$TMPDIR") || !strings.Contains(payload.Detail, TempWorkspace) {
+				t.Fatalf("expected $TMPDIR and %s rewrite guidance, got: %s", TempWorkspace, failure.Content)
+			}
+			if tc.wantProjectDir == "" {
+				if len(payload.ProjectDirs) != 0 {
+					t.Fatalf("shared /tmp failure should not suggest /tmp in projectDirs: %s", failure.Content)
+				}
+			} else {
+				if len(payload.ProjectDirs) != 1 || payload.ProjectDirs[0] != tc.wantProjectDir {
+					t.Fatalf("expected only non-temp dir %q in projectDirs, got %+v", tc.wantProjectDir, payload.ProjectDirs)
+				}
+			}
+		})
 	}
 }

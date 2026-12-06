@@ -13,10 +13,52 @@ type Item struct {
 	ExitCode                                     *int
 }
 
+type CommandAction struct {
+	Type    string `json:"type"`
+	Command string `json:"command"`
+	Path    string `json:"path,omitempty"`
+}
+
 type Approval struct {
 	ThreadID, TurnID, ItemID        string
+	Kind                            string
 	Command, Cwd, Reason, GrantRoot string
+	CommandActions                  []CommandAction
 	NetworkApprovalContext          json.RawMessage
+	ProposedExecpolicyAmendment     []string
+	AvailableDecisions              []json.RawMessage
+}
+
+// AllowsSessionDecision reports whether this approval prompt accepts Codex's
+// in-process session decision ("acceptForSession"). Managed human checkpoints
+// and writeStdin prompts require a fresh decision, as do prompts whose server
+// availableDecisions explicitly exclude reusable approval choices.
+func (a Approval) AllowsSessionDecision(method string) bool {
+	if method == "item/fileChange/requestApproval" {
+		return true
+	}
+	if a.Kind == "humanCommand" || a.Kind == "writeStdin" {
+		return false
+	}
+	if len(a.AvailableDecisions) == 0 {
+		return true
+	}
+	for _, raw := range a.AvailableDecisions {
+		var label string
+		if json.Unmarshal(raw, &label) == nil {
+			if label == "acceptForSession" {
+				return true
+			}
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(raw, &obj) == nil {
+			if _, ok := obj["acceptWithExecpolicyAmendment"]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *Client) answerApproval(ctx context.Context, thread, turnID string, m message, ask func(context.Context, string, Approval) string) error {

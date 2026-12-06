@@ -10,6 +10,14 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
+// ReadOnlyRoot grants read-only file access to one real directory outside
+// ProjectDirs (such as the active Codex account's built-in skills/.system).
+// Engine-owned only; never populated from model arguments.
+type ReadOnlyRoot struct {
+	Root        string
+	BoundaryDir string
+}
+
 type Call struct {
 	SessionID          string
 	TurnID             string
@@ -18,6 +26,7 @@ type Call struct {
 	Args               json.RawMessage
 	Mode               store.AgentMode
 	ProjectDirs        []string
+	ReadOnlyRoots      []ReadOnlyRoot // Engine-owned read-only roots for file read tools; never tool input.
 	CommandSandbox     CommandSandboxMode
 	CommandArtifactDir string // Engine-resolved current-session artifacts; never tool input.
 	CommandDiagnostics bool   // Engine-owned developer opt-in; never tool input or authorization.

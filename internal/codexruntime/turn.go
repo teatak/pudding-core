@@ -59,6 +59,8 @@ type notification struct {
 }
 
 func (c *Client) Run(ctx context.Context, thread, model, effort string, input []Input, h Handlers) (Result, error) {
+	c.setActive(true)
+	defer c.setActive(false)
 	var res Result
 	params := map[string]any{"threadId": thread, "model": model, "input": input}
 	if effort != "" {

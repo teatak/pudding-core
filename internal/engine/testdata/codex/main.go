@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 
@@ -11,11 +12,17 @@ import (
 )
 
 func main() {
-	var access strings.Builder
-	if os.Getenv("ACCESS_TOKEN") != "" || codexruntime.WriteAccessToken(&access) != nil || access.String() != "fixture-active-account" {
-		os.Exit(2)
+	checkToken := func() {
+		var access strings.Builder
+		if os.Getenv("ACCESS_TOKEN") != "" || codexruntime.WriteAccessToken(&access) != nil || access.String() != "fixture-active-account" {
+			os.Exit(2)
+		}
 	}
-	const thread, turn = "fixture-thread", "fixture-turn"
+	checkToken()
+	const thread = "fixture-thread"
+	turns := 0
+	turn := "fixture-turn"
+	sessionApproved := map[string]bool{}
 	encoder := json.NewEncoder(os.Stdout)
 	reply := func(id any, result any) { _ = encoder.Encode(map[string]any{"id": id, "result": result}) }
 	notify := func(method string, params any) {
@@ -38,6 +45,7 @@ func main() {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	resumed := false
+	pendingCommand := ""
 	for scanner.Scan() {
 		var msg struct {
 			ID     any
@@ -61,11 +69,15 @@ func main() {
 			}
 			reply(msg.ID, map[string]any{"thread": map[string]string{"id": thread}})
 		case "turn/start":
+			checkToken()
+			turns++
+			turn = fmt.Sprintf("fixture-turn-%d", turns)
+			continued := resumed || turns > 1
 			input := msg.Params.Input[len(msg.Params.Input)-1].Text
 			reply(msg.ID, map[string]any{"turn": map[string]string{"id": turn, "status": "inProgress"}})
 			switch {
 			case input == "subsession fresh question":
-				clean := !resumed
+				clean := !continued
 				for _, part := range msg.Params.Input {
 					if strings.Contains(part.Text, "subsession first question") || strings.Contains(part.Text, "second answer from resumed Codex") {
 						clean = false
@@ -77,13 +89,13 @@ func main() {
 				} else {
 					complete("failed")
 				}
-			case input == "subsession first question" && !resumed:
+			case input == "subsession first question" && !continued:
 				usage(10000, 10000)
 				usage(12000, 22000)
 				usage(15000, 37000)
 				text("first answer from Codex")
 				complete("completed")
-			case input == "subsession follow-up" && resumed:
+			case input == "subsession follow-up" && continued:
 				usage(15000, 37000) // replay the last known snapshot
 				usage(4000, 41000)
 				usage(4000, 41000)
@@ -97,16 +109,39 @@ func main() {
 						retrying = true
 					}
 				}
-				if resumed && retrying {
+				if continued && retrying {
 					text("retried the original request on the resumed Codex thread")
 					complete("completed")
 				} else {
 					complete("failed")
 				}
 			case strings.HasSuffix(input, "permission-test"):
-				_ = encoder.Encode(map[string]any{"id": "permission", "method": "item/commandExecution/requestApproval",
-					"params": map[string]string{"threadId": thread, "turnId": turn, "itemId": "fixture-item", "command": "echo fixture", "reason": "Fixture approval"}})
-			case strings.HasSuffix(input, "crash") && !resumed:
+				const cmd = "echo fixture"
+				if sessionApproved[cmd] {
+					text("approval reused in session")
+					complete("completed")
+					continue
+				}
+				pendingCommand = cmd
+				_ = encoder.Encode(map[string]any{
+					"id":     "permission",
+					"method": "item/commandExecution/requestApproval",
+					"params": map[string]any{
+						"kind":           "command",
+						"threadId":       thread,
+						"turnId":         turn,
+						"itemId":         "fixture-item",
+						"command":        "/bin/sh -lc 'echo fixture'",
+						"commandActions": []map[string]string{{"type": "unknown", "command": cmd}},
+						"availableDecisions": []any{
+							"accept",
+							map[string]any{"acceptWithExecpolicyAmendment": map[string]any{"execpolicy_amendment": []string{"echo", "fixture"}}},
+							"cancel",
+						},
+						"reason": "Fixture approval",
+					},
+				})
+			case strings.HasSuffix(input, "crash") && !continued:
 				complete("failed")
 			default:
 				text("fixture reply " + input)
@@ -117,6 +152,10 @@ func main() {
 			complete("interrupted")
 		case "":
 			if msg.ID == "permission" && msg.Result.Decision != "cancel" {
+				if msg.Result.Decision == "acceptForSession" && pendingCommand != "" {
+					sessionApproved[pendingCommand] = true
+				}
+				pendingCommand = ""
 				text("approval decision " + msg.Result.Decision)
 				complete("completed")
 			}
