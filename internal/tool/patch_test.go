@@ -1172,6 +1172,30 @@ func TestFilePatchSingleFileShortcutsAndDefaults(t *testing.T) {
 		}
 	})
 
+	t.Run("files[] batch mixing hunks and inline old_text/new_text", func(t *testing.T) {
+		root := t.TempDir()
+		first := filepath.Join(root, "first.txt")
+		second := filepath.Join(root, "second.txt")
+		writePatchTestFile(t, first, "alpha\nbeta\ngamma\n")
+		writePatchTestFile(t, second, "row-1\nrow-2\nrow-3\n")
+		raw := json.RawMessage(`{"files":[{"path":"first.txt","hunks":[{"old_text":"alpha","new_text":"ALPHA"},{"old_text":"gamma","new_text":"GAMMA"}]},{"path":"second.txt","old_text":"row-2","new_text":"ROW-2","start_line":2,"relocate":false}]}`)
+
+		risk, ok := ClassifyToolCall(FilePatch, raw)
+		if !ok || risk.Class != RiskClassWrite || risk.Scope != managedScopeProject || !slices.Equal(risk.Paths, []string{"first.txt", "second.txt"}) {
+			t.Fatalf("unexpected risk classification for mixed batch: ok=%v risk=%+v", ok, risk)
+		}
+		call := Call{SessionID: "batch_inline", TurnID: "turn", CallID: "call-1", Name: FilePatch, Args: raw, ProjectDirs: []string{root}}
+		runner := NewBuiltinRunner()
+		defer runner.Close()
+		if _, err := runner.ApprovalDetails(context.Background(), call); err != nil {
+			t.Fatalf("ApprovalDetails failed: %v", err)
+		}
+		result := runner.Call(context.Background(), call)
+		if !result.Ok || readPatchTestFile(t, first) != "ALPHA\nbeta\nGAMMA\n" || readPatchTestFile(t, second) != "row-1\nROW-2\nrow-3\n" {
+			t.Fatalf("mixed batch patch failed: ok=%v content=%s first=%q second=%q", result.Ok, result.Content, readPatchTestFile(t, first), readPatchTestFile(t, second))
+		}
+	})
+
 	t.Run("shortcut and scope validation errors", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, args, kind, field, expected string
@@ -1184,6 +1208,11 @@ func TestFilePatchSingleFileShortcutsAndDefaults(t *testing.T) {
 			{name: "empty scope", args: `{"scope":"","path":"notes.txt","old_text":"a","new_text":"b"}`, kind: "invalid_scope", field: "scope", expected: "project or widget"},
 			{name: "null shortcut old_text", args: `{"path":"notes.txt","old_text":null,"new_text":"b"}`, kind: "invalid_type", field: "old_text", expected: "string", hasOffset: true},
 			{name: "null shortcut path", args: `{"path":null,"old_text":"a","new_text":"b"}`, kind: "invalid_type", field: "path", expected: "string", hasOffset: true},
+			{name: "files[0] old_text and hunks conflict", args: `{"files":[{"path":"notes.txt","hunks":[{"old_text":"a","new_text":"b"}],"old_text":"a","new_text":"b"}]}`, kind: "conflicting_fields", field: "files[0].hunks"},
+			{name: "files[0] old_text and content conflict", args: `{"files":[{"path":"notes.txt","content":"x","old_text":"a","new_text":"b"}]}`, kind: "conflicting_fields", field: "files[0].content"},
+			{name: "files[0] delete with old_text", args: `{"files":[{"path":"notes.txt","action":"delete","old_text":"a","new_text":"b"}]}`, kind: "invalid_file_operation", field: "files[0]", expected: "action=edit or omitted action"},
+			{name: "files[0] missing new_text", args: `{"files":[{"path":"notes.txt","old_text":"a"}]}`, kind: "hunk_new_lines_required", field: "files[0].new_text", expected: "string"},
+			{name: "files[0] null old_text", args: `{"files":[{"path":"notes.txt","old_text":null,"new_text":"b"}]}`, kind: "invalid_type", field: "files[0].old_text", expected: "string", hasOffset: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				result := NewBuiltinRunner().Call(context.Background(), Call{

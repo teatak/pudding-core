@@ -33,17 +33,29 @@ const (
 )
 
 type wireFilePatchArgs struct {
-	Scope             *string        `json:"scope,omitempty"`
-	ItemID            string         `json:"widget_id,omitempty"`
-	ExpectedDraftHash string         `json:"expectedDraftHash,omitempty"`
-	Files             []patchFileArg `json:"files,omitempty"`
-	Diff              *string        `json:"diff,omitempty"`
-	Relocate          *bool          `json:"relocate,omitempty"`
-	Path              *string        `json:"path,omitempty"`
-	OldText           *string        `json:"old_text,omitempty"`
-	NewText           *string        `json:"new_text,omitempty"`
-	Hunks             []patchHunkArg `json:"hunks,omitempty"`
-	StartLine         *int           `json:"start_line,omitempty"`
+	Scope             *string            `json:"scope,omitempty"`
+	ItemID            string             `json:"widget_id,omitempty"`
+	ExpectedDraftHash string             `json:"expectedDraftHash,omitempty"`
+	Files             []wirePatchFileArg `json:"files,omitempty"`
+	Diff              *string            `json:"diff,omitempty"`
+	Relocate          *bool              `json:"relocate,omitempty"`
+	Path              *string            `json:"path,omitempty"`
+	OldText           *string            `json:"old_text,omitempty"`
+	NewText           *string            `json:"new_text,omitempty"`
+	Hunks             []patchHunkArg     `json:"hunks,omitempty"`
+	StartLine         *int               `json:"start_line,omitempty"`
+}
+
+type wirePatchFileArg struct {
+	Path         string         `json:"path"`
+	Action       string         `json:"action"`
+	Content      *string        `json:"content,omitempty"`
+	ExpectedHash string         `json:"expected_hash,omitempty"`
+	Hunks        []patchHunkArg `json:"hunks,omitempty"`
+	OldText      *string        `json:"old_text,omitempty"`
+	NewText      *string        `json:"new_text,omitempty"`
+	StartLine    *int           `json:"start_line,omitempty"`
+	Relocate     *bool          `json:"relocate,omitempty"`
 }
 
 type filePatchArgs struct {
@@ -227,7 +239,6 @@ func decodeFilePatchArgs(raw json.RawMessage) (filePatchArgs, *toolArgumentError
 		Scope:             scope,
 		ItemID:            wire.ItemID,
 		ExpectedDraftHash: wire.ExpectedDraftHash,
-		Files:             wire.Files,
 		Diff:              wire.Diff,
 		Relocate:          wire.Relocate,
 	}
@@ -272,12 +283,51 @@ func decodeFilePatchArgs(raw json.RawMessage) (filePatchArgs, *toolArgumentError
 	case wire.Files == nil:
 		err = &toolArgumentError{kind: "missing_field", field: "files", expected: "array", detail: "files, diff, or path shortcut is required", hint: "Provide path with old_text/new_text (or hunks), a files array, or a unified diff string."}
 	default:
-		for i := range args.Files {
-			if strings.TrimSpace(args.Files[i].Action) == "" && len(args.Files[i].Hunks) > 0 && args.Files[i].Content == nil {
-				args.Files[i].Action = "edit"
+		args.Files = make([]patchFileArg, 0, len(wire.Files))
+		for i, f := range wire.Files {
+			prefix := "files[" + strconv.Itoa(i) + "]"
+			hasInline := f.OldText != nil || f.NewText != nil || f.StartLine != nil || f.Relocate != nil
+			if hasInline {
+				switch {
+				case f.Hunks != nil:
+					err = &toolArgumentError{kind: "conflicting_fields", field: prefix + ".hunks", detail: "old_text/new_text cannot be combined with hunks", hint: "Provide either hunks or old_text/new_text, not both."}
+				case f.Content != nil:
+					err = &toolArgumentError{kind: "conflicting_fields", field: prefix + ".content", detail: "old_text/new_text cannot be combined with content", hint: "Use old_text/new_text for partial edits or content for create/replace, not both."}
+				case strings.TrimSpace(f.Action) != "" && strings.TrimSpace(f.Action) != "edit":
+					action := strings.TrimSpace(f.Action)
+					err = &toolArgumentError{kind: "invalid_file_operation", field: prefix, detail: "action=" + action + " does not accept old_text/new_text", hint: "Use old_text/new_text only for edit (or omit action).", expected: "action=edit or omitted action"}
+				case f.OldText == nil:
+					err = &toolArgumentError{kind: "hunk_old_lines_required", field: prefix + ".old_text", expected: "string", detail: "old_text is required", hint: "Provide exact original old_text, or empty text with start_line to insert."}
+				case f.NewText == nil:
+					err = &toolArgumentError{kind: "hunk_new_lines_required", field: prefix + ".new_text", expected: "string", detail: "new_text is required", hint: "Provide replacement new_text, or empty text to delete old_text."}
+				default:
+					args.Files = append(args.Files, patchFileArg{
+						Path:         f.Path,
+						Action:       "edit",
+						ExpectedHash: f.ExpectedHash,
+						Hunks:        []patchHunkArg{{StartLine: f.StartLine, Relocate: f.Relocate, OldText: f.OldText, NewText: f.NewText}},
+					})
+				}
+				if err != nil {
+					break
+				}
+				continue
 			}
+			action := f.Action
+			if strings.TrimSpace(action) == "" && len(f.Hunks) > 0 && f.Content == nil {
+				action = "edit"
+			}
+			args.Files = append(args.Files, patchFileArg{
+				Path:         f.Path,
+				Action:       action,
+				Content:      f.Content,
+				ExpectedHash: f.ExpectedHash,
+				Hunks:        f.Hunks,
+			})
 		}
-		err = normalizeFilePatchHunks(&args)
+		if err == nil {
+			err = normalizeFilePatchHunks(&args)
+		}
 	}
 	if err != nil {
 		err.receivedBytes = len(raw)
