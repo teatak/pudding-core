@@ -3884,12 +3884,22 @@ func TestGetDailyUsage(t *testing.T) {
 	now := time.Now()
 	if _, err := st.RecordUsage(context.Background(), store.UsageRecordInput{
 		OccurredAt:            now,
+		Model:                 "gpt-5",
 		RequestCount:          2,
 		InputUncachedTokens:   10,
 		InputCachedTokens:     20,
 		CacheCreationTokens:   30,
 		OutputContentTokens:   40,
 		OutputReasoningTokens: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordUsage(context.Background(), store.UsageRecordInput{
+		OccurredAt:          now,
+		Model:               "claude-sonnet-4",
+		RequestCount:        1,
+		InputUncachedTokens: 200,
+		OutputContentTokens: 50,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3905,12 +3915,18 @@ func TestGetDailyUsage(t *testing.T) {
 		t.Fatalf("want 3 days, got %+v", got.Days)
 	}
 	today := got.Days[2]
-	if today.Date != now.Format("2006-01-02") || today.RequestCount != 2 || today.TotalTokens != 150 {
+	if today.Date != now.Format("2006-01-02") || today.RequestCount != 3 || today.TotalTokens != 400 {
 		t.Fatalf("today usage wrong: %+v", today)
 	}
+	if len(today.Models) != 2 || today.Models[0].Model != "claude-sonnet-4" || today.Models[0].TotalTokens != 250 || today.Models[1].Model != "gpt-5" || today.Models[1].TotalTokens != 150 {
+		t.Fatalf("today model usage wrong: %+v", today.Models)
+	}
 	yesterday := got.Days[1]
-	if yesterday.RequestCount != 1 || yesterday.TotalTokens != 1 {
+	if yesterday.RequestCount != 1 || yesterday.TotalTokens != 1 || len(yesterday.Models) != 1 || yesterday.Models[0].Model != "" {
 		t.Fatalf("yesterday usage wrong: %+v", yesterday)
+	}
+	if len(got.Days[0].Models) != 0 {
+		t.Fatalf("empty day should omit models: %+v", got.Days[0].Models)
 	}
 }
 

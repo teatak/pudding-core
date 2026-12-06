@@ -925,6 +925,18 @@ export const sessionUsage = z.object({
 });
 export type SessionUsage = z.infer<typeof sessionUsage>;
 
+export const dailyModelUsageStat = z.object({
+  model: z.string(),
+  requestCount: z.number(),
+  inputUncachedTokens: z.number(),
+  inputCachedTokens: z.number(),
+  cacheCreationTokens: z.number(),
+  outputContentTokens: z.number(),
+  outputReasoningTokens: z.number(),
+  totalTokens: z.number(),
+});
+export type DailyModelUsageStat = z.infer<typeof dailyModelUsageStat>;
+
 export const dailyUsageStat = z.object({
   date: z.string(),
   requestCount: z.number(),
@@ -934,6 +946,7 @@ export const dailyUsageStat = z.object({
   outputContentTokens: z.number(),
   outputReasoningTokens: z.number(),
   totalTokens: z.number(),
+  models: z.array(dailyModelUsageStat).optional(),
 });
 export type DailyUsageStat = z.infer<typeof dailyUsageStat>;
 export const dailyUsageResponse = z.object({ days: z.array(dailyUsageStat) });

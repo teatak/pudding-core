@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -14,8 +15,8 @@ type dailyUsageResponse struct {
 	Days []dailyUsageStat `json:"days"`
 }
 
-type dailyUsageStat struct {
-	Date                  string `json:"date"`
+type dailyModelUsageStat struct {
+	Model                 string `json:"model"`
 	RequestCount          int    `json:"requestCount"`
 	InputUncachedTokens   int    `json:"inputUncachedTokens"`
 	InputCachedTokens     int    `json:"inputCachedTokens"`
@@ -23,6 +24,18 @@ type dailyUsageStat struct {
 	OutputContentTokens   int    `json:"outputContentTokens"`
 	OutputReasoningTokens int    `json:"outputReasoningTokens"`
 	TotalTokens           int    `json:"totalTokens"`
+}
+
+type dailyUsageStat struct {
+	Date                  string                `json:"date"`
+	RequestCount          int                   `json:"requestCount"`
+	InputUncachedTokens   int                   `json:"inputUncachedTokens"`
+	InputCachedTokens     int                   `json:"inputCachedTokens"`
+	CacheCreationTokens   int                   `json:"cacheCreationTokens"`
+	OutputContentTokens   int                   `json:"outputContentTokens"`
+	OutputReasoningTokens int                   `json:"outputReasoningTokens"`
+	TotalTokens           int                   `json:"totalTokens"`
+	Models                []dailyModelUsageStat `json:"models,omitempty"`
 }
 
 func (s *Server) getDailyUsage(c *cart.Context) error {
@@ -49,12 +62,14 @@ func (s *Server) getDailyUsage(c *cart.Context) error {
 		out = append(out, stat)
 		byDate[date] = len(out) - 1
 	}
+	byDateModel := make([]map[string]*dailyModelUsageStat, len(out))
 	for _, hour := range hours {
 		date := hour.HourStartAt.In(loc).Format("2006-01-02")
 		index, ok := byDate[date]
 		if !ok {
 			continue
 		}
+		total := hour.TotalTokens()
 		stat := &out[index]
 		stat.RequestCount += hour.RequestCount
 		stat.InputUncachedTokens += hour.InputUncachedTokens
@@ -62,7 +77,44 @@ func (s *Server) getDailyUsage(c *cart.Context) error {
 		stat.CacheCreationTokens += hour.CacheCreationTokens
 		stat.OutputContentTokens += hour.OutputContentTokens
 		stat.OutputReasoningTokens += hour.OutputReasoningTokens
-		stat.TotalTokens += hour.TotalTokens()
+		stat.TotalTokens += total
+
+		models := byDateModel[index]
+		if models == nil {
+			models = make(map[string]*dailyModelUsageStat)
+			byDateModel[index] = models
+		}
+		modelStat := models[hour.Model]
+		if modelStat == nil {
+			modelStat = &dailyModelUsageStat{Model: hour.Model}
+			models[hour.Model] = modelStat
+		}
+		modelStat.RequestCount += hour.RequestCount
+		modelStat.InputUncachedTokens += hour.InputUncachedTokens
+		modelStat.InputCachedTokens += hour.InputCachedTokens
+		modelStat.CacheCreationTokens += hour.CacheCreationTokens
+		modelStat.OutputContentTokens += hour.OutputContentTokens
+		modelStat.OutputReasoningTokens += hour.OutputReasoningTokens
+		modelStat.TotalTokens += total
+	}
+	for index, models := range byDateModel {
+		if len(models) == 0 {
+			continue
+		}
+		list := make([]dailyModelUsageStat, 0, len(models))
+		for _, stat := range models {
+			list = append(list, *stat)
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].TotalTokens != list[j].TotalTokens {
+				return list[i].TotalTokens > list[j].TotalTokens
+			}
+			if list[i].RequestCount != list[j].RequestCount {
+				return list[i].RequestCount > list[j].RequestCount
+			}
+			return list[i].Model < list[j].Model
+		})
+		out[index].Models = list
 	}
 	c.JSON(http.StatusOK, dailyUsageResponse{Days: out})
 	return nil
