@@ -3,6 +3,7 @@ package sqlitestore
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -232,8 +233,8 @@ func TestAssistantTasksRejectForeignCallsAndReportCancelledQueue(t *testing.T) {
 	beginTestTurn(t, s, sid, "source", "source-msg", "source-client")
 	createTestSession(t, s, "ordinary")
 	beginTestTurn(t, s, "ordinary", "ordinary-turn", "ordinary-msg", "ordinary-client")
-	in := store.AssignAssistantTaskInput{AssistantSessionID: "ordinary", SourceTurnID: "ordinary-turn", CallID: "fake", Title: "Fake", Session: &store.Session{ID: "work", Provider: "mock", Model: "mock"}, CreateSession: true, Input: store.QueueInputInput{SessionID: "work", ClientMessageID: "assigned-input", Text: "task", Provider: "mock", Model: "mock", Mode: store.ModeChat}}
-	if _, err := s.AssignAssistantTask(ctx, in); !errors.Is(err, store.ErrAssistantToolUnavailable) {
+	in := store.AssignAssistantTaskInput{AssistantSessionID: "ordinary", SourceTurnID: "source", CallID: "fake", Title: "Fake", Session: &store.Session{ID: "work", Provider: "mock", Model: "mock"}, CreateSession: true, Input: store.QueueInputInput{SessionID: "work", ClientMessageID: "assigned-input", Text: "task", Provider: "mock", Model: "mock", Mode: store.ModeChat}}
+	if _, err := s.AssignAssistantTask(ctx, in); !errors.Is(err, store.ErrInvalidSessionRelation) {
 		t.Fatal("foreign dispatch accepted", err)
 	}
 	in.AssistantSessionID = sid
@@ -252,5 +253,262 @@ func TestAssistantTasksRejectForeignCallsAndReportCancelledQueue(t *testing.T) {
 	msg, err := s.GetMessage(ctx, sid, run.ResultMessageID())
 	if err != nil || !strings.Contains(msg.Text, "status cancelled") {
 		t.Fatal("cancel status missing", msg, err)
+	}
+}
+
+func TestRootConversationTasksCollectOnlyRequestedResults(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"root-a", "root-b", "work"} {
+		createTestSession(t, s, id)
+	}
+	profile, err := s.OpenAssistant(ctx, "小布", "mock", "mock", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := []string{"root-a", "root-b", profile.Assistant.SessionID}
+	for _, id := range sources {
+		beginTestTurn(t, s, id, id+"-turn", id+"-msg", id+"-input")
+	}
+	work, err := s.GetSession(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatch := func(source, input string, collect bool) *store.AssistantTaskRun {
+		t.Helper()
+		run, err := s.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{
+			AssistantSessionID: source, SourceTurnID: source + "-turn", CallID: input,
+			Title: input, Session: work, CollectResult: &collect,
+			Input: store.QueueInputInput{SessionID: work.ID, ClientMessageID: input, Text: input, Provider: "mock", Model: "mock", Mode: store.ModeChat},
+		})
+		if err != nil || run.CollectResult != collect {
+			t.Fatal("root dispatch", run, err)
+		}
+		return run
+	}
+	dispatch("root-a", "no-return", false)
+	if _, err := s.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: work.ID, TurnID: "shared-turn", UserMessageID: "shared-msg"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []*store.AssistantTaskRun{
+		dispatch("root-a", "return-a", true), dispatch("root-b", "return-b", true),
+		dispatch(profile.Assistant.SessionID, "assistant-no-return", false), dispatch(profile.Assistant.SessionID, "assistant-return", true),
+	} {
+		if _, err := s.SteerQueuedInput(ctx, store.SteerQueuedInputInput{SessionID: work.ID, TurnID: "shared-turn", ClientMessageID: run.ClientMessageID, UserMessageID: run.ClientMessageID + "-msg"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sources, err := s.PendingAssistantTaskSourceIDs(ctx); err != nil || len(sources) != 0 {
+		t.Fatal("running work must not wake sources", sources, err)
+	}
+	if _, err := s.FinishTurn(ctx, store.FinishTurnInput{TurnID: "shared-turn", Status: store.TurnCompleted, AssistantParts: store.TextPart("Shared execution result")}); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(sources)
+	if pending, err := s.PendingAssistantTaskSourceIDs(ctx); err != nil || !slices.Equal(pending, sources) {
+		t.Fatal("settled work did not identify its sources", pending, err)
+	}
+	for _, source := range sources {
+		if changed, err := s.CollectAssistantTaskResultsForTurn(ctx, source, source+"-turn"); err != nil || !changed {
+			t.Fatal("root result was not collected", source, changed, err)
+		}
+		runs, err := s.ListAssistantTaskRuns(ctx, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range runs {
+			if run.ResultCollected != run.CollectResult {
+				t.Fatal("collection choice was not preserved", run)
+			}
+			msg, err := s.GetMessage(ctx, source, run.ResultMessageID())
+			if !run.CollectResult {
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Fatal("fire-and-forget received a result", msg, err)
+				}
+				continue
+			}
+			if err != nil || msg.TurnID != source+"-turn" || !strings.Contains(msg.Text, "dispatched input "+run.ClientMessageID+",") {
+				t.Fatal("result crossed sources or inputs", msg, err)
+			}
+		}
+		if changed, err := s.CollectAssistantTaskResults(ctx, source); err != nil || changed {
+			t.Fatal("duplicate root receipt", source, changed, err)
+		}
+	}
+	if changed, err := s.CollectAssistantTaskResults(ctx, work.ID); err != nil || changed {
+		t.Fatal("incoming work wrote a receipt into its target", changed, err)
+	}
+	if sources, err := s.PendingAssistantTaskSourceIDs(ctx); err != nil || len(sources) != 0 {
+		t.Fatal("collected or fire-and-forget results remain pending", sources, err)
+	}
+	for _, id := range []string{"root-a", "root-b", "work"} {
+		if parent, err := s.ParentSessionID(ctx, id); err != nil || parent != "" {
+			t.Fatal("collaboration changed the session hierarchy", id, parent, err)
+		}
+	}
+}
+
+func TestRootTasksKeepSessionBoundaries(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"source", "work", "archived"} {
+		createTestSession(t, s, id)
+	}
+	profile, err := s.OpenAssistant(ctx, "小布", "mock", "mock", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beginTestTurn(t, s, "source", "source-turn", "source-msg", "source-input")
+	if err := s.CreateChildSession(ctx, "source", &store.Session{ID: "child", Provider: "mock", Model: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	beginTestTurn(t, s, "child", "child-turn", "child-msg", "child-input")
+	archived, err := s.GetSession(ctx, "archived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ArchiveSession(ctx, archived.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, source, turn, target string
+		want                       error
+	}{
+		{"self", "source", "source-turn", "source", store.ErrInvalidSessionRelation},
+		{"child source", "child", "child-turn", "work", store.ErrInvalidSessionRelation},
+		{"child target", "source", "source-turn", "child", store.ErrInvalidSessionRelation},
+		{"assistant target", "source", "source-turn", profile.Assistant.SessionID, store.ErrAssistantConversationProtected},
+		{"archived target", "source", "source-turn", archived.ID, store.ErrNotFound},
+		{"foreign turn", "source", "child-turn", "work", store.ErrInvalidSessionRelation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := archived
+			if tc.target != archived.ID {
+				var err error
+				target, err = s.GetSession(ctx, tc.target)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := s.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{
+				AssistantSessionID: tc.source, SourceTurnID: tc.turn, CallID: tc.name, Title: tc.name, Session: target,
+				Input: store.QueueInputInput{SessionID: target.ID, ClientMessageID: tc.name, Text: "Work", Provider: "mock", Model: "mock", Mode: store.ModeChat},
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("admission error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFireAndForgetTasksNeverBecomePending(t *testing.T) {
+	for _, status := range []store.TurnStatus{store.TurnCompleted, store.TurnFailed, store.TurnCancelled} {
+		t.Run(string(status), func(t *testing.T) {
+			s, _ := openTestStore(t)
+			ctx := context.Background()
+			createTestSession(t, s, "source")
+			createTestSession(t, s, "work")
+			beginTestTurn(t, s, "source", "source-turn", "source-msg", "source-input")
+			work, err := s.GetSession(ctx, "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			collect := false
+			_, err = s.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{
+				AssistantSessionID: "source", SourceTurnID: "source-turn", CallID: "dispatch", Title: "Work", Session: work, CollectResult: &collect,
+				Input: store.QueueInputInput{SessionID: work.ID, ClientMessageID: "assigned", Text: "Work", Provider: "mock", Model: "mock", Mode: store.ModeChat},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: work.ID, TurnID: "work-turn", UserMessageID: "work-msg"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.FinishTurn(ctx, store.FinishTurnInput{TurnID: "work-turn", Status: status, Error: "reported failure", AssistantParts: store.TextPart("reported output")}); err != nil {
+				t.Fatal(err)
+			}
+			if sources, err := s.PendingAssistantTaskSourceIDs(ctx); err != nil || len(sources) != 0 {
+				t.Fatal("fire-and-forget woke a source", sources, err)
+			}
+			if changed, err := s.CollectAssistantTaskResultsForTurn(ctx, "source", "source-turn"); err != nil || changed {
+				t.Fatal("fire-and-forget wrote a result", changed, err)
+			}
+			runs, err := s.ListAssistantTaskRuns(ctx, "source")
+			if err != nil || len(runs) != 1 || runs[0].Status != string(status) || runs[0].ResultCollected || runs[0].CollectResult {
+				t.Fatal("fire-and-forget record was lost or marked collected", runs, err)
+			}
+		})
+	}
+}
+
+func TestAssistantTaskCollectionChoiceInheritanceAndMigration(t *testing.T) {
+	s, path := openTestStore(t)
+	ctx := context.Background()
+	profile, err := s.OpenAssistant(ctx, "小布", "mock", "mock", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := profile.Assistant.SessionID
+	beginTestTurn(t, s, source, "source", "source-msg", "source-input")
+	createTestSession(t, s, "work")
+	work, err := s.GetSession(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes, no := true, false
+	want := []bool{true, false, false, true, true}
+	taskID := ""
+	for i, choice := range []*bool{nil, &no, nil, &yes, nil} {
+		input := []string{"first", "disable", "inherit-disabled", "enable", "inherit-enabled"}[i]
+		in := store.AssignAssistantTaskInput{AssistantSessionID: source, SourceTurnID: "source", CallID: input, TaskID: taskID, Title: "Work", Session: work, CollectResult: choice,
+			Input: store.QueueInputInput{SessionID: work.ID, ClientMessageID: input, Text: input, Provider: "mock", Model: "mock", Mode: store.ModeChat}}
+		run, err := s.AssignAssistantTask(ctx, in)
+		if err != nil || run.CollectResult != want[i] {
+			t.Fatal("follow-up did not inherit the latest dispatch choice", run, err)
+		}
+		taskID = run.TaskID
+		// Replaying an admitted call must not alter that dispatch's choice.
+		opposite := !want[i]
+		in.CollectResult = &opposite
+		if duplicate, err := s.AssignAssistantTask(ctx, in); err != nil || duplicate.CollectResult != want[i] {
+			t.Fatal("idempotent replay changed collection", duplicate, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.ListAssistantTaskRuns(ctx, source)
+	if err != nil || len(runs) != len(want) {
+		t.Fatal("restart lost dispatches", runs, err)
+	}
+	for i, run := range runs {
+		if run.CollectResult != want[i] {
+			t.Fatal("restart lost collection choice", run)
+		}
+	}
+	// Before v75 every dispatch returned results. Upgrade existing rows to true.
+	if _, err := s.db.Exec(`ALTER TABLE assistant_task_dispatches DROP COLUMN collect_result; PRAGMA user_version=74;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	runs, err = s.ListAssistantTaskRuns(ctx, source)
+	if err != nil || len(runs) != len(want) {
+		t.Fatal("migration lost dispatches", runs, err)
+	}
+	for _, run := range runs {
+		if !run.CollectResult {
+			t.Fatal("old dispatch stopped returning results", run)
+		}
 	}
 }

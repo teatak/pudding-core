@@ -21,6 +21,7 @@ type AssistantTaskRun struct {
 	Status              string    `json:"status"`
 	Summary             string    `json:"summary,omitempty"`
 	AdditionalTurnInput bool      `json:"-"`
+	CollectResult       bool      `json:"collectResult"`
 	ResultCollected     bool      `json:"resultCollected"`
 	CreatedAt           time.Time `json:"createdAt"`
 }
@@ -43,6 +44,7 @@ type AssignAssistantTaskInput struct {
 	Title              string
 	Session            *Session // New root session, or an existing active root.
 	CreateSession      bool
+	CollectResult      *bool // Nil defaults to true for new tasks and inherits the latest dispatch for follow-ups.
 	Input              QueueInputInput
 }
 
@@ -51,6 +53,7 @@ type AssistantTaskStore interface {
 	IsAssistantCreatedSession(context.Context, string, string) (bool, error)
 	AssignAssistantTask(context.Context, AssignAssistantTaskInput) (*AssistantTaskRun, error)
 	ListAssistantTaskRuns(context.Context, string) ([]AssistantTaskRun, error)
+	PendingAssistantTaskSourceIDs(context.Context) ([]string, error)
 	CollectAssistantTaskResults(context.Context, string) (bool, error)
 	CollectAssistantTaskResultsForTurn(context.Context, string, string) (bool, error)
 }

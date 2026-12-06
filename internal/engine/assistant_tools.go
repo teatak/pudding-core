@@ -15,7 +15,7 @@ import (
 func (e *Engine) assistantToolDefinitions(ctx context.Context, sessionID string, defs []provider.ToolDef) ([]provider.ToolDef, error) {
 	out := make([]provider.ToolDef, 0, len(defs)+1)
 	for _, def := range defs {
-		if !tool.IsAssistantTool(def.Name) {
+		if !tool.IsAssistantTool(def.Name) && !tool.IsSessionTool(def.Name) {
 			out = append(out, def)
 		}
 	}
@@ -25,6 +25,13 @@ func (e *Engine) assistantToolDefinitions(ctx context.Context, sessionID string,
 	}
 	if profile.Assistant != nil && profile.Assistant.SessionID == sessionID {
 		out = append(out, tool.AssistantDefinitions()...)
+	}
+	allowed, err := e.sessionCollaborationAllowed(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if allowed {
+		out = append(out, tool.SessionDefinitions()...)
 	}
 	return out, nil
 }

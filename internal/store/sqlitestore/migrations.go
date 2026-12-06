@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 74
+	currentSchemaVersion       = 75
 )
 
 var (
@@ -35,6 +35,9 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 var schemaMigrations = map[int]schemaMigration{
+	75: func(tx *sql.Tx) error {
+		return addTableColumnIfMissing(tx, "assistant_task_dispatches", "collect_result", "INTEGER NOT NULL DEFAULT 1")
+	},
 	74: func(tx *sql.Tx) error {
 		if err := addTableColumnIfMissing(tx, "session_usage", "context_usage_invalidated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return err
@@ -723,6 +726,11 @@ func prepareSchemaWithHome(db *sql.DB, path, sourceHome string) error {
 					return err
 				}
 				version = currentSchemaVersion
+			} else if err := validateUnifiedSessionSchema(db, schemaV74Contract); err == nil {
+				if err := setSchemaVersion(db, 74); err != nil {
+					return err
+				}
+				version = 74
 			} else if err := validateUnifiedSessionSchema(db, schemaV72Contract); err == nil {
 				if err := setSchemaVersion(db, 72); err != nil {
 					return err
@@ -1178,12 +1186,20 @@ var schemaV72Contract = func() schemaContract {
 	return out
 }()
 
-var currentSchemaContract = func() schemaContract {
+var schemaV74Contract = func() schemaContract {
 	out := extendSchemaContract(schemaV72Contract, map[string][]string{
 		"turn_usage": {"turn_id", "input_uncached_tokens", "input_cached_tokens", "cache_creation_tokens", "output_content_tokens", "output_reasoning_tokens"},
 	})
 	out.tables["session_usage"] = append(out.tables["session_usage"], "context_usage_invalidated")
 	out.forbiddenTables = schemaV72Contract.forbiddenTables
+	return out
+}()
+
+var currentSchemaContract = func() schemaContract {
+	out := extendSchemaContract(schemaV74Contract, map[string][]string{
+		"assistant_task_dispatches": {"id", "task_id", "source_turn_id", "call_id", "client_message_id", "created_at", "collect_result"},
+	})
+	out.forbiddenTables = schemaV74Contract.forbiddenTables
 	return out
 }()
 

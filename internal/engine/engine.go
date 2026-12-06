@@ -502,6 +502,18 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		source, _ := ctx.Value(requestSourceKey{}).(string)
 		if (isInteractiveAgentSource(source) || isTaskAgentSource(source)) && (kind != "system" || in.retryOfTurnID != "" || in.collaborationWake != nil) {
 			resolved.config.ConversationSource = source
+			if in.collaborationWake != nil {
+				var origin provider.ModelConfig
+				if len(in.collaborationWake.ModelConfig) > 0 {
+					if err := json.Unmarshal(in.collaborationWake.ModelConfig, &origin); err != nil {
+						return nil, err
+					}
+				}
+				// Reporting a result does not expand the remote request's scope.
+				if originalSource := childOrigin(origin); originalSource == "remote" || originalSource == remoteConversationSource {
+					resolved.config.ConversationSource = originalSource
+				}
+			}
 			if err := resolved.refreshConfigJSON(); err != nil {
 				return nil, err
 			}
@@ -2483,6 +2495,9 @@ func (e *Engine) dispatchToolCall(ctx context.Context, sessionID, turnID string,
 }
 
 func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID string, mode store.AgentMode, call tool.Call) tool.Result {
+	if tool.IsSessionTool(call.Name) {
+		return e.executeSessionCollaboration(ctx, sessionID, turnID, mode, call)
+	}
 	if tool.IsAssistantTaskTool(call.Name) {
 		return e.executeAssistantTask(ctx, sessionID, turnID, call)
 	}
