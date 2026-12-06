@@ -497,7 +497,11 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 	select {
 	case <-ctx.Done():
 		e.abandonPendingApproval(approval.ID, pending)
-		return approvalToolResult(call, false, map[string]any{"ok": false, "reason": "cancelled"}), false
+		payload := map[string]any{"ok": false, "reason": "cancelled"}
+		if call.Name == tool.CommandRun {
+			payload["status"] = "not_started"
+		}
+		return approvalToolResult(call, false, payload), false
 	case decision := <-pending.ch:
 		if !decision.approved {
 			return approvalToolResult(call, false, map[string]any{"ok": false, "status": "denied", "reason": decision.reason}), false

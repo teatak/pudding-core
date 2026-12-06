@@ -105,6 +105,23 @@ func TestMacOSCommandSandboxCompilesWithConsistentDefaultToolchain(t *testing.T)
 	}
 }
 
+func TestMacOSCommandSandboxUsesPrivateSwiftModuleCache(t *testing.T) {
+	project := t.TempDir()
+	env := mustCommandEnvironment(t)
+	if executableEnvValue(env, "SDKROOT") == "" {
+		t.Skip("Apple SDK is not installed")
+	}
+	if err := os.WriteFile(filepath.Join(project, "probe.swift"), []byte("import Foundation\nlet url = URL(fileURLWithPath: \".\")\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result := runMacOSSandboxTestCommand(t, newPlatformCommandRunner(t.TempDir()), commandSpec{
+		Executable: "/bin/sh", Args: []string{"-c", "swiftc -typecheck probe.swift"}, CWD: project, Env: env, ProjectDirs: []string{project},
+	})
+	if !result.sandboxed || result.exitCode != 0 {
+		t.Fatalf("sandboxed swiftc failed: exit=%d stderr=%s", result.exitCode, result.stderr)
+	}
+}
+
 func TestMacOSCommandSandboxPackageManagersUsePrivateStateWithoutNPMWarnings(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
 	env := mustCommandEnvironment(t)

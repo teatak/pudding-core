@@ -914,6 +914,9 @@ func commandRequiresApproval(argv []string) bool {
 	switch operation {
 	case "git":
 		return !isLowRiskGitCommand(args)
+	case "xcrun":
+		// Other forms can launch a developer tool.
+		return runtime.GOOS != "darwin" || (argv[0] != "xcrun" && argv[0] != "/usr/bin/xcrun") || !slices.Equal(args, []string{"--show-sdk-path"})
 	case "find":
 		return !isReadOnlyFind(args)
 	case "fd", "fdfind":
@@ -992,7 +995,7 @@ func isAlwaysRiskyCommand(operation string) bool {
 		"open", "osascript", "pbpaste", "ssh", "scp", "sftp", "ftp", "nc", "ncat", "socat", "rsync",
 		"gh", "glab", "docker", "podman", "kubectl", "helm", "terraform", "tofu", "ansible", "ansible-playbook",
 		"brew", "port", "xargs", "parallel", "env",
-		"script", "xcrun", "setsid", "daemon", "chronic", "chpst",
+		"script", "setsid", "daemon", "chronic", "chpst",
 		"ionice", "taskset", "watch", "busybox", "toybox":
 		return true
 	default:

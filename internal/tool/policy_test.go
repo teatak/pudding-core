@@ -149,6 +149,12 @@ func TestClassifyToolCallCommandRisk(t *testing.T) {
 	}{
 		{name: "test", args: `{"scope":"project","command":"go test ./..."}`, class: RiskClassCommand, operation: "go", lowRisk: true},
 		{name: "search", args: `{"scope":"project","command":"rg TODO internal"}`, class: RiskClassCommand, operation: "rg", lowRisk: true},
+		{name: "macOS SDK path", args: `{"scope":"project","command":"xcrun --show-sdk-path"}`, class: RiskClassCommand, operation: "xcrun", lowRisk: runtime.GOOS == "darwin"},
+		{name: "system macOS SDK path", args: `{"scope":"project","command":"/usr/bin/xcrun --show-sdk-path"}`, class: RiskClassCommand, operation: "xcrun", lowRisk: runtime.GOOS == "darwin"},
+		{name: "project xcrun executable", args: `{"scope":"project","command":"./xcrun --show-sdk-path"}`, class: RiskClassCommand, operation: "xcrun", lowRisk: false},
+		{name: "xcrun with tool argument", args: `{"scope":"project","command":"xcrun --show-sdk-path clang"}`, class: RiskClassCommand, operation: "xcrun", lowRisk: false},
+		{name: "SDK query followed by push", args: `{"scope":"project","command":"xcrun --show-sdk-path && git push origin main"}`, class: RiskClassCommand, operation: "shell", lowRisk: false},
+		{name: "host SDK path", args: `{"scope":"project","command":"xcrun --show-sdk-path","execution":"host","host_access_reason":"Inspect the host SDK"}`, class: RiskClassCommand, operation: "xcrun", lowRisk: false},
 		{name: "mkdir", args: `{"scope":"project","command":"mkdir -p internal/newpkg"}`, class: RiskClassCommand, operation: "mkdir", lowRisk: true},
 		{name: "touch", args: `{"scope":"project","command":"touch internal/new.go"}`, class: RiskClassCommand, operation: "touch", lowRisk: true},
 		{name: "copy", args: `{"scope":"project","command":"cp main.go main_copy.go"}`, class: RiskClassCommand, operation: "cp", lowRisk: true},

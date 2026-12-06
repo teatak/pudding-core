@@ -35,12 +35,15 @@ func TestHostCommandsRequireFreshApproval(t *testing.T) {
 			eng := New(ms, hub, registry.Static(mock.New()), ms, WithTools(&approvalDetailsRecordingToolRunner{recordingToolRunner: calls}))
 			t.Cleanup(eng.Stop)
 			raw, _ := json.Marshal(map[string]any{"scope": "project", "command": "git status", "execution": "host", "host_access_reason": "Windows has no project sandbox", "cwd": root, "env": map[string]string{"TEST_VALUE": "unchanged"}})
-			for i := 0; i < 3; i++ {
+			runCtx, cancelRun := context.WithCancel(ctx)
+			defer cancelRun()
+			for i := 0; i < 4; i++ {
 				deny := i == 2 && mode != store.ApprovalFull
+				cancelWhileWaiting := i == 3 && mode != store.ApprovalFull
 				before := len(calls.calls)
 				done := make(chan tool.Result, 1)
 				go func() {
-					done <- eng.executeAllowedTool(ctx, "s", fmt.Sprint("turn", i), store.ModeCode, tool.Call{SessionID: "s", CallID: fmt.Sprint("call", i), Name: tool.CommandRun, Args: raw})
+					done <- eng.executeAllowedTool(runCtx, "s", fmt.Sprint("turn", i), store.ModeCode, tool.Call{SessionID: "s", CallID: fmt.Sprint("call", i), Name: tool.CommandRun, Args: raw})
 				}()
 				approvals := 0
 			wait:
@@ -67,6 +70,10 @@ func TestHostCommandsRequireFreshApproval(t *testing.T) {
 						if len(payload.ApprovalReasons) != 0 || payload.ReuseMissReason != "" {
 							t.Fatalf("diagnostics emitted without opt-in: %s", ev.Payload)
 						}
+						if cancelWhileWaiting {
+							cancelRun()
+							continue
+						}
 						var err error
 						if deny {
 							err = eng.DenyApproval(ctx, "s", ev.ApprovalID, "test denial")
@@ -77,17 +84,23 @@ func TestHostCommandsRequireFreshApproval(t *testing.T) {
 							t.Fatal(err)
 						}
 					case result := <-done:
-						if result.Ok == deny || (approvals == 1) != (mode != store.ApprovalFull) {
+						if result.Ok == (deny || cancelWhileWaiting) || (approvals == 1) != (mode != store.ApprovalFull) {
 							t.Fatalf("approvals=%d result=%+v", approvals, result)
+						}
+						if cancelWhileWaiting {
+							var reply struct{ Status, Reason string }
+							if err := json.Unmarshal([]byte(result.Content), &reply); err != nil || reply.Status != "not_started" || reply.Reason != "cancelled" {
+								t.Fatalf("cancelled approval result: %s", result.Content)
+							}
 						}
 						break wait
 					case <-ctx.Done():
 						t.Fatal(ctx.Err())
 					}
 				}
-				if deny {
+				if deny || cancelWhileWaiting {
 					if len(calls.calls) != before {
-						t.Fatal("denied command executed")
+						t.Fatal("unapproved command executed")
 					}
 				} else {
 					call := calls.calls[len(calls.calls)-1]

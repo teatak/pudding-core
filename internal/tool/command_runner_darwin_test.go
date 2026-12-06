@@ -406,6 +406,15 @@ func TestMacOSCommandSandboxEnvironmentIsolatesGitConfig(t *testing.T) {
 			t.Fatalf("%s = %q, want %q", key, got, want)
 		}
 	}
+	for _, key := range []string{"CLANG_MODULE_CACHE_PATH", "SWIFTPM_MODULECACHE_OVERRIDE"} {
+		if got, want := sandboxEnvValue(env, key), filepath.Join(stateRoot, "cache", "clang", "ModuleCache"); got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
+		custom := filepath.Join(stateRoot, "custom-cache")
+		if got := sandboxEnvValue(sandboxEnvironment([]string{key + "=" + custom}, stateRoot), key); got != custom {
+			t.Fatalf("overrode explicit %s = %q with %q", key, custom, got)
+		}
+	}
 	for _, key := range []string{"NPM_CONFIG_USERCONFIG", "NPM_CONFIG_GLOBALCONFIG"} {
 		if got := sandboxEnvValue(env, key); !pathInsideRoot(got, stateRoot) {
 			t.Fatalf("%s escaped state root: %q", key, got)
