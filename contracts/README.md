@@ -35,6 +35,24 @@ The Go daemon embeds it through this package; desktop generates `web/contracts/`
 `api.ts` and `events.ts` are the TypeScript/Zod client validation definitions for the REST and SSE protocol.
 Server structs and lifecycle semantics remain owned by core; verify both sides when changing a wire field.
 
+Project Git adds independent `POST /sessions/:id/project/git/fetch`, `/pull` and
+`/push` operations. They reuse `projectGitRootRequest` and return `projectGitStatus`.
+Fetch refreshes Git's configured default remote (including the current branch's
+non-origin upstream) without changing working files; a repository without any
+remote returns `git_remote_unavailable`. Pull fetches and fast-forwards only,
+without pushing. Push sends existing commits and does not require a clean
+worktree. Pull and push require an upstream; first publication still uses
+`/publish`. `/sync` retains its pull-then-push behavior for existing clients.
+Status reads remain local and do not fetch: ahead/behind compare the locally
+known upstream refs, not a freshly queried remote. Git API errors include an
+optional bounded `detail`, with URL credentials, queries and fragments removed.
+Operation failures use `git_fetch_failed`, `git_pull_failed` or `git_push_failed`;
+existing precondition and timeout codes remain unchanged. Clients should refresh
+local status after failures because an earlier operation may already have
+completed, such as the pull before a failed sync push. This is an additive API
+extension; request/response schemas, handshake version and database schema are
+unchanged.
+
 Session usage separates `contextUsedTokens` from `contextEstimatedTokens`.
 For API models, used tokens are the latest matching provider/model request's
 reported input plus output, while estimated tokens describe the next request.

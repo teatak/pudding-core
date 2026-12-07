@@ -224,6 +224,94 @@ func commit(ctx context.Context, repo Repository, message string, stageAll bool)
 	return ReadStatus(ctx, repo)
 }
 
+// Fetch refreshes the current branch's configured remote without changing the worktree.
+func Fetch(ctx context.Context, repo Repository) (Status, error) {
+	err := withRepositoryLock(repo.Root, func() error {
+		commandCtx, cancel := context.WithTimeout(ctx, remoteCommandTimeout)
+		defer cancel()
+		remotes := run(commandCtx, repo.Root, metadataLimitBytes, "remote")
+		if remotes.err != nil {
+			return commandError(commandCtx, CodeRemoteUnavailable, remotes)
+		}
+		if strings.TrimSpace(remotes.stdout) == "" {
+			return newError(CodeRemoteUnavailable, "No Git remote is configured", nil)
+		}
+		// Let Git select the branch's remote, including a non-origin upstream.
+		result := run(commandCtx, repo.Root, metadataLimitBytes,
+			"-c", "core.hooksPath="+os.DevNull,
+			"-c", "gc.auto=0",
+			"fetch", "--prune",
+		)
+		if result.err != nil {
+			return remoteCommandError(commandCtx, CodeFetchFailed, "Fetch", result)
+		}
+		return nil
+	})
+	if err != nil {
+		return Status{}, err
+	}
+	return ReadStatus(ctx, repo)
+}
+
+// Pull updates the current branch by fast-forward only and never pushes commits.
+func Pull(ctx context.Context, repo Repository) (Status, error) {
+	err := withRepositoryLock(repo.Root, func() error {
+		status, err := ReadStatus(ctx, repo)
+		if err != nil {
+			return err
+		}
+		if status.Upstream == "" {
+			return newError(CodeNoUpstream, "The current branch has no upstream", nil)
+		}
+		if status.Conflicted > 0 {
+			return newError(CodeConflicts, "Resolve Git conflicts before pulling", nil)
+		}
+		commandCtx, cancel := context.WithTimeout(ctx, remoteCommandTimeout)
+		defer cancel()
+		result := runWithoutExternalFilters(commandCtx, repo.Root, metadataLimitBytes,
+			"-c", "core.hooksPath="+os.DevNull,
+			"-c", "gc.auto=0",
+			"pull", "--ff-only", "--no-edit",
+		)
+		if result.err != nil {
+			return remoteCommandError(commandCtx, CodePullFailed, "Pull", result)
+		}
+		return nil
+	})
+	if err != nil {
+		return Status{}, err
+	}
+	return ReadStatus(ctx, repo)
+}
+
+// Push sends existing commits. Uncommitted files are not part of the operation.
+func Push(ctx context.Context, repo Repository) (Status, error) {
+	err := withRepositoryLock(repo.Root, func() error {
+		status, err := ReadStatus(ctx, repo)
+		if err != nil {
+			return err
+		}
+		if status.Upstream == "" {
+			return newError(CodeNoUpstream, "The current branch has no upstream", nil)
+		}
+		commandCtx, cancel := context.WithTimeout(ctx, remoteCommandTimeout)
+		defer cancel()
+		result := run(commandCtx, repo.Root, metadataLimitBytes,
+			"-c", "core.hooksPath="+os.DevNull,
+			"-c", "gc.auto=0",
+			"push",
+		)
+		if result.err != nil {
+			return remoteCommandError(commandCtx, CodePushFailed, "Push", result)
+		}
+		return nil
+	})
+	if err != nil {
+		return Status{}, err
+	}
+	return ReadStatus(ctx, repo)
+}
+
 func Sync(ctx context.Context, repo Repository) (Status, error) {
 	err := withRepositoryLock(repo.Root, func() error {
 		status, err := ReadStatus(ctx, repo)
@@ -244,7 +332,7 @@ func Sync(ctx context.Context, repo Repository) (Status, error) {
 			"pull", "--ff-only", "--no-edit",
 		)
 		if pull.err != nil {
-			return commandError(commandCtx, CodeSyncFailed, pull)
+			return remoteCommandError(commandCtx, CodeSyncFailed, "Pull during sync", pull)
 		}
 		push := run(commandCtx, repo.Root, metadataLimitBytes,
 			"-c", "core.hooksPath="+os.DevNull,
@@ -252,7 +340,7 @@ func Sync(ctx context.Context, repo Repository) (Status, error) {
 			"push",
 		)
 		if push.err != nil {
-			return commandError(commandCtx, CodeSyncFailed, push)
+			return remoteCommandError(commandCtx, CodeSyncFailed, "Push after pulling", push)
 		}
 		return nil
 	})
@@ -287,7 +375,7 @@ func Publish(ctx context.Context, repo Repository) (Status, error) {
 			"push", "--set-upstream", remote, "HEAD",
 		)
 		if result.err != nil {
-			return commandError(commandCtx, CodePublishFailed, result)
+			return remoteCommandError(commandCtx, CodePublishFailed, "Publish", result)
 		}
 		return nil
 	})
@@ -295,6 +383,11 @@ func Publish(ctx context.Context, repo Repository) (Status, error) {
 		return Status{}, err
 	}
 	return ReadStatus(ctx, repo)
+}
+
+func remoteCommandError(ctx context.Context, code, operation string, result execResult) error {
+	err := commandError(ctx, code, result)
+	return newError(ErrorCode(err), operation+" failed: "+err.Error(), err)
 }
 
 func stageStatusFiles(ctx context.Context, repo Repository, files []StatusFile) error {

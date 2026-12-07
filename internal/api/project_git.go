@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -343,6 +345,18 @@ func (s *Server) mutateProjectGitBranch(
 	return nil
 }
 
+func (s *Server) fetchProjectGit(c *cart.Context) error {
+	return s.mutateProjectGitRoot(c, projectgit.Fetch)
+}
+
+func (s *Server) pullProjectGit(c *cart.Context) error {
+	return s.mutateProjectGitRoot(c, projectgit.Pull)
+}
+
+func (s *Server) pushProjectGit(c *cart.Context) error {
+	return s.mutateProjectGitRoot(c, projectgit.Push)
+}
+
 func (s *Server) syncProjectGit(c *cart.Context) error {
 	return s.mutateProjectGitRoot(c, projectgit.Sync)
 }
@@ -452,30 +466,59 @@ func projectGitError(c *cart.Context, err error) error {
 	if !errors.As(err, &gitErr) {
 		return projectFileError(c, http.StatusInternalServerError, "git_operation_failed")
 	}
+	status := http.StatusInternalServerError
 	switch gitErr.Code {
 	case projectgit.CodeInvalidRequest, projectgit.CodeInvalidBranch:
-		return projectFileError(c, http.StatusBadRequest, gitErr.Code)
+		status = http.StatusBadRequest
 	case projectgit.CodeStateConflict, projectgit.CodeRequestConflict, projectgit.CodeBranchDeleteFailed:
-		return projectFileError(c, http.StatusConflict, gitErr.Code)
+		status = http.StatusConflict
 	case projectgit.CodeCommitMessageRequired:
-		return projectFileError(c, http.StatusBadRequest, gitErr.Code)
+		status = http.StatusBadRequest
 	case projectgit.CodeConflicts, projectgit.CodeNoStagedChanges, projectgit.CodeNoUpstream:
-		return projectFileError(c, http.StatusConflict, gitErr.Code)
+		status = http.StatusConflict
 	case projectgit.CodeInvalidPath:
-		return projectFileError(c, http.StatusForbidden, gitErr.Code)
+		status = http.StatusForbidden
 	case projectgit.CodeNotRepository:
-		return projectFileError(c, http.StatusNotFound, gitErr.Code)
+		status = http.StatusNotFound
 	case projectgit.CodeRepositoryOutsideRoot:
-		return projectFileError(c, http.StatusForbidden, gitErr.Code)
+		status = http.StatusForbidden
 	case projectgit.CodeGitUnavailable:
-		return projectFileError(c, http.StatusServiceUnavailable, gitErr.Code)
+		status = http.StatusServiceUnavailable
 	case projectgit.CodeRemoteUnavailable:
-		return projectFileError(c, http.StatusUnprocessableEntity, gitErr.Code)
-	case projectgit.CodePublishFailed, projectgit.CodeSyncFailed:
-		return projectFileError(c, http.StatusBadGateway, gitErr.Code)
+		status = http.StatusUnprocessableEntity
+	case projectgit.CodeFetchFailed, projectgit.CodePullFailed, projectgit.CodePushFailed,
+		projectgit.CodePublishFailed, projectgit.CodeSyncFailed:
+		status = http.StatusBadGateway
 	case projectgit.CodeTimedOut:
-		return projectFileError(c, http.StatusGatewayTimeout, gitErr.Code)
-	default:
-		return projectFileError(c, http.StatusInternalServerError, gitErr.Code)
+		status = http.StatusGatewayTimeout
 	}
+	body := map[string]string{"error": gitErr.Code}
+	if gitErr.Detail != "" {
+		body["detail"] = redactProjectGitDetail(gitErr.Detail)
+	}
+	c.JSON(status, body)
+	return nil
+}
+
+var projectGitDetailURL = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"]+`)
+
+// Git diagnostics may echo remote URLs containing passwords or token usernames.
+// Keep the host/path useful without publishing credentials, queries or fragments.
+func redactProjectGitDetail(detail string) string {
+	return projectGitDetailURL.ReplaceAllStringFunc(detail, func(raw string) string {
+		// A quote can be part of URL userinfo. Only separate surrounding
+		// diagnostic punctuation after capturing the complete URL token.
+		target := strings.TrimRight(raw, "'.,:;)]}")
+		suffix := raw[len(target):]
+		parsed, err := url.Parse(target)
+		if err != nil {
+			return "[redacted URL]" + suffix
+		}
+		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		parsed.Fragment = ""
+		parsed.RawFragment = ""
+		return parsed.String() + suffix
+	})
 }

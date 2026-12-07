@@ -280,6 +280,126 @@ func TestSmartCommitPublishAndSync(t *testing.T) {
 	}
 }
 
+func TestFetchPullAndPushKeepTheirOperationsSeparate(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	root := newRepository(t)
+	remote := filepath.Join(t.TempDir(), "fork.git")
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	for _, path := range []string{remote, origin} {
+		git(t, filepath.Dir(path), "init", "--bare", "--quiet", path)
+	}
+	git(t, root, "remote", "add", "origin", origin)
+	git(t, root, "remote", "add", "fork", remote)
+	writeFile(t, root, "remote.txt", "initial\n")
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-m", "initial")
+	git(t, root, "push", "--set-upstream", "fork", "HEAD")
+	repo, err := Discover(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := ReadStatus(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := t.TempDir()
+	git(t, peer, "clone", "--quiet", "--branch", initial.Branch, remote, ".")
+	git(t, peer, "config", "core.autocrlf", "false")
+	git(t, peer, "config", "user.name", "Pudding Test")
+	git(t, peer, "config", "user.email", "pudding@example.test")
+	writeFile(t, peer, "remote.txt", "remote update\n")
+	git(t, peer, "add", ".")
+	git(t, peer, "commit", "-m", "remote update")
+	git(t, peer, "push")
+	remoteHead := git(t, remote, "rev-parse", "refs/heads/"+initial.Branch)
+
+	status, err := Fetch(ctx, repo)
+	if err != nil || status.Head != initial.Head || status.Behind != 1 || status.Upstream != "fork/"+initial.Branch {
+		t.Fatalf("fetch must refresh the tracked remote without moving HEAD: %+v err=%v", status, err)
+	}
+	content, err := os.ReadFile(filepath.Join(root, "remote.txt"))
+	if err != nil || string(content) != "initial\n" {
+		t.Fatalf("fetch changed the working file: %q err=%v", content, err)
+	}
+	status, err = Pull(ctx, repo)
+	if err != nil || status.Head != remoteHead || status.Behind != 0 {
+		t.Fatalf("pull must fast-forward the branch: %+v err=%v", status, err)
+	}
+	content, err = os.ReadFile(filepath.Join(root, "remote.txt"))
+	if err != nil || string(content) != "remote update\n" {
+		t.Fatalf("pull did not update the working file: %q err=%v", content, err)
+	}
+
+	writeFile(t, root, "local.txt", "local commit\n")
+	status, err = Commit(ctx, repo, "local commit", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHead := status.Head
+	status, err = Pull(ctx, repo)
+	if err != nil || status.Head != localHead || status.Ahead != 1 {
+		t.Fatalf("pull must leave local commits unpushed: %+v err=%v", status, err)
+	}
+	if head := git(t, remote, "rev-parse", "refs/heads/"+initial.Branch); head != remoteHead {
+		t.Fatalf("pull pushed the local commit: remote HEAD=%s", head)
+	}
+	writeFile(t, root, "remote.txt", "uncommitted edit\n")
+	writeFile(t, root, "untracked.txt", "untracked\n")
+	status, err = Push(ctx, repo)
+	if err != nil || status.Head != localHead || status.Ahead != 0 || status.Unstaged != 1 || status.Untracked != 1 {
+		t.Fatalf("push must preserve uncommitted files: %+v err=%v", status, err)
+	}
+	if head := git(t, remote, "rev-parse", "refs/heads/"+initial.Branch); head != localHead {
+		t.Fatalf("push did not publish the existing commit: remote HEAD=%s", head)
+	}
+	content, err = os.ReadFile(filepath.Join(root, "remote.txt"))
+	if err != nil || string(content) != "uncommitted edit\n" {
+		t.Fatalf("push changed the working file: %q err=%v", content, err)
+	}
+
+	git(t, peer, "pull", "--ff-only")
+	writeFile(t, peer, "peer.txt", "another remote commit\n")
+	git(t, peer, "add", ".")
+	git(t, peer, "commit", "-m", "peer diverges")
+	git(t, peer, "push")
+	status, err = Commit(ctx, repo, "local diverges", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHead = status.Head
+	if _, err := Pull(ctx, repo); ErrorCode(err) != CodePullFailed || !strings.Contains(err.Error(), "Pull failed:") {
+		t.Fatalf("diverged pull must report its failed operation: %v", err)
+	}
+	if head := git(t, root, "rev-parse", "HEAD"); head != localHead {
+		t.Fatalf("failed fast-forward pull changed HEAD: %s", head)
+	}
+	if _, err := Push(ctx, repo); ErrorCode(err) != CodePushFailed || !strings.Contains(err.Error(), "Push failed:") {
+		t.Fatalf("non-fast-forward push must report its failed operation: %v", err)
+	}
+}
+
+func TestRemoteOperationsRequireConfiguredTargets(t *testing.T) {
+	requireGit(t)
+	ctx := context.Background()
+	root := newRepository(t)
+	repo, err := Discover(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		name string
+		run  func(context.Context, Repository) (Status, error)
+		code string
+	}{{"fetch", Fetch, CodeRemoteUnavailable}, {"pull", Pull, CodeNoUpstream}, {"push", Push, CodeNoUpstream}} {
+		t.Run(check.name, func(t *testing.T) {
+			if _, err := check.run(ctx, repo); ErrorCode(err) != check.code {
+				t.Fatalf("operation without a target: %v, want %s", err, check.code)
+			}
+		})
+	}
+}
+
 func TestBranchManagement(t *testing.T) {
 	requireGit(t)
 	ctx := context.Background()
@@ -345,13 +465,15 @@ func newRepository(t *testing.T) string {
 	return root
 }
 
-func git(t *testing.T, root string, args ...string) {
+func git(t *testing.T, root string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = root
-	if output, err := cmd.CombinedOutput(); err != nil {
+	output, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("git %v: %v: %s", args, err, output)
 	}
+	return strings.TrimSpace(string(output))
 }
 
 func writeFile(t *testing.T, root, path, content string) {
