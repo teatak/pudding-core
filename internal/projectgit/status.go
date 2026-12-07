@@ -16,7 +16,7 @@ func ReadStatus(ctx context.Context, repo Repository) (Status, error) {
 	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	result := runWithoutExternalFilters(commandCtx, repo.Root, metadataLimitBytes,
-		"status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all")
+		"status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=all")
 	if result.err != nil {
 		return Status{}, commandError(commandCtx, CodeStatusFailed, result)
 	}
@@ -70,6 +70,7 @@ func ReadStatus(ctx context.Context, repo Repository) (Status, error) {
 
 func ParseStatus(raw string) (Status, error) {
 	var snapshot Status
+	var hasUpstreamCounts bool
 	records := strings.Split(raw, "\x00")
 	for i := 0; i < len(records); i++ {
 		record := records[i]
@@ -95,6 +96,7 @@ func ParseStatus(raw string) (Status, error) {
 			if _, err := fmt.Sscanf(strings.TrimPrefix(record, "# branch.ab "), "+%d -%d", &snapshot.Ahead, &snapshot.Behind); err != nil {
 				return snapshot, fmt.Errorf("parse branch divergence: %w", err)
 			}
+			hasUpstreamCounts = true
 		case strings.HasPrefix(record, "1 "):
 			fields := strings.SplitN(record, " ", 9)
 			if len(fields) != 9 || len(fields[1]) != 2 {
@@ -122,6 +124,9 @@ func ParseStatus(raw string) (Status, error) {
 			return snapshot, errors.New("unknown Git status entry")
 		}
 	}
+	// Git keeps branch.upstream after its remote-tracking ref is pruned, but
+	// omits branch.ab because there is no upstream commit to compare against.
+	snapshot.UpstreamMissing = snapshot.Head != "" && snapshot.Upstream != "" && !hasUpstreamCounts
 	for _, file := range snapshot.Files {
 		switch file.Kind {
 		case "untracked":

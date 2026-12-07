@@ -44,13 +44,16 @@ without pushing. Push sends existing commits and does not require a clean
 worktree. Pull and push require an upstream; first publication still uses
 `/publish`. `/sync` retains its pull-then-push behavior for existing clients.
 Status reads remain local and do not fetch: ahead/behind compare the locally
-known upstream refs, not a freshly queried remote. Git API errors include an
+known upstream refs, not a freshly queried remote. Optional `upstreamMissing`
+indicates that the configured upstream cannot be resolved locally, for example
+after a successful fetch prunes a deleted remote branch. Preserve `upstream`
+and do not display its unavailable comparison as zero ahead/behind. Git API errors include an
 optional bounded `detail`, with URL credentials, queries and fragments removed.
 Operation failures use `git_fetch_failed`, `git_pull_failed` or `git_push_failed`;
 existing precondition and timeout codes remain unchanged. Clients should refresh
 local status after failures because an earlier operation may already have
 completed, such as the pull before a failed sync push. This is an additive API
-extension; request/response schemas, handshake version and database schema are
+extension; request schemas, handshake version and database schema are
 unchanged.
 
 Session usage separates `contextUsedTokens` from `contextEstimatedTokens`.

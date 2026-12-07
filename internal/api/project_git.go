@@ -23,6 +23,7 @@ type projectGitStatusView struct {
 	Head            string                  `json:"head,omitempty"`
 	Branch          string                  `json:"branch,omitempty"`
 	Upstream        string                  `json:"upstream,omitempty"`
+	UpstreamMissing bool                    `json:"upstreamMissing,omitempty"`
 	Detached        bool                    `json:"detached"`
 	Ahead           int                     `json:"ahead"`
 	Behind          int                     `json:"behind"`
@@ -424,7 +425,8 @@ func projectGitStatusResponse(rootID string, status projectgit.Status) projectGi
 	return projectGitStatusView{
 		RootID: rootID, Available: true, Revision: status.Revision,
 		Head: status.Head, Branch: status.Branch, Upstream: status.Upstream,
-		Detached: status.Detached, Ahead: status.Ahead, Behind: status.Behind,
+		UpstreamMissing: status.UpstreamMissing,
+		Detached:        status.Detached, Ahead: status.Ahead, Behind: status.Behind,
 		Clean: len(files) == 0, Files: files, FileCount: len(files),
 		StagedCount: status.Staged, UnstagedCount: status.Unstaged,
 		UntrackedCount: status.Untracked, ConflictedCount: status.Conflicted,

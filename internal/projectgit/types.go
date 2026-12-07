@@ -14,18 +14,19 @@ type StatusFile struct {
 }
 
 type Status struct {
-	Revision   string
-	Head       string
-	Branch     string
-	Upstream   string
-	Detached   bool
-	Ahead      int
-	Behind     int
-	Files      []StatusFile
-	Staged     int
-	Unstaged   int
-	Untracked  int
-	Conflicted int
+	Revision        string
+	Head            string
+	Branch          string
+	Upstream        string
+	UpstreamMissing bool
+	Detached        bool
+	Ahead           int
+	Behind          int
+	Files           []StatusFile
+	Staged          int
+	Unstaged        int
+	Untracked       int
+	Conflicted      int
 }
 
 type Branch struct {
