@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -160,6 +161,10 @@ func TestProjectGitSmartCommitPublishAndSync(t *testing.T) {
 	if status.Upstream == "" || status.Ahead != 0 {
 		t.Fatalf("unexpected published status: %+v", status)
 	}
+	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"fetch", map[string]any{"rootID": rootID}))
+	if status.Upstream == "" || status.Ahead != 0 || status.Behind != 0 {
+		t.Fatalf("unexpected fetched status: %+v", status)
+	}
 	if err := os.WriteFile(filepath.Join(root, "second.txt"), []byte("second\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -169,9 +174,72 @@ func TestProjectGitSmartCommitPublishAndSync(t *testing.T) {
 	if status.Ahead != 1 {
 		t.Fatalf("unexpected ahead status: %+v", status)
 	}
+	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"pull", map[string]any{"rootID": rootID}))
+	if status.Ahead != 1 {
+		t.Fatalf("pull unexpectedly pushed the commit: %+v", status)
+	}
+	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"push", map[string]any{"rootID": rootID}))
+	if status.Ahead != 0 || status.Behind != 0 {
+		t.Fatalf("unexpected pushed status: %+v", status)
+	}
+	if err := os.WriteFile(filepath.Join(root, "third.txt"), []byte("third\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"commit", map[string]any{
+		"rootID": rootID, "message": "third", "stageAll": true,
+	}))
+	if status.Ahead != 1 {
+		t.Fatalf("unexpected ahead status before legacy sync: %+v", status)
+	}
 	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"sync", map[string]any{"rootID": rootID}))
 	if status.Ahead != 0 || status.Behind != 0 {
 		t.Fatalf("unexpected synced status: %+v", status)
+	}
+}
+
+func TestProjectGitRemoteErrorsIncludeDetail(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	srv, st := newTestServer(t)
+	root := t.TempDir()
+	runProjectGit(t, root, "init", "--quiet")
+	createProjectSession(t, st, "proj_git_remote_error", "sess_git_remote_error", root)
+	roots := decodeJSON[struct {
+		Roots []projectRootView `json:"roots"`
+	}](t, req(t, http.MethodGet, srv.URL+"/sessions/sess_git_remote_error/project/tree", nil))
+	endpoint := srv.URL + "/sessions/sess_git_remote_error/project/git/"
+	body := map[string]any{"rootID": roots.Roots[0].ID}
+	response := req(t, http.MethodPost, endpoint+"fetch", body)
+	payload := decodeJSON[map[string]string](t, response)
+	if response.StatusCode != http.StatusUnprocessableEntity || payload["error"] != "git_remote_unavailable" || payload["detail"] == "" {
+		t.Fatalf("missing remote detail: HTTP %d %+v", response.StatusCode, payload)
+	}
+	runProjectGit(t, root, "remote", "add", "origin", filepath.Join(t.TempDir(), "missing.git"))
+	response = req(t, http.MethodPost, endpoint+"fetch", body)
+	payload = decodeJSON[map[string]string](t, response)
+	if response.StatusCode != http.StatusBadGateway || payload["error"] != "git_fetch_failed" || !strings.Contains(payload["detail"], "Fetch failed:") {
+		t.Fatalf("fetch failure detail: HTTP %d %+v", response.StatusCode, payload)
+	}
+	response = req(t, http.MethodPost, endpoint+"pull", body)
+	payload = decodeJSON[map[string]string](t, response)
+	if response.StatusCode != http.StatusConflict || payload["error"] != "git_no_upstream" || payload["detail"] == "" {
+		t.Fatalf("missing upstream detail: HTTP %d %+v", response.StatusCode, payload)
+	}
+}
+
+func TestProjectGitDetailRedactsRemoteCredentials(t *testing.T) {
+	for _, check := range []struct{ input, want string }{
+		{"fatal: Authentication failed for 'https://user:password@example.test/repo.git/'", "fatal: Authentication failed for 'https://example.test/repo.git/'"},
+		{"fatal: Authentication failed for 'https://user:pa'ss@example.test/repo.git/'", "fatal: Authentication failed for 'https://example.test/repo.git/'"},
+		{"fatal: unable to access 'https://token-only@example.test/repo.git?access_token=secret#private': denied", "fatal: unable to access 'https://example.test/repo.git': denied"},
+		{"fatal: unable to access 'https://user:bad%ZZ@example.test/repo.git': denied", "fatal: unable to access '[redacted URL]': denied"},
+		{"fatal: repository 'ssh://git@example.test/repo.git' not found", "fatal: repository 'ssh://example.test/repo.git' not found"},
+		{"fatal: could not read from /work/missing.git", "fatal: could not read from /work/missing.git"},
+	} {
+		if got := redactProjectGitDetail(check.input); got != check.want {
+			t.Errorf("redacted detail = %q, want %q", got, check.want)
+		}
 	}
 }
 
