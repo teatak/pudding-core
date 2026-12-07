@@ -291,6 +291,7 @@ func TestFetchPullAndPushKeepTheirOperationsSeparate(t *testing.T) {
 	}
 	git(t, root, "remote", "add", "origin", origin)
 	git(t, root, "remote", "add", "fork", remote)
+	git(t, root, "config", "status.aheadBehind", "false")
 	writeFile(t, root, "remote.txt", "initial\n")
 	git(t, root, "add", ".")
 	git(t, root, "commit", "-m", "initial")
@@ -376,6 +377,22 @@ func TestFetchPullAndPushKeepTheirOperationsSeparate(t *testing.T) {
 	}
 	if _, err := Push(ctx, repo); ErrorCode(err) != CodePushFailed || !strings.Contains(err.Error(), "Push failed:") {
 		t.Fatalf("non-fast-forward push must report its failed operation: %v", err)
+	}
+
+	git(t, remote, "update-ref", "-d", "refs/heads/"+initial.Branch)
+	status, err = Fetch(ctx, repo)
+	if err != nil || !status.UpstreamMissing || status.Upstream != "fork/"+initial.Branch || status.Head != localHead {
+		t.Fatalf("fetch must report a pruned upstream without changing its target or local HEAD: %+v err=%v", status, err)
+	}
+	status, err = Push(ctx, repo)
+	if err != nil || status.UpstreamMissing || status.Upstream != "fork/"+initial.Branch || status.Ahead != 0 || status.Behind != 0 {
+		t.Fatalf("push must restore the original upstream: %+v err=%v", status, err)
+	}
+	if head := git(t, remote, "rev-parse", "refs/heads/"+initial.Branch); head != localHead {
+		t.Fatalf("push did not restore the tracked remote branch: %s", head)
+	}
+	if branches := git(t, origin, "for-each-ref", "--format=%(refname)", "refs/heads/"); branches != "" {
+		t.Fatalf("push unexpectedly published to origin: %s", branches)
 	}
 }
 

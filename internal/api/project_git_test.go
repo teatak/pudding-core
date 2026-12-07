@@ -195,6 +195,16 @@ func TestProjectGitSmartCommitPublishAndSync(t *testing.T) {
 	if status.Ahead != 0 || status.Behind != 0 {
 		t.Fatalf("unexpected synced status: %+v", status)
 	}
+	upstream := status.Upstream
+	runProjectGit(t, remote, "update-ref", "-d", "refs/heads/"+status.Branch)
+	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"fetch", map[string]any{"rootID": rootID}))
+	if !status.UpstreamMissing || status.Upstream != upstream {
+		t.Fatalf("fetch response must expose the missing upstream without clearing its target: %+v", status)
+	}
+	status = decodeJSON[projectGitStatusView](t, req(t, http.MethodPost, endpoint+"push", map[string]any{"rootID": rootID}))
+	if status.UpstreamMissing || status.Upstream != upstream {
+		t.Fatalf("push response must clear the missing upstream state: %+v", status)
+	}
 }
 
 func TestProjectGitRemoteErrorsIncludeDetail(t *testing.T) {

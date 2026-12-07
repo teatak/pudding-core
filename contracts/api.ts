@@ -266,6 +266,7 @@ export const projectGitStatus = z.object({
   head: z.string().optional(),
   branch: z.string().optional(),
   upstream: z.string().optional(),
+  upstreamMissing: z.boolean().optional(),
   detached: z.boolean(),
   ahead: z.number().int().nonnegative(),
   behind: z.number().int().nonnegative(),
