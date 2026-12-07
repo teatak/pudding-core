@@ -20,6 +20,9 @@ func TestAssembleIncludesCoreAndUserInstruction(t *testing.T) {
 	if !strings.Contains(out.SystemInstruction, "You are Pudding") {
 		t.Fatalf("assembled prompt missing core:\n%s", out.SystemInstruction)
 	}
+	if !strings.Contains(out.SystemInstruction, SessionLinkInstruction) {
+		t.Fatalf("assembled prompt missing conversation link guidance:\n%s", out.SystemInstruction)
+	}
 	if !strings.Contains(out.SystemInstruction, "Chat Mode") {
 		t.Fatalf("assembled prompt missing mode:\n%s", out.SystemInstruction)
 	}

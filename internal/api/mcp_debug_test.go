@@ -25,6 +25,7 @@ import (
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/prompt"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/skill"
@@ -198,6 +199,7 @@ func TestDebugMCPListsTools(t *testing.T) {
 	}, false)
 	var initialized struct {
 		ProtocolVersion string `json:"protocolVersion"`
+		Instructions    string `json:"instructions"`
 		Capabilities    struct {
 			Tools struct {
 				ListChanged bool `json:"listChanged"`
@@ -209,6 +211,9 @@ func TestDebugMCPListsTools(t *testing.T) {
 	}
 	if initialized.ProtocolVersion != debugMCPProtocolVersion || initialized.Capabilities.Tools.ListChanged || headers.Get("Mcp-Session-Id") != "" {
 		t.Fatalf("unexpected initialization: %s, headers %v", data, headers)
+	}
+	if !strings.Contains(initialized.Instructions, prompt.SessionLinkInstruction) {
+		t.Fatalf("initialization missing conversation link guidance: %s", data)
 	}
 	debugMCPRequestForTest(t, fixture.server.URL, "notifications/initialized", map[string]any{}, true)
 	debugMCPRequestForTest(t, fixture.server.URL, "ping", map[string]any{}, false)
@@ -226,6 +231,9 @@ func TestDebugMCPListsTools(t *testing.T) {
 		t.Fatal("non-core tool missing from tools=all list")
 	}
 	search := debugMCPCallForTest(t, fixture.server.URL, debugMCPToolSearchTool, map[string]string{"group": "subagent"})
+	if len(search.Content) != 2 || search.Content[1]["text"] != prompt.SessionLinkInstruction {
+		t.Fatalf("tool discovery missing conversation link guidance: %+v", search)
+	}
 	var group struct {
 		Tools []debugMCPTool `json:"tools"`
 	}
