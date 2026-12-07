@@ -374,34 +374,51 @@ func (s *Server) sessionToolCatalog(ctx context.Context, sess *store.Session, tu
 	var guideIDs []string
 	endpointKinds := map[string]bool{}
 	seenMatches := map[string]bool{}
+	// Exact requests come first, followed by name matches and then description
+	// matches. Broad search terms must not crowd out explicitly requested tools.
+	var exactQueries, searchQueries []string
 	for _, q := range queries {
-		candidates := defs
-		if i := slices.IndexFunc(defs, func(d provider.ToolDef) bool { return strings.EqualFold(d.Name, q) }); i >= 0 {
-			candidates = defs[i : i+1]
+		if slices.ContainsFunc(defs, func(d provider.ToolDef) bool { return strings.EqualFold(d.Name, q) }) {
+			exactQueries = append(exactQueries, q)
+		} else {
+			searchQueries = append(searchQueries, q)
 		}
-		terms := strings.Fields(q)
-		for _, d := range candidates {
-			searchable := strings.ToLower(d.Name + " " + d.Description)
-			if slices.ContainsFunc(terms, func(term string) bool { return !strings.Contains(searchable, term) }) {
-				continue
+	}
+	orderedQueries := append(exactQueries, searchQueries...)
+	for _, matchNameOnly := range []bool{true, false} {
+		for _, q := range orderedQueries {
+			candidates := defs
+			if i := slices.IndexFunc(defs, func(d provider.ToolDef) bool { return strings.EqualFold(d.Name, q) }); i >= 0 {
+				candidates = defs[i : i+1]
 			}
-			if seenMatches[d.Name] || len(matches) >= 30 {
-				continue
-			}
-			seenMatches[d.Name] = true
-			matches = append(matches, debugMCPTool{Name: d.Name, Description: d.Description, InputSchema: d.InputSchema})
-			if !needsProjectRules && mode == store.ModeCode && engine.IsExternalCodeTool(d) {
-				needsProjectRules = true
-			}
-			if kind := tool.PluginAPIEndpointKind(d.Name); kind != "" {
-				endpointKinds[kind] = true
-			}
-			id := d.PluginID
-			if id == "" {
-				id, _ = tool.BuiltinPluginIDForTool(d.Name)
-			}
-			if id != "" && !slices.Contains(guideIDs, id) {
-				guideIDs = append(guideIDs, id)
+			terms := strings.Fields(q)
+			for _, d := range candidates {
+				searchable := d.Name
+				if !matchNameOnly {
+					searchable += " " + d.Description
+				}
+				searchable = strings.ToLower(searchable)
+				if slices.ContainsFunc(terms, func(term string) bool { return !strings.Contains(searchable, term) }) {
+					continue
+				}
+				if seenMatches[d.Name] || len(matches) >= 30 {
+					continue
+				}
+				seenMatches[d.Name] = true
+				matches = append(matches, debugMCPTool{Name: d.Name, Description: d.Description, InputSchema: d.InputSchema})
+				if !needsProjectRules && mode == store.ModeCode && engine.IsExternalCodeTool(d) {
+					needsProjectRules = true
+				}
+				if kind := tool.PluginAPIEndpointKind(d.Name); kind != "" {
+					endpointKinds[kind] = true
+				}
+				id := d.PluginID
+				if id == "" {
+					id, _ = tool.BuiltinPluginIDForTool(d.Name)
+				}
+				if id != "" && !slices.Contains(guideIDs, id) {
+					guideIDs = append(guideIDs, id)
+				}
 			}
 		}
 	}

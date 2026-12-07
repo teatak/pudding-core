@@ -19,6 +19,9 @@ import (
 
 const defaultUserPromptName = "pudding.md"
 
+// SessionLinkInstruction is shared by model and MCP prompt entry points.
+const SessionLinkInstruction = "When linking to a Pudding conversation, use [title](session://SESSION_ID) with the exact Pudding session ID supplied by the user or tools. Never substitute a bindingID or turnID. Opening this link only navigates to that conversation; it does not send a message or start a task."
+
 //go:embed assets/core_system.md
 var coreSystemPrompt string
 
@@ -150,7 +153,7 @@ func (l *Loader) prompt(ctx context.Context, mode string, loadedPluginIDs []stri
 func Assemble(input Input) Output {
 	segments := make([]Segment, 0, 4)
 	if core := strings.TrimSpace(coreSystemPrompt); core != "" {
-		segments = append(segments, Segment{ID: "core_system", Layer: "core", Content: core})
+		segments = append(segments, Segment{ID: "core_system", Layer: "core", Content: core + "\n\n" + SessionLinkInstruction})
 	}
 	if mode := strings.TrimSpace(modePrompt(input.Mode)); mode != "" {
 		segments = append(segments, Segment{ID: "mode_" + normalizeMode(input.Mode), Layer: "mode", Content: mode})

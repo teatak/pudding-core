@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+
+	"github.com/teatak/pudding-core/internal/prompt"
 )
 
 func localHostTools(antigravity bool) []debugMCPTool {
@@ -19,7 +22,7 @@ func localHostTools(antigravity bool) []debugMCPTool {
 		runDescription += ` In Code mode, to show a generated image from an authorized project or temp path in chat, call builtin_attachment_present once with {"scope":"project"|"temp","path":"<path>"}. Pudding displays it in chat; omit its local path and Markdown image from your reply.`
 	}
 	return []debugMCPTool{
-		{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Set query or queries (up to 16) to tool names or search text to get matching inputSchemas; omit both for the catalog and full active instructions, including after compaction (set includeInstructions:false to list the catalog while skipping unchanged instructions). Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
+		{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Search text in query or queries returns matching tool names and short descriptions. An exact tool name returns its full description and inputSchema; queries can request up to 16 names at once. When a schema is missing, query the exact name before using run_tool. Omit query and queries for the catalog and full active instructions, including after compaction (set includeInstructions:false to list the catalog while skipping unchanged instructions). Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
 		{Name: "run_tool", Description: runDescription, InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
 	}
 }
@@ -52,7 +55,7 @@ func (s *Server) serveLocalAgentMCP(w http.ResponseWriter, r *http.Request) {
 	var result any
 	switch request.Method {
 	case "initialize":
-		result = map[string]any{"protocolVersion": debugMCPProtocolVersion, "serverInfo": map[string]string{"name": "pudding", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": "Pudding supplies new or changed instructions; call discover_tools without arguments to recover all active instructions after compaction. Discover tools and missing schemas with discover_tools only when needed; reuse known schemas and execute with run_tool. No per-turn catalog call is required. The host owns the conversation and Turn. Do not connect or begin/end turns."}
+		result = map[string]any{"protocolVersion": debugMCPProtocolVersion, "serverInfo": map[string]string{"name": "pudding", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": "Pudding supplies new or changed instructions; call discover_tools without arguments to recover all active instructions after compaction. Discover tools and missing schemas with discover_tools only when needed; reuse known schemas and execute with run_tool. No per-turn catalog call is required. The host owns the conversation and Turn. Do not connect or begin/end turns. " + prompt.SessionLinkInstruction}
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
@@ -168,6 +171,23 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		}
 		// Lifecycle identifiers belong to the host, not model arguments.
 		delete(catalog, "activeTurnID")
+		if len(queries) > 0 {
+			matches := catalog["matches"].([]debugMCPTool)
+			items := make([]map[string]any, 0, len(matches))
+			for _, match := range matches {
+				exact := slices.ContainsFunc(queries, func(q string) bool { return strings.EqualFold(match.Name, q) })
+				description := match.Description
+				if text := []rune(description); !exact && len(text) > 160 {
+					description = string(text[:159]) + "…"
+				}
+				item := map[string]any{"name": match.Name, "description": description}
+				if exact {
+					item["inputSchema"] = match.InputSchema
+				}
+				items = append(items, item)
+			}
+			catalog["matches"] = items
+		}
 		raw, err := json.Marshal(catalog)
 		return debugMCPText(string(raw)), err
 	}

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/prompt"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -142,7 +143,7 @@ func (s *Server) serveDebugMCP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": debugMCPProtocolVersion,
 			"serverInfo":      map[string]string{"name": "pudding-core-debug", "version": "1.0"},
 			"capabilities":    map[string]any{"tools": map[string]bool{"listChanged": false}},
-			"instructions":    "Local development access to Pudding tools. The daemon shares one session binding across these clients. Use pudding_mcp_session to inspect it or bind debug, personal, or an existing session ID. By default tools/list returns core tools plus pudding_tool_search and pudding_tool_call so schemas stay compact; use pudding_tool_search to discover additional tools (browser, computer, widget, subagent, etc.) and inspect their full inputSchema, then call them via pudding_tool_call (or connect with ?tools=all for the full list).",
+			"instructions":    "Local development access to Pudding tools. The daemon shares one session binding across these clients. Use pudding_mcp_session to inspect it or bind debug, personal, or an existing session ID. By default tools/list returns core tools plus pudding_tool_search and pudding_tool_call so schemas stay compact; use pudding_tool_search to discover additional tools (browser, computer, widget, subagent, etc.) and inspect their full inputSchema, then call them via pudding_tool_call (or connect with ?tools=all for the full list). " + prompt.SessionLinkInstruction,
 		}
 	case "ping":
 		result = map[string]any{}
@@ -332,7 +333,9 @@ func (s *Server) debugMCPCall(ctx context.Context, name string, args json.RawMes
 			return debugMCPFailure(err)
 		}
 		data, _ := json.Marshal(value)
-		return debugMCPText(string(data))
+		out := debugMCPText(string(data))
+		out.Content = append(out.Content, map[string]any{"type": "text", "text": prompt.SessionLinkInstruction})
+		return out
 	case debugMCPToolCallTool:
 		return s.debugMCPToolCallProxy(ctx, args)
 	}

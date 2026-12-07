@@ -26,6 +26,7 @@ import (
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/prompt"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/skill"
@@ -607,7 +608,8 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	t.Cleanup(func() { _ = builtins.Close() })
 	plugins.WithBuiltinToolAvailability(builtins.ToolAvailable)
 	eng := engine.New(ms, hub, registry.Static(mock.New()), ms, engine.WithAttachmentHome(home), engine.WithTools(builtins), engine.WithSkills(skills), engine.WithPlugins(plugins))
-	srv := httptest.NewServer(New(eng, ms, ms, hub).WithHome(home).WithSkills(skills).WithPlugins(plugins).Handler(testToken, nil))
+	apiServer := New(eng, ms, ms, hub).WithHome(home).WithSkills(skills).WithPlugins(plugins)
+	srv := httptest.NewServer(apiServer.Handler(testToken, nil))
 	defer srv.Close()
 	defer func() { eng.Stop(); eng.Wait() }()
 	eng.SetLocalHostEndpoint(srv.URL + "/local-agent-mcp")
@@ -731,6 +733,13 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	if status, _ := call(testToken, "tools/list", map[string]any{}); status != 401 {
 		t.Fatal("general daemon token opened scoped host")
+	}
+	status, initialized := call(secret, "initialize", map[string]any{})
+	if status != http.StatusOK {
+		t.Fatalf("host initialize: %d", status)
+	}
+	if instructions, _ := initialized["result"].(map[string]any)["instructions"].(string); !strings.Contains(instructions, prompt.SessionLinkInstruction) {
+		t.Fatalf("host initialization omitted conversation links: %s", instructions)
 	}
 	status, catalog := call(secret, "tools/list", map[string]any{})
 	if status != http.StatusOK {
@@ -890,10 +899,88 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		}
 		found := false
 		for _, match := range catalog.Matches {
-			found = found || (match.Name == tool.FileRead && len(match.InputSchema) > 0)
+			found = found || match.Name == tool.FileRead
+			if query == "BuIlTiN_fIlE_rEaD" {
+				if !json.Valid(match.InputSchema) {
+					t.Fatalf("exact query omitted the schema: %+v", match)
+				}
+			} else if len(match.InputSchema) != 0 || len([]rune(match.Description)) > 160 {
+				t.Fatalf("keyword discovery returned a verbose definition: %+v", match)
+			}
 		}
 		if !found || (query == "BuIlTiN_fIlE_rEaD" && len(catalog.Matches) != 1) {
-			t.Fatalf("query %q did not return the required schema: %+v", query, catalog.Matches)
+			t.Fatalf("query %q did not find the required tool: %+v", query, catalog.Matches)
+		}
+	}
+	// Searching "session" used to return large schemas for incidental mentions
+	// in descriptions, hiding the collaboration tools in native-client previews.
+	var sessionCatalog struct{ Matches []debugMCPTool }
+	if err := json.Unmarshal([]byte(hostText("discover_tools", map[string]any{"query": "session", "includeInstructions": false})), &sessionCatalog); err != nil {
+		t.Fatal(err)
+	}
+	foundSessions := map[string]bool{}
+	descriptionMatches := false
+	for _, match := range sessionCatalog.Matches {
+		foundSessions[match.Name] = true
+		if len(match.InputSchema) != 0 || len([]rune(match.Description)) > 160 {
+			t.Fatalf("session keyword result is not compact: %+v", match)
+		}
+		if !strings.Contains(match.Name, "session") {
+			descriptionMatches = true
+		} else if descriptionMatches {
+			t.Fatalf("name match ranked after a description-only match: %+v", sessionCatalog.Matches)
+		}
+	}
+	if !foundSessions[tool.SessionList] || !foundSessions[tool.SessionRead] || !foundSessions[tool.SessionSend] || !descriptionMatches {
+		t.Fatalf("session discovery lost eligible candidates: %+v", sessionCatalog.Matches)
+	}
+	var sendDescription string
+	var sendSchema json.RawMessage
+	for _, def := range tool.SessionDefinitions() {
+		if def.Name == tool.SessionSend {
+			sendDescription, sendSchema = def.Description, def.InputSchema
+		}
+	}
+	for _, queries := range [][]string{{"session", tool.SessionSend}, {tool.SessionSend, "session"}} {
+		var mixed struct{ Matches []debugMCPTool }
+		if err := json.Unmarshal([]byte(hostText("discover_tools", map[string]any{"queries": queries})), &mixed); err != nil {
+			t.Fatal(err)
+		}
+		if len(mixed.Matches) < 2 || mixed.Matches[0].Name != tool.SessionSend {
+			t.Fatalf("exact query must rank first: %+v", mixed.Matches)
+		}
+		sendCount := 0
+		for _, match := range mixed.Matches {
+			if match.Name == tool.SessionSend {
+				sendCount++
+				if match.Description != sendDescription || !bytes.Equal(match.InputSchema, sendSchema) {
+					t.Fatalf("mixed query shortened the explicitly requested tool: %+v", match)
+				}
+			} else if len(match.InputSchema) != 0 || len([]rune(match.Description)) > 160 {
+				t.Fatalf("mixed query expanded a keyword-only candidate: %+v", match)
+			}
+		}
+		if sendCount != 1 {
+			t.Fatalf("mixed query returned %d copies of the exact tool", sendCount)
+		}
+	}
+	// The shared catalog used by invited-agent REST clients keeps full schemas;
+	// only the local host's discovery response is shortened.
+	sess, err := ms.GetSession(ctx, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedCatalog, err := apiServer.sessionToolCatalog(ctx, sess, submit.TurnID, store.ModeCode, []string{"file read"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedMatches := sharedCatalog["matches"].([]debugMCPTool)
+	if len(sharedMatches) == 0 {
+		t.Fatal("shared catalog lost keyword matches")
+	}
+	for _, match := range sharedMatches {
+		if !json.Valid(match.InputSchema) {
+			t.Fatalf("shared catalog lost a full schema: %+v", match)
 		}
 	}
 	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, "host-refresh") {
@@ -975,12 +1062,12 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	lightCatalogText := hostText("discover_tools", map[string]any{"includeInstructions": false})
 	var lightCatalog struct {
-		Tools               []string                       `json:"tools"`
-		Plugins             []map[string]any               `json:"plugins"`
-		Skills              []map[string]any               `json:"skills"`
-		Instructions        map[string]json.RawMessage     `json:"instructions"`
-		ProjectInstructions *string                        `json:"projectInstructions"`
-		UserInstructions    *string                        `json:"userInstructions"`
+		Tools               []string                   `json:"tools"`
+		Plugins             []map[string]any           `json:"plugins"`
+		Skills              []map[string]any           `json:"skills"`
+		Instructions        map[string]json.RawMessage `json:"instructions"`
+		ProjectInstructions *string                    `json:"projectInstructions"`
+		UserInstructions    *string                    `json:"userInstructions"`
 	}
 	if err := json.Unmarshal([]byte(lightCatalogText), &lightCatalog); err != nil {
 		t.Fatal(err)
