@@ -320,33 +320,6 @@ export const projectGitResolveConflictsRequest = projectGitPathsRequest.extend({
   strategy: z.enum(["ours", "theirs"]),
 });
 
-export const projectGitStashEntry = z.object({
-  ref: z.string(),
-  message: z.string(),
-  createdAt: z.string(),
-});
-export type ProjectGitStashEntry = z.infer<typeof projectGitStashEntry>;
-
-export const projectGitStashes = z.object({
-  rootID: z.string(),
-  stashes: z.array(projectGitStashEntry),
-});
-export type ProjectGitStashes = z.infer<typeof projectGitStashes>;
-
-export const projectGitStashCreateRequest = projectGitRootRequest.extend({
-  message: z.string().max(16 * 1024).optional(),
-  includeUntracked: z.boolean().default(true),
-});
-
-export const projectGitStashApplyRequest = projectGitRootRequest.extend({
-  ref: z.string().regex(/^stash@\{[0-9]+\}$/),
-  pop: z.boolean().optional(),
-});
-
-export const projectGitStashDropRequest = projectGitRootRequest.extend({
-  ref: z.string().regex(/^stash@\{[0-9]+\}$/),
-});
-
 export const projectGitCommitRequest = projectGitRootRequest.extend({
   clientRequestID: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/).optional(),
   expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),

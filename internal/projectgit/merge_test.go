@@ -89,4 +89,21 @@ func TestMergeCleanConflictAndAbort(t *testing.T) {
 	if status.Merging || status.Conflicted != 0 || len(status.Files) != 0 {
 		t.Fatalf("expected clean status after abort, got: %+v", status)
 	}
+
+	// Conflict merge + resolve with theirs
+	status, err = Merge(ctx, repo, "feat-conflict")
+	if err != nil || !status.Merging || status.Conflicted != 1 {
+		t.Fatalf("expected merge conflict, got status=%+v err=%v", status, err)
+	}
+	status, err = ResolveConflicts(ctx, repo, []string{"a.txt"}, "theirs")
+	if err != nil {
+		t.Fatalf("ResolveConflicts failed: %v", err)
+	}
+	if status.Conflicted != 0 || status.Staged != 1 {
+		t.Fatalf("expected 0 conflicted and 1 staged, got %+v", status)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "a.txt"))
+	if err != nil || string(data) != "from feature\n" {
+		t.Fatalf("expected theirs content, got %q err=%v", string(data), err)
+	}
 }

@@ -64,28 +64,6 @@ type projectGitResolveConflictsReq struct {
 	Strategy string   `json:"strategy"`
 }
 
-type projectGitStashCreateReq struct {
-	RootID           string `json:"rootID"`
-	Message          string `json:"message,omitempty"`
-	IncludeUntracked bool   `json:"includeUntracked"`
-}
-
-type projectGitStashApplyReq struct {
-	RootID string `json:"rootID"`
-	Ref    string `json:"ref"`
-	Pop    bool   `json:"pop,omitempty"`
-}
-
-type projectGitStashDropReq struct {
-	RootID string `json:"rootID"`
-	Ref    string `json:"ref"`
-}
-
-type projectGitStashesView struct {
-	RootID  string                  `json:"rootID"`
-	Stashes []projectgit.StashEntry `json:"stashes"`
-}
-
 type projectGitCommitReq struct {
 	ClientRequestID  string `json:"clientRequestID"`
 	ExpectedRevision string `json:"expectedRevision"`
@@ -523,85 +501,6 @@ func (s *Server) resolveProjectGitConflicts(c *cart.Context) error {
 	}
 	defer release()
 	status, err := projectgit.ResolveConflicts(c.Request.Context(), repo, req.Paths, req.Strategy)
-	if err != nil {
-		return projectGitError(c, err)
-	}
-	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
-	return nil
-}
-
-func (s *Server) listProjectGitStashes(c *cart.Context) error {
-	root, repo, ok := s.projectGitRepository(c, c.Request.URL.Query().Get("rootID"))
-	if !ok {
-		return nil
-	}
-	stashes, err := projectgit.ListStashes(c.Request.Context(), repo)
-	if err != nil {
-		return projectGitError(c, err)
-	}
-	c.JSON(http.StatusOK, projectGitStashesView{RootID: root.ID, Stashes: stashes})
-	return nil
-}
-
-func (s *Server) createProjectGitStash(c *cart.Context) error {
-	var req projectGitStashCreateReq
-	if err := decode(c, &req); err != nil {
-		return badRequest(c, "invalid json body")
-	}
-	root, repo, ok := s.projectGitRepository(c, req.RootID)
-	if !ok {
-		return nil
-	}
-	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
-	if err != nil {
-		return s.fail(c, err)
-	}
-	defer release()
-	status, err := projectgit.CreateStash(c.Request.Context(), repo, req.Message, req.IncludeUntracked)
-	if err != nil {
-		return projectGitError(c, err)
-	}
-	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
-	return nil
-}
-
-func (s *Server) applyProjectGitStash(c *cart.Context) error {
-	var req projectGitStashApplyReq
-	if err := decode(c, &req); err != nil {
-		return badRequest(c, "invalid json body")
-	}
-	root, repo, ok := s.projectGitRepository(c, req.RootID)
-	if !ok {
-		return nil
-	}
-	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
-	if err != nil {
-		return s.fail(c, err)
-	}
-	defer release()
-	status, err := projectgit.ApplyStash(c.Request.Context(), repo, req.Ref, req.Pop)
-	if err != nil {
-		return projectGitError(c, err)
-	}
-	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
-	return nil
-}
-
-func (s *Server) dropProjectGitStash(c *cart.Context) error {
-	var req projectGitStashDropReq
-	if err := decode(c, &req); err != nil {
-		return badRequest(c, "invalid json body")
-	}
-	root, repo, ok := s.projectGitRepository(c, req.RootID)
-	if !ok {
-		return nil
-	}
-	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
-	if err != nil {
-		return s.fail(c, err)
-	}
-	defer release()
-	status, err := projectgit.DropStash(c.Request.Context(), repo, req.Ref)
 	if err != nil {
 		return projectGitError(c, err)
 	}

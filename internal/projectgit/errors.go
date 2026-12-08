@@ -38,7 +38,6 @@ const (
 	CodeRemoteUnavailable     = "git_remote_unavailable"
 	CodeRepositoryOutsideRoot = "repository_outside_project"
 	CodeStageFailed           = "git_stage_failed"
-	CodeStashFailed           = "git_stash_failed"
 	CodeStatusFailed          = "git_status_failed"
 	CodeSyncFailed            = "git_sync_failed"
 	CodeTimedOut              = "timed_out"
