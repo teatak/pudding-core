@@ -239,15 +239,24 @@ func main() {
 				}
 				continue
 			}
-			if strings.Contains(text, "permission-test") || strings.HasSuffix(text, "host-permission-tools") || strings.HasSuffix(text, "host-permission-call") {
+			if strings.Contains(text, "permission-test") || strings.HasSuffix(text, "host-permission-tools") || strings.HasSuffix(text, "host-permission-call") || strings.HasSuffix(text, "host-permission-lazy-tools") || strings.HasSuffix(text, "host-permission-lazy-call") {
 				pending = m.ID
 				name := "pudding_fake_native"
-				if strings.HasSuffix(text, "host-permission-tools") {
+				title := "mcp_" + hostName + "_run_tool"
+				var rawInput any = map[string]string{"command": "echo fixture"}
+				switch {
+				case strings.HasSuffix(text, "host-permission-tools"):
 					name = "mcp_" + hostName + "_discover_tools"
-				} else if strings.HasSuffix(text, "host-permission-call") {
+				case strings.HasSuffix(text, "host-permission-call"):
 					name = "mcp_" + hostName + "_run_tool"
+				case strings.HasSuffix(text, "host-permission-lazy-tools"):
+					name, title = "call_mcp_tool", "call_mcp_tool"
+					rawInput = map[string]any{"ServerName": hostName, "ToolName": "discover_tools", "Arguments": map[string]any{}}
+				case strings.HasSuffix(text, "host-permission-lazy-call"):
+					name, title = "call_mcp_tool", "call_mcp_tool"
+					rawInput = map[string]any{"ServerName": hostName, "ToolName": "run_tool", "Arguments": map[string]any{}}
 				}
-				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": "fixture-call", "title": "mcp_" + hostName + "_run_tool", "name": name, "rawInput": map[string]string{"command": "echo fixture"}}, "options": []any{map[string]string{"optionId": "allow-this", "name": "Allow this operation", "kind": "allow_once"}, map[string]string{"optionId": "deny-this", "name": "Deny this operation", "kind": "reject_once"}}}})
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": "fixture-call", "title": title, "name": name, "rawInput": rawInput}, "options": []any{map[string]string{"optionId": "allow-this", "name": "Allow this operation", "kind": "allow_once"}, map[string]string{"optionId": "deny-this", "name": "Deny this operation", "kind": "reject_once"}}}})
 				continue
 			}
 			if text == "crash" {

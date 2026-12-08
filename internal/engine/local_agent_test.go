@@ -947,7 +947,7 @@ func TestLocalAgentHostTools(t *testing.T) {
 	}
 	// Both owned gateway confirmations are answered without a pending approval,
 	// including a new turn after cancellation on the same connection.
-	for _, text := range []string{"host-permission-tools", "host-permission-call"} {
+	for _, text := range []string{"host-permission-tools", "host-permission-call", "host-permission-lazy-tools", "host-permission-lazy-call"} {
 		sent := submit(text, text)
 		waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		err := e.WaitSession(waitCtx, "host")
@@ -1036,23 +1036,36 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 	e := &Engine{localHosts: map[string]*localAgentHost{"owned": host}}
 	permission := acp.Permission{ToolCall: acp.Update{Name: "mcp_pudding_host_current_run_tool"}, Options: []acp.PermissionOption{{ID: "one", Kind: "allow_once"}, {ID: "forever", Kind: "allow_always"}}}
 	for _, tc := range []struct {
-		name, sid, tid, secret, tool string
-		want                         bool
+		name, sid, tid, secret, tool, rawInput string
+		want                                   bool
 	}{
-		{"current gateway", "session", "turn", "owned", permission.ToolCall.Name, true},
-		{"catalog", "session", "turn", "owned", "mcp_pudding_host_current_discover_tools", true},
-		{"other session", "other", "turn", "owned", permission.ToolCall.Name, false},
-		{"previous turn", "session", "old", "owned", permission.ToolCall.Name, false},
-		{"revoked connection", "session", "turn", "revoked", permission.ToolCall.Name, false},
-		{"previous server", "session", "turn", "owned", "mcp_pudding_host_old_run_tool", false},
-		{"external session gateway", "session", "turn", "owned", "mcp_pudding_pudding_session_call", false},
-		{"other tool", "session", "turn", "owned", "mcp_pudding_host_current_shell", false},
-		{"native title looks like host", "session", "turn", "owned", "run_command", false},
-		{"empty name", "session", "turn", "owned", "", false},
+		{"current gateway", "session", "turn", "owned", permission.ToolCall.Name, "", true},
+		{"catalog", "session", "turn", "owned", "mcp_pudding_host_current_discover_tools", "", true},
+		{"lazy current gateway", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current","ToolName":"run_tool","Arguments":{"tool":"builtin_file_list","arguments":{}}}`, true},
+		{"lazy catalog", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current","ToolName":"discover_tools","Arguments":{}}`, true},
+		{"lazy other server", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_old","ToolName":"run_tool"}`, false},
+		{"lazy external server", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding","ToolName":"run_tool"}`, false},
+		{"lazy other tool", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current","ToolName":"shell"}`, false},
+		{"lazy empty input", "session", "turn", "owned", "call_mcp_tool", "", false},
+		{"lazy malformed input", "session", "turn", "owned", "call_mcp_tool", "{bad", false},
+		{"lazy missing fields", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current"}`, false},
+		{"lazy lowercase keys", "session", "turn", "owned", "call_mcp_tool", `{"serverName":"pudding_host_current","toolName":"run_tool"}`, false},
+		{"non-mcp call with host payload", "session", "turn", "owned", "run_command", `{"ServerName":"pudding_host_current","ToolName":"run_tool"}`, false},
+		{"other session", "other", "turn", "owned", permission.ToolCall.Name, "", false},
+		{"previous turn", "session", "old", "owned", permission.ToolCall.Name, "", false},
+		{"revoked connection", "session", "turn", "revoked", permission.ToolCall.Name, "", false},
+		{"previous server", "session", "turn", "owned", "mcp_pudding_host_old_run_tool", "", false},
+		{"external session gateway", "session", "turn", "owned", "mcp_pudding_pudding_session_call", "", false},
+		{"other tool", "session", "turn", "owned", "mcp_pudding_host_current_shell", "", false},
+		{"native title looks like host", "session", "turn", "owned", "run_command", "", false},
+		{"empty name", "session", "turn", "owned", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := permission
 			p.ToolCall.Name, p.ToolCall.Title = tc.tool, permission.ToolCall.Name
+			if tc.rawInput != "" {
+				p.ToolCall.RawInput = json.RawMessage(tc.rawInput)
+			}
 			out, ok := e.localHostPermission(tc.sid, tc.tid, tc.secret, p)
 			if ok != tc.want || ok && (out.Outcome != "selected" || out.OptionID != "one") {
 				t.Fatalf("outcome %+v, handled %v", out, ok)

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -50,8 +51,9 @@ func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, c
 	}
 }
 
-// Antigravity names eagerly registered MCP tools mcp_<server>_<tool>. Skip its
-// outer confirmation only for our two gateways on this live, owned connection.
+// Antigravity names eagerly registered MCP tools mcp_<server>_<tool>, and lazy
+// ones call_mcp_tool with ServerName and ToolName in RawInput. Skip its outer
+// confirmation only for our two gateways on this live, owned connection.
 // This does not authorize a business operation: the authenticated MCP request
 // still goes through Core's session permissions and normal tool approvals.
 func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Permission) (acp.Outcome, bool) {
@@ -61,8 +63,7 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 	if host == nil || host.sessionID != sid || host.turn == nil || host.turn.TurnID != tid || host.turn.Context.Err() != nil {
 		return acp.Outcome{}, false
 	}
-	name := permission.ToolCall.Name
-	if name != "mcp_"+host.name+"_discover_tools" && name != "mcp_"+host.name+"_run_tool" {
+	if !isLocalHostGatewayCall(host.name, permission.ToolCall) {
 		return acp.Outcome{}, false
 	}
 	for _, option := range permission.Options {
@@ -71,6 +72,27 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 		}
 	}
 	return acp.Outcome{}, false
+}
+
+func isLocalHostGatewayCall(hostName string, call acp.Update) bool {
+	if hostName == "" {
+		return false
+	}
+	if call.Name == "mcp_"+hostName+"_discover_tools" || call.Name == "mcp_"+hostName+"_run_tool" {
+		return true
+	}
+	if call.Name != "call_mcp_tool" {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(call.RawInput, &fields) != nil {
+		return false
+	}
+	var serverName, toolName string
+	if json.Unmarshal(fields["ServerName"], &serverName) != nil || json.Unmarshal(fields["ToolName"], &toolName) != nil {
+		return false
+	}
+	return serverName == hostName && (toolName == "discover_tools" || toolName == "run_tool")
 }
 
 // Manual approvals return exactly an offered option. Persistent ACP choices
