@@ -277,6 +277,8 @@ export const projectGitStatus = z.object({
   unstagedCount: z.number().int().nonnegative(),
   untrackedCount: z.number().int().nonnegative(),
   conflictedCount: z.number().int().nonnegative(),
+  merging: z.boolean().optional(),
+  mergeMessage: z.string().optional(),
 });
 export type ProjectGitStatus = z.infer<typeof projectGitStatus>;
 
@@ -312,6 +314,37 @@ export const projectGitRootRequest = z.object({
 
 export const projectGitPathsRequest = projectGitRootRequest.extend({
   paths: z.array(z.string().min(1)).min(1).max(512),
+});
+
+export const projectGitResolveConflictsRequest = projectGitPathsRequest.extend({
+  strategy: z.enum(["ours", "theirs"]),
+});
+
+export const projectGitStashEntry = z.object({
+  ref: z.string(),
+  message: z.string(),
+  createdAt: z.string(),
+});
+export type ProjectGitStashEntry = z.infer<typeof projectGitStashEntry>;
+
+export const projectGitStashes = z.object({
+  rootID: z.string(),
+  stashes: z.array(projectGitStashEntry),
+});
+export type ProjectGitStashes = z.infer<typeof projectGitStashes>;
+
+export const projectGitStashCreateRequest = projectGitRootRequest.extend({
+  message: z.string().max(16 * 1024).optional(),
+  includeUntracked: z.boolean().default(true),
+});
+
+export const projectGitStashApplyRequest = projectGitRootRequest.extend({
+  ref: z.string().regex(/^stash@\{[0-9]+\}$/),
+  pop: z.boolean().optional(),
+});
+
+export const projectGitStashDropRequest = projectGitRootRequest.extend({
+  ref: z.string().regex(/^stash@\{[0-9]+\}$/),
 });
 
 export const projectGitCommitRequest = projectGitRootRequest.extend({

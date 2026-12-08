@@ -64,8 +64,40 @@ func ReadStatus(ctx context.Context, repo Repository) (Status, error) {
 			hash.Write([]byte(head.stdout))
 		}
 	}
+	if mergeHead := gitPath(commandCtx, repo.Root, "MERGE_HEAD"); mergeHead != "" {
+		if _, err := os.Stat(mergeHead); err == nil {
+			status.Merging = true
+			if mergeMsgPath := gitPath(commandCtx, repo.Root, "MERGE_MSG"); mergeMsgPath != "" {
+				if data, err := os.ReadFile(mergeMsgPath); err == nil {
+					msg := strings.TrimSpace(string(data))
+					if len(msg) > commitMaxMessageBytes {
+						msg = msg[:commitMaxMessageBytes]
+					}
+					status.MergeMessage = msg
+				}
+			}
+		}
+	}
+	if status.Merging {
+		hash.Write([]byte("\x00merging=1"))
+	}
 	status.Revision = hex.EncodeToString(hash.Sum(nil))
 	return status, nil
+}
+
+func gitPath(ctx context.Context, root, rel string) string {
+	res := run(ctx, root, metadataLimitBytes, "rev-parse", "--git-path", rel)
+	if res.err != nil {
+		return ""
+	}
+	p := strings.TrimSpace(res.stdout)
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	return p
 }
 
 func ParseStatus(raw string) (Status, error) {

@@ -34,6 +34,8 @@ type projectGitStatusView struct {
 	UnstagedCount   int                     `json:"unstagedCount"`
 	UntrackedCount  int                     `json:"untrackedCount"`
 	ConflictedCount int                     `json:"conflictedCount"`
+	Merging         bool                    `json:"merging,omitempty"`
+	MergeMessage    string                  `json:"mergeMessage,omitempty"`
 }
 
 type projectGitDiffView struct {
@@ -54,6 +56,34 @@ type projectGitRootReq struct {
 type projectGitPathsReq struct {
 	RootID string   `json:"rootID"`
 	Paths  []string `json:"paths"`
+}
+
+type projectGitResolveConflictsReq struct {
+	RootID   string   `json:"rootID"`
+	Paths    []string `json:"paths"`
+	Strategy string   `json:"strategy"`
+}
+
+type projectGitStashCreateReq struct {
+	RootID           string `json:"rootID"`
+	Message          string `json:"message,omitempty"`
+	IncludeUntracked bool   `json:"includeUntracked"`
+}
+
+type projectGitStashApplyReq struct {
+	RootID string `json:"rootID"`
+	Ref    string `json:"ref"`
+	Pop    bool   `json:"pop,omitempty"`
+}
+
+type projectGitStashDropReq struct {
+	RootID string `json:"rootID"`
+	Ref    string `json:"ref"`
+}
+
+type projectGitStashesView struct {
+	RootID  string                  `json:"rootID"`
+	Stashes []projectgit.StashEntry `json:"stashes"`
 }
 
 type projectGitCommitReq struct {
@@ -452,6 +482,133 @@ func (s *Server) deleteProjectGitBranch(c *cart.Context) error {
 	return s.mutateProjectGitBranch(c, projectgit.DeleteBranch)
 }
 
+func (s *Server) mergeProjectGit(c *cart.Context) error {
+	return s.mutateProjectGitBranch(c, projectgit.Merge)
+}
+
+func (s *Server) abortProjectGitMerge(c *cart.Context) error {
+	var req projectGitRootReq
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	root, repo, ok := s.projectGitRepository(c, req.RootID)
+	if !ok {
+		return nil
+	}
+	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
+	if err != nil {
+		return s.fail(c, err)
+	}
+	defer release()
+	status, err := projectgit.AbortMerge(c.Request.Context(), repo)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
+func (s *Server) resolveProjectGitConflicts(c *cart.Context) error {
+	var req projectGitResolveConflictsReq
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	root, repo, ok := s.projectGitRepository(c, req.RootID)
+	if !ok {
+		return nil
+	}
+	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
+	if err != nil {
+		return s.fail(c, err)
+	}
+	defer release()
+	status, err := projectgit.ResolveConflicts(c.Request.Context(), repo, req.Paths, req.Strategy)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
+func (s *Server) listProjectGitStashes(c *cart.Context) error {
+	root, repo, ok := s.projectGitRepository(c, c.Request.URL.Query().Get("rootID"))
+	if !ok {
+		return nil
+	}
+	stashes, err := projectgit.ListStashes(c.Request.Context(), repo)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStashesView{RootID: root.ID, Stashes: stashes})
+	return nil
+}
+
+func (s *Server) createProjectGitStash(c *cart.Context) error {
+	var req projectGitStashCreateReq
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	root, repo, ok := s.projectGitRepository(c, req.RootID)
+	if !ok {
+		return nil
+	}
+	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
+	if err != nil {
+		return s.fail(c, err)
+	}
+	defer release()
+	status, err := projectgit.CreateStash(c.Request.Context(), repo, req.Message, req.IncludeUntracked)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
+func (s *Server) applyProjectGitStash(c *cart.Context) error {
+	var req projectGitStashApplyReq
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	root, repo, ok := s.projectGitRepository(c, req.RootID)
+	if !ok {
+		return nil
+	}
+	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
+	if err != nil {
+		return s.fail(c, err)
+	}
+	defer release()
+	status, err := projectgit.ApplyStash(c.Request.Context(), repo, req.Ref, req.Pop)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
+func (s *Server) dropProjectGitStash(c *cart.Context) error {
+	var req projectGitStashDropReq
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	root, repo, ok := s.projectGitRepository(c, req.RootID)
+	if !ok {
+		return nil
+	}
+	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
+	if err != nil {
+		return s.fail(c, err)
+	}
+	defer release()
+	status, err := projectgit.DropStash(c.Request.Context(), repo, req.Ref)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
 func (s *Server) mutateProjectGitBranch(
 	c *cart.Context,
 	operation func(context.Context, projectgit.Repository, string) (projectgit.Status, error),
@@ -561,6 +718,7 @@ func projectGitStatusResponse(rootID string, status projectgit.Status) projectGi
 		Clean: len(files) == 0, Files: files, FileCount: len(files),
 		StagedCount: status.Staged, UnstagedCount: status.Unstaged,
 		UntrackedCount: status.Untracked, ConflictedCount: status.Conflicted,
+		Merging: status.Merging, MergeMessage: status.MergeMessage,
 	}
 }
 

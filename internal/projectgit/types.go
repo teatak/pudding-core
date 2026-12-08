@@ -27,6 +27,8 @@ type Status struct {
 	Unstaged        int
 	Untracked       int
 	Conflicted      int
+	Merging         bool
+	MergeMessage    string
 }
 
 type Branch struct {
