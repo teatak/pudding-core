@@ -28,7 +28,25 @@ func CommitOnce(ctx context.Context, repo Repository, message string, stageAll b
 		return Commit(ctx, repo, message, stageAll)
 	}
 	return mutateOnce(ctx, repo, request, "commit", []any{strings.TrimSpace(message), stageAll}, func() (Status, error) {
-		return commit(ctx, repo, message, stageAll)
+		return commit(ctx, repo, message, stageAll, false)
+	})
+}
+
+func AmendOnce(ctx context.Context, repo Repository, message string, stageAll bool, request MutationRequest) (Status, error) {
+	if request.ID == "" {
+		return Amend(ctx, repo, message, stageAll)
+	}
+	return mutateOnce(ctx, repo, request, "commit-amend", []any{strings.TrimSpace(message), stageAll}, func() (Status, error) {
+		return commit(ctx, repo, message, stageAll, true)
+	})
+}
+
+func UndoLastCommitOnce(ctx context.Context, repo Repository, request MutationRequest) (Status, error) {
+	if request.ID == "" {
+		return UndoLastCommit(ctx, repo)
+	}
+	return mutateOnce(ctx, repo, request, "commit-undo", true, func() (Status, error) {
+		return undoLastCommit(ctx, repo)
 	})
 }
 

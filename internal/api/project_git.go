@@ -62,6 +62,32 @@ type projectGitCommitReq struct {
 	RootID           string `json:"rootID"`
 	Message          string `json:"message"`
 	StageAll         bool   `json:"stageAll"`
+	Amend            bool   `json:"amend,omitempty"`
+}
+
+type projectGitUndoCommitReq struct {
+	ClientRequestID  string `json:"clientRequestID"`
+	ExpectedRevision string `json:"expectedRevision"`
+	RootID           string `json:"rootID"`
+}
+
+type projectGitCommitLogView struct {
+	RootID  string                      `json:"rootID"`
+	Commits []projectgit.CommitLogEntry `json:"commits"`
+}
+
+type projectGitCommitDiffView struct {
+	RootID     string                      `json:"rootID"`
+	Hash       string                      `json:"hash"`
+	ShortHash  string                      `json:"shortHash"`
+	Subject    string                      `json:"subject"`
+	Author     string                      `json:"author"`
+	AuthoredAt string                      `json:"authoredAt"`
+	Files      []projectgit.CommitDiffFile `json:"files"`
+	Additions  int                         `json:"additions"`
+	Deletions  int                         `json:"deletions"`
+	Patch      string                      `json:"patch"`
+	Truncated  bool                        `json:"truncated"`
 }
 
 type projectGitGenerateCommitMessageReq struct {
@@ -192,11 +218,116 @@ func (s *Server) commitProjectGit(c *cart.Context) error {
 		return s.fail(c, err)
 	}
 	defer release()
-	status, err := projectgit.CommitOnce(c.Request.Context(), repo, req.Message, req.StageAll, projectgit.MutationRequest{ID: req.ClientRequestID, Scope: sessionID, ExpectedRevision: req.ExpectedRevision})
+	mutReq := projectgit.MutationRequest{ID: req.ClientRequestID, Scope: sessionID, ExpectedRevision: req.ExpectedRevision}
+	var status projectgit.Status
+	if req.Amend {
+		status, err = projectgit.AmendOnce(c.Request.Context(), repo, req.Message, req.StageAll, mutReq)
+	} else {
+		status, err = projectgit.CommitOnce(c.Request.Context(), repo, req.Message, req.StageAll, mutReq)
+	}
 	if err != nil {
 		return projectGitError(c, err)
 	}
 	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
+func (s *Server) undoProjectGitCommit(c *cart.Context) error {
+	var req projectGitUndoCommitReq
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	root, repo, ok := s.projectGitRepository(c, req.RootID)
+	if !ok {
+		return nil
+	}
+	sessionID, _ := c.Param("id")
+	release, err := s.acquireWorkspaceWrite(c.Request.Context(), []string{repo.Root})
+	if err != nil {
+		return s.fail(c, err)
+	}
+	defer release()
+	status, err := projectgit.UndoLastCommitOnce(c.Request.Context(), repo, projectgit.MutationRequest{
+		ID: req.ClientRequestID, Scope: sessionID, ExpectedRevision: req.ExpectedRevision,
+	})
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitStatusResponse(root.ID, status))
+	return nil
+}
+
+func (s *Server) getProjectGitLog(c *cart.Context) error {
+	root, repo, ok := s.projectGitRepository(c, c.Request.URL.Query().Get("rootID"))
+	if !ok {
+		return nil
+	}
+	limit := 10
+	if rawLimit := strings.TrimSpace(c.Request.URL.Query().Get("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil {
+			limit = parsed
+		}
+	}
+	commits, err := projectgit.ReadLog(c.Request.Context(), repo, limit)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitCommitLogView{RootID: root.ID, Commits: commits})
+	return nil
+}
+
+func (s *Server) getProjectGitCommitDiff(c *cart.Context) error {
+	root, repo, ok := s.projectGitRepository(c, c.Request.URL.Query().Get("rootID"))
+	if !ok {
+		return nil
+	}
+	hash := strings.TrimSpace(c.Request.URL.Query().Get("hash"))
+	diff, err := projectgit.ReadCommitDiff(c.Request.Context(), repo, hash, projectGitDiffMaxBytes)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	files := diff.Files
+	if files == nil {
+		files = []projectgit.CommitDiffFile{}
+	}
+	c.JSON(http.StatusOK, projectGitCommitDiffView{
+		RootID:     root.ID,
+		Hash:       diff.Hash,
+		ShortHash:  diff.ShortHash,
+		Subject:    diff.Subject,
+		Author:     diff.Author,
+		AuthoredAt: diff.AuthoredAt,
+		Files:      files,
+		Additions:  diff.Additions,
+		Deletions:  diff.Deletions,
+		Patch:      diff.Patch,
+		Truncated:  diff.Truncated,
+	})
+	return nil
+}
+
+func (s *Server) getProjectGitCommitFileDiff(c *cart.Context) error {
+	root, repo, ok := s.projectGitRepository(c, c.Request.URL.Query().Get("rootID"))
+	if !ok {
+		return nil
+	}
+	hash := strings.TrimSpace(c.Request.URL.Query().Get("hash"))
+	path := c.Request.URL.Query().Get("path")
+	originalPath := c.Request.URL.Query().Get("originalPath")
+	diff, err := projectgit.ReadCommitFileDiff(c.Request.Context(), repo, hash, path, originalPath, projectGitDiffMaxBytes)
+	if err != nil {
+		return projectGitError(c, err)
+	}
+	c.JSON(http.StatusOK, projectGitDiffView{
+		RootID:       root.ID,
+		Path:         diff.Path,
+		OriginalPath: diff.OriginalPath,
+		Staged:       false,
+		OldContent:   diff.OldContent,
+		NewContent:   diff.NewContent,
+		Binary:       diff.Binary,
+		TooLarge:     diff.TooLarge,
+	})
 	return nil
 }
 

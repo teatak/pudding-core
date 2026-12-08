@@ -168,16 +168,61 @@ func Discard(ctx context.Context, repo Repository, rawPaths []string) (Status, e
 
 // Commit creates a normal commit from the current index with hooks and signing disabled.
 func Commit(ctx context.Context, repo Repository, message string, stageAll bool) (Status, error) {
+	return commitLocked(ctx, repo, message, stageAll, false)
+}
+
+// Amend updates the latest commit (and optionally stages all worktree changes) with hooks and signing disabled.
+func Amend(ctx context.Context, repo Repository, message string, stageAll bool) (Status, error) {
+	return commitLocked(ctx, repo, message, stageAll, true)
+}
+
+func commitLocked(ctx context.Context, repo Repository, message string, stageAll, amend bool) (Status, error) {
 	var status Status
 	err := withRepositoryLock(repo.Root, func() error {
 		var err error
-		status, err = commit(ctx, repo, message, stageAll)
+		status, err = commit(ctx, repo, message, stageAll, amend)
 		return err
 	})
 	return status, err
 }
 
-func commit(ctx context.Context, repo Repository, message string, stageAll bool) (Status, error) {
+// UndoLastCommit resets HEAD~1 softly so the latest commit's changes return to the staged index.
+func UndoLastCommit(ctx context.Context, repo Repository) (Status, error) {
+	var status Status
+	err := withRepositoryLock(repo.Root, func() error {
+		var err error
+		status, err = undoLastCommit(ctx, repo)
+		return err
+	})
+	return status, err
+}
+
+func undoLastCommit(ctx context.Context, repo Repository) (Status, error) {
+	status, err := ReadStatus(ctx, repo)
+	if err != nil {
+		return Status{}, err
+	}
+	if status.Conflicted > 0 {
+		return Status{}, newError(CodeConflicts, "Resolve Git conflicts before undoing commit", nil)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	parent := run(commandCtx, repo.Root, metadataLimitBytes, "rev-parse", "--verify", "HEAD~1")
+	if parent.err != nil {
+		return Status{}, newError(CodeCommitFailed, "Cannot undo the initial commit", nil)
+	}
+	result := run(commandCtx, repo.Root, metadataLimitBytes,
+		"-c", "core.hooksPath="+os.DevNull,
+		"-c", "gc.auto=0",
+		"reset", "--soft", "HEAD~1",
+	)
+	if result.err != nil {
+		return Status{}, commandError(commandCtx, CodeCommitFailed, result)
+	}
+	return ReadStatus(ctx, repo)
+}
+
+func commit(ctx context.Context, repo Repository, message string, stageAll, amend bool) (Status, error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return Status{}, newError(CodeCommitMessageRequired, "Commit message is required", nil)
@@ -193,7 +238,14 @@ func commit(ctx context.Context, repo Repository, message string, stageAll bool)
 		if status.Conflicted > 0 {
 			return newError(CodeConflicts, "Resolve Git conflicts before committing", nil)
 		}
-		if stageAll {
+		if amend {
+			headCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+			defer cancel()
+			if head := run(headCtx, repo.Root, metadataLimitBytes, "rev-parse", "--verify", "HEAD"); head.err != nil {
+				return newError(CodeCommitFailed, "No commit to amend", nil)
+			}
+		}
+		if stageAll && len(status.Files) > 0 {
 			if err := stageStatusFiles(ctx, repo, status.Files); err != nil {
 				return err
 			}
@@ -202,17 +254,22 @@ func commit(ctx context.Context, repo Repository, message string, stageAll bool)
 				return err
 			}
 		}
-		if status.Staged == 0 {
+		if !amend && status.Staged == 0 {
 			return newError(CodeNoStagedChanges, "There are no staged changes to commit", nil)
 		}
 		commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 		defer cancel()
-		result := run(commandCtx, repo.Root, metadataLimitBytes,
-			"-c", "core.hooksPath="+os.DevNull,
+		args := []string{
+			"-c", "core.hooksPath=" + os.DevNull,
 			"-c", "commit.gpgSign=false",
 			"-c", "gc.auto=0",
-			"commit", "--no-verify", "--no-gpg-sign", "--cleanup=verbatim", "-m", message,
-		)
+			"commit", "--no-verify", "--no-gpg-sign", "--cleanup=verbatim",
+		}
+		if amend {
+			args = append(args, "--amend")
+		}
+		args = append(args, "-m", message)
+		result := run(commandCtx, repo.Root, metadataLimitBytes, args...)
 		if result.err != nil {
 			return commandError(commandCtx, CodeCommitFailed, result)
 		}

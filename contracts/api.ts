@@ -319,7 +319,53 @@ export const projectGitCommitRequest = projectGitRootRequest.extend({
   expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   message: z.string().trim().min(1).max(16 * 1024),
   stageAll: z.boolean().default(false),
+  amend: z.boolean().optional(),
 });
+
+export const projectGitUndoCommitRequest = projectGitRootRequest.extend({
+  clientRequestID: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/).optional(),
+  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+});
+
+export const projectGitCommitLogEntry = z.object({
+  hash: z.string(),
+  shortHash: z.string(),
+  subject: z.string(),
+  author: z.string(),
+  authoredAt: z.string(),
+  unpushed: z.boolean(),
+});
+export type ProjectGitCommitLogEntry = z.infer<typeof projectGitCommitLogEntry>;
+
+export const projectGitCommitLog = z.object({
+  rootID: z.string(),
+  commits: z.array(projectGitCommitLogEntry),
+});
+export type ProjectGitCommitLog = z.infer<typeof projectGitCommitLog>;
+
+export const projectGitCommitDiffFile = z.object({
+  path: z.string(),
+  originalPath: z.string().optional(),
+  kind: z.enum(["added", "modified", "deleted", "renamed"]).optional(),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  binary: z.boolean().optional(),
+});
+
+export const projectGitCommitDiff = z.object({
+  rootID: z.string(),
+  hash: z.string(),
+  shortHash: z.string(),
+  subject: z.string(),
+  author: z.string(),
+  authoredAt: z.string(),
+  files: z.array(projectGitCommitDiffFile),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  patch: z.string(),
+  truncated: z.boolean(),
+});
+export type ProjectGitCommitDiff = z.infer<typeof projectGitCommitDiff>;
 
 export const projectGitGenerateCommitMessageRequest = projectGitRootRequest.extend({
   provider: z.string().trim().min(1),

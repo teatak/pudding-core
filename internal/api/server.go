@@ -341,6 +341,10 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/sessions/:id/project/git/unstage").POST(s.unstageProjectGit)
 	app.Route("/sessions/:id/project/git/discard").POST(s.discardProjectGit)
 	app.Route("/sessions/:id/project/git/commit").POST(s.commitProjectGit)
+	app.Route("/sessions/:id/project/git/commit/undo").POST(s.undoProjectGitCommit)
+	app.Route("/sessions/:id/project/git/commit/diff").GET(s.getProjectGitCommitDiff)
+	app.Route("/sessions/:id/project/git/commit/file-diff").GET(s.getProjectGitCommitFileDiff)
+	app.Route("/sessions/:id/project/git/log").GET(s.getProjectGitLog)
 	// A distinct route keeps older daemons from silently ignoring model selection.
 	app.Route("/sessions/:id/project/git/commit/draft").POST(s.generateProjectGitCommitMessage)
 	app.Route("/sessions/:id/project/git/commit/generate").POST(s.generateProjectGitCommitMessage)
