@@ -8,7 +8,9 @@ import (
 
 	"github.com/teatak/pudding-core/internal/audio/driver/portaudio"
 	"github.com/teatak/pudding-core/internal/config"
+	"github.com/teatak/pudding-core/internal/audio/voice"
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
+	"github.com/teatak/pudding-core/internal/engine"
 )
 
 func TestNativeVoiceWiringKeepsCaptureAndInstaller(t *testing.T) {
@@ -25,5 +27,12 @@ func TestNativeVoiceWiringKeepsCaptureAndInstaller(t *testing.T) {
 	t.Cleanup(func() { _ = service.Close() })
 	if status := installer.Status(context.Background(), cfg); status.State == "unsupported" {
 		t.Fatal("native voice marked unsupported")
+	}
+}
+
+func TestDesktopVoiceSubmitterPreservesAudioCapability(t *testing.T) {
+	var submitter voice.Submitter = desktopVoiceSubmitter{Engine: &engine.Engine{}}
+	if _, ok := submitter.(voice.AudioInputCapability); !ok {
+		t.Fatal("desktopVoiceSubmitter must preserve voice.AudioInputCapability")
 	}
 }

@@ -24,11 +24,23 @@ import (
 	"github.com/teatak/pudding-core/internal/event"
 )
 
+type desktopVoiceSubmitter struct {
+	*engine.Engine
+}
+
+func (s desktopVoiceSubmitter) Submit(ctx context.Context, in engine.SubmitInput) (*engine.SubmitResult, error) {
+	return s.Engine.Submit(engine.WithRequestSource(ctx, "desktop"), in)
+}
+
 func newVoiceRuntime(dir string, cfg *config.Manager, audioCfg config.AudioConfig, eng *engine.Engine, hub *event.Hub) (*voice.Service, *runtimeassets.Installer) {
 	audioDriver := defaultCaptureDriver(audioCfg)
+	var submitter voice.Submitter
+	if eng != nil {
+		submitter = desktopVoiceSubmitter{Engine: eng}
+	}
 	voiceService := voice.NewService(voice.ServiceConfig{
 		Manager:   voice.NewManager(),
-		Submitter: eng,
+		Submitter: submitter,
 		Events:    hub,
 		Driver:    audioDriver,
 		ASR:       defaultASR(dir, audioCfg),

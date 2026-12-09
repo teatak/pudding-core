@@ -111,7 +111,26 @@ func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 		out, readErr = acp.SessionCatalog(session, c.Init.Capabilities)
 		return readErr
 	})
+	if err == nil && out.Status != "not_installed" {
+		e.setCachedACPCapabilities(out.Image, out.Audio)
+	}
 	return out, err
+}
+
+func (e *Engine) setCachedACPCapabilities(image, audio bool) {
+	e.localMu.Lock()
+	defer e.localMu.Unlock()
+	e.acpCapabilities = &provider.ModelCapabilities{Image: image, Audio: audio}
+}
+
+func (e *Engine) cachedACPCapabilities() *provider.ModelCapabilities {
+	e.localMu.Lock()
+	defer e.localMu.Unlock()
+	if e.acpCapabilities == nil {
+		return nil
+	}
+	caps := *e.acpCapabilities
+	return &caps
 }
 
 type localAgentRuntime struct {
@@ -456,6 +475,19 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	return err
 }
 func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state *store.LocalAgentState) ([]acp.Content, error) {
+	attSvc := attachment.NewService(e.attachmentHome)
+	voiceAudioInline := false
+	if state.Audio {
+		for _, part := range parts {
+			if part.Type != store.ContentPartAttachment || part.Origin != attachment.OriginVoiceAudio || !strings.HasPrefix(part.MIME, "audio/") {
+				continue
+			}
+			if _, ok, err := attSvc.Path(sessionID, part.AttachmentKey); err == nil && ok {
+				voiceAudioInline = true
+				break
+			}
+		}
+	}
 	out := make([]acp.Content, 0, len(parts))
 	for _, part := range parts {
 		// The form snapshot is for the transcript. Its accompanying text is
@@ -464,7 +496,9 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state 
 			continue
 		}
 		if part.Type == store.ContentPartText {
-			out = append(out, acp.Content{Type: "text", Text: part.Text})
+			if !voiceAudioInline {
+				out = append(out, acp.Content{Type: "text", Text: part.Text})
+			}
 			continue
 		}
 		if part.Type == store.ContentPartUIContext {
@@ -484,7 +518,13 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state 
 		if part.Type != store.ContentPartAttachment {
 			return nil, fmt.Errorf("unsupported ACP input: %s", part.Type)
 		}
-		path, ok, err := attachment.NewService(e.attachmentHome).Path(sessionID, part.AttachmentKey)
+		if part.Origin == attachment.OriginASRAudio {
+			continue
+		}
+		if part.Origin == attachment.OriginVoiceAudio && (!state.Audio || !strings.HasPrefix(part.MIME, "audio/")) {
+			continue
+		}
+		path, ok, err := attSvc.Path(sessionID, part.AttachmentKey)
 		if err != nil {
 			return nil, err
 		}

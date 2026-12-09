@@ -5402,3 +5402,74 @@ func (f *engineTestBrowser) Dialog(context.Context, string, string, browser.Dial
 func (f *engineTestBrowser) Drag(context.Context, string, string, browser.DragInput) (browser.ActionResult, error) {
 	return browser.ActionResult{}, nil
 }
+
+func TestAudioInputSupportedUsesCachedACPCapabilityForNewSession(t *testing.T) {
+	eng, ms, _, _ := newTestEngine(t)
+	ctx := context.Background()
+	if err := ms.CreateSession(ctx, &store.Session{
+		ID:       "sess_agy_new",
+		Provider: acp.Provider,
+		Model:    "orchestrator-neon",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng.setCachedACPCapabilities(true, true)
+	supported, err := eng.AudioInputSupported(ctx, "sess_agy_new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !supported {
+		t.Fatal("new agy session should use cached ACP audio capability before first turn")
+	}
+}
+
+func TestLocalPromptVoiceAndASRAudioHandling(t *testing.T) {
+	eng, _, _, sessionID := newTestEngine(t)
+	eng.attachmentHome = t.TempDir()
+	attSvc := attachment.NewService(eng.attachmentHome)
+	voiceAtt, err := attSvc.StoreReader(sessionID, "voice.wav", "audio/wav", strings.NewReader("RIFF-voice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asrAtt, err := attSvc.StoreReader(sessionID, "asr.wav", "audio/wav", strings.NewReader("RIFF-asr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Raw voice audio on audio-capable agy: omit duplicate ASR text and send audio inline.
+	voiceParts := []store.ContentPart{
+		{Type: store.ContentPartText, Text: "hello from voice"},
+		{Type: store.ContentPartAttachment, AttachmentKey: voiceAtt.AttachmentKey, Name: voiceAtt.Name, MIME: voiceAtt.MIME, Origin: attachment.OriginVoiceAudio},
+	}
+	blocks, err := eng.localPrompt(sessionID, voiceParts, &store.LocalAgentState{Audio: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 1 || blocks[0].Type != "audio" || blocks[0].MIMEType != "audio/wav" {
+		t.Fatalf("raw voice blocks = %#v, want single audio block without duplicate text", blocks)
+	}
+
+	// 2. Transcribe mode with saved ASR audio: skip OriginASRAudio for both agy (Audio=true) and Codex (Audio=false).
+	asrParts := []store.ContentPart{
+		{Type: store.ContentPartText, Text: "transcribed sentence"},
+		{Type: store.ContentPartAttachment, AttachmentKey: asrAtt.AttachmentKey, Name: asrAtt.Name, MIME: asrAtt.MIME, Origin: attachment.OriginASRAudio},
+	}
+	for _, audioCap := range []bool{true, false} {
+		got, err := eng.localPrompt(sessionID, asrParts, &store.LocalAgentState{Audio: audioCap})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Type != "text" || got[0].Text != "transcribed sentence" {
+			t.Fatalf("asr blocks (audioCap=%v) = %#v, want only text without OriginASRAudio", audioCap, got)
+		}
+	}
+
+	// 3. OriginVoiceAudio on non-audio agent: keep transcript text and skip audio attachment instead of emitting export hint.
+	fallback, err := eng.localPrompt(sessionID, voiceParts, &store.LocalAgentState{Audio: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fallback) != 1 || fallback[0].Type != "text" || fallback[0].Text != "hello from voice" {
+		t.Fatalf("non-audio voice fallback = %#v, want only text", fallback)
+	}
+}
