@@ -453,8 +453,11 @@ func stageStatusFiles(ctx context.Context, repo Repository, files []StatusFile) 
 		if file.Kind == "conflicted" {
 			return newError(CodeConflicts, "Resolve Git conflicts before committing", nil)
 		}
+		if file.WorktreeStatus == "." {
+			continue
+		}
 		rawPaths = append(rawPaths, file.Path)
-		if file.OriginalPath != "" {
+		if file.WorktreeStatus == "R" && file.OriginalPath != "" {
 			rawPaths = append(rawPaths, file.OriginalPath)
 		}
 	}

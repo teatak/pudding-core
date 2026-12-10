@@ -114,10 +114,11 @@ func TestResolveAndFinishMerge(t *testing.T) {
 		strategy   string
 		deletedBy  string
 		wantStaged int
+		stageAll   bool
 	}{
 		{name: "keep current contents", strategy: "ours"},
 		{name: "keep current deletion", strategy: "ours", deletedBy: "ours"},
-		{name: "accept incoming deletion and contents", strategy: "theirs", deletedBy: "theirs", wantStaged: 2},
+		{name: "accept incoming deletion and commit all", strategy: "theirs", deletedBy: "theirs", wantStaged: 2, stageAll: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -169,8 +170,15 @@ func TestResolveAndFinishMerge(t *testing.T) {
 			if err != nil || !resolved.Merging || resolved.Conflicted != 0 || resolved.Staged != test.wantStaged {
 				t.Fatalf("unexpected resolved status: %+v, %v", resolved, err)
 			}
+			if test.stageAll {
+				writeFile(t, root, "merge notes.txt", "notes from resolving the merge\n")
+				resolved, err = ReadStatus(ctx, repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 
-			finished, err := CommitOnce(ctx, repo, "finish merge", false, MutationRequest{
+			finished, err := CommitOnce(ctx, repo, "finish merge", test.stageAll, MutationRequest{
 				ID: "finish-merge", Scope: "test", ExpectedRevision: resolved.Revision,
 			})
 			if err != nil || finished.Merging || len(finished.Files) != 0 {
@@ -181,6 +189,11 @@ func TestResolveAndFinishMerge(t *testing.T) {
 			}
 			if content := git(t, root, "show", "HEAD:edited.txt"); content != test.strategy {
 				t.Fatalf("merge kept %q, want %q", content, test.strategy)
+			}
+			if test.stageAll {
+				if content := git(t, root, "show", "HEAD:merge notes.txt"); content != "notes from resolving the merge" {
+					t.Fatalf("commit all kept %q, want the merge notes", content)
+				}
 			}
 			if test.deletedBy == "" {
 				if content := git(t, root, "show", "HEAD:another file.txt"); content != "our contents" {
