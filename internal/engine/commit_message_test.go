@@ -175,3 +175,25 @@ func TestTemporaryAgyConversationCleanup(t *testing.T) {
 		t.Fatal("accepted an ID prefix")
 	}
 }
+
+func TestIsAntigravityWarningText(t *testing.T) {
+	warnings := []string{
+		"⚠ Your AI credits balance is too low to continue.",
+		"⚠️ Verification Required: please verify your account",
+		"⚠ agent executor error: generating and executing: A response attempt was discarded due to an unspecified provider stop reason Output retries exhausted after 3 attempts",
+	}
+	for _, text := range warnings {
+		if !isAntigravityWarningText(text) {
+			t.Errorf("isAntigravityWarningText(%q) = false, want true", text)
+		}
+	}
+	normal := []string{
+		"fix(git): handle Antigravity credits warning",
+		"⚠ feat: custom commit prefix",
+	}
+	for _, text := range normal {
+		if isAntigravityWarningText(text) {
+			t.Errorf("isAntigravityWarningText(%q) = true, want false", text)
+		}
+	}
+}

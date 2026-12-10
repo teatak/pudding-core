@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -90,9 +91,25 @@ func (e *Engine) agyCommitMessage(ctx context.Context, cwd, model, prompt string
 			return fmt.Errorf("Antigravity stopped: %s", result.StopReason)
 		}
 		message = text.String()
+		if isAntigravityWarningText(message) {
+			return errors.New(strings.TrimSpace(message))
+		}
 		return nil
 	})
 	return message, err
+}
+
+var (
+	antigravityOutputRetriesPattern = regexp.MustCompile(`^⚠\x{fe0f}?\s*agent executor error:\s*generating and executing:\s*A response attempt was discarded due to an unspecified provider stop reason\s+Output retries exhausted after \d+ attempts?$`)
+	antigravityVerificationPattern  = regexp.MustCompile(`(?is)^⚠\x{fe0f}?\s*Verification Required(?:$|(?:[:：\-—]|\r?\n)[\s\S]*)$`)
+	antigravityCreditsLowPattern    = regexp.MustCompile(`(?is)^⚠\x{fe0f}?\s*Your AI credits balance is too low to continue\.?(?:$|(?:[:：\-—]|\r?\n)[\s\S]*)$`)
+)
+
+func isAntigravityWarningText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return antigravityOutputRetriesPattern.MatchString(trimmed) ||
+		antigravityVerificationPattern.MatchString(trimmed) ||
+		antigravityCreditsLowPattern.MatchString(trimmed)
 }
 
 func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, prompt string) (string, error) {
