@@ -254,7 +254,7 @@ func commit(ctx context.Context, repo Repository, message string, stageAll, amen
 				return err
 			}
 		}
-		if !amend && status.Staged == 0 {
+		if !amend && !status.Merging && status.Staged == 0 {
 			return newError(CodeNoStagedChanges, "There are no staged changes to commit", nil)
 		}
 		commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)

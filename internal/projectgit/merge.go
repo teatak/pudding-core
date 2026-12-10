@@ -106,30 +106,50 @@ func ResolveConflicts(ctx context.Context, repo Repository, rawPaths []string, s
 		if err != nil {
 			return err
 		}
-		conflicted := make(map[string]bool, before.Conflicted)
-		for _, f := range before.Files {
-			if f.Kind == "conflicted" {
-				conflicted[f.Path] = true
+		conflicted := make(map[string]StatusFile, before.Conflicted)
+		for _, file := range before.Files {
+			if file.Kind == "conflicted" {
+				conflicted[file.Path] = file
 			}
 		}
-		for _, p := range paths {
-			if !conflicted[p] {
-				return newError(CodeConflictResolveFailed, "File is not conflicted: "+p, nil)
+		var keepPaths, removePaths []string
+		for _, path := range paths {
+			file, ok := conflicted[path]
+			if !ok {
+				return newError(CodeConflictResolveFailed, "File is not conflicted: "+path, nil)
+			}
+			// An unmerged path can lack the selected side when it was deleted
+			// on that side or only added on the other side.
+			conflict := file.IndexStatus + file.WorktreeStatus
+			switch {
+			case conflict == "DD",
+				strategy == "ours" && (conflict == "DU" || conflict == "UA"),
+				strategy == "theirs" && (conflict == "UD" || conflict == "AU"):
+				removePaths = append(removePaths, path)
+			default:
+				keepPaths = append(keepPaths, path)
 			}
 		}
 		commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 		defer cancel()
-		checkoutArgs := []string{"--literal-pathspecs", "checkout", "--" + strategy, "--"}
-		checkoutArgs = append(checkoutArgs, paths...)
-		res := runWithoutExternalFilters(commandCtx, repo.Root, metadataLimitBytes, checkoutArgs...)
-		if res.err != nil {
-			return commandError(commandCtx, CodeConflictResolveFailed, res)
+		if len(keepPaths) > 0 {
+			checkoutArgs := append([]string{"--literal-pathspecs", "checkout", "--" + strategy, "--"}, keepPaths...)
+			result := runWithoutExternalFilters(commandCtx, repo.Root, metadataLimitBytes, checkoutArgs...)
+			if result.err != nil {
+				return commandError(commandCtx, CodeConflictResolveFailed, result)
+			}
+			addArgs := append([]string{"--literal-pathspecs", "add", "--"}, keepPaths...)
+			result = runWithoutExternalFilters(commandCtx, repo.Root, metadataLimitBytes, addArgs...)
+			if result.err != nil {
+				return commandError(commandCtx, CodeConflictResolveFailed, result)
+			}
 		}
-		addArgs := []string{"--literal-pathspecs", "add", "--"}
-		addArgs = append(addArgs, paths...)
-		res = runWithoutExternalFilters(commandCtx, repo.Root, metadataLimitBytes, addArgs...)
-		if res.err != nil {
-			return commandError(commandCtx, CodeConflictResolveFailed, res)
+		if len(removePaths) > 0 {
+			rmArgs := append([]string{"--literal-pathspecs", "rm", "--"}, removePaths...)
+			result := run(commandCtx, repo.Root, metadataLimitBytes, rmArgs...)
+			if result.err != nil {
+				return commandError(commandCtx, CodeConflictResolveFailed, result)
+			}
 		}
 		status, err = ReadStatus(ctx, repo)
 		return err

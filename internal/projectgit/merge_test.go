@@ -107,3 +107,96 @@ func TestMergeCleanConflictAndAbort(t *testing.T) {
 		t.Fatalf("expected theirs content, got %q err=%v", string(data), err)
 	}
 }
+
+func TestResolveAndFinishMerge(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		strategy   string
+		deletedBy  string
+		wantStaged int
+	}{
+		{name: "keep current contents", strategy: "ours"},
+		{name: "keep current deletion", strategy: "ours", deletedBy: "ours"},
+		{name: "accept incoming deletion and contents", strategy: "theirs", deletedBy: "theirs", wantStaged: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			root := newRepository(t)
+			repo, err := Discover(ctx, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, root, "edited.txt", "base edit\n")
+			writeFile(t, root, "another file.txt", "base file\n")
+			base, err := Commit(ctx, repo, "base", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			git(t, root, "switch", "-c", "incoming")
+			writeFile(t, root, "edited.txt", "theirs\n")
+			if test.deletedBy == "theirs" {
+				if err := os.Remove(filepath.Join(root, "another file.txt")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeFile(t, root, "another file.txt", "their contents\n")
+			}
+			incoming, err := Commit(ctx, repo, "incoming change", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			git(t, root, "switch", base.Branch)
+			writeFile(t, root, "edited.txt", "ours\n")
+			if test.deletedBy == "ours" {
+				if err := os.Remove(filepath.Join(root, "another file.txt")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeFile(t, root, "another file.txt", "our contents\n")
+			}
+			current, err := Commit(ctx, repo, "current change", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			merged, err := Merge(ctx, repo, "incoming")
+			if err != nil || !merged.Merging || merged.Conflicted != 2 {
+				t.Fatalf("expected two conflicts: %+v, %v", merged, err)
+			}
+			resolved, err := ResolveConflicts(ctx, repo, []string{"edited.txt", "another file.txt"}, test.strategy)
+			if err != nil || !resolved.Merging || resolved.Conflicted != 0 || resolved.Staged != test.wantStaged {
+				t.Fatalf("unexpected resolved status: %+v, %v", resolved, err)
+			}
+
+			finished, err := CommitOnce(ctx, repo, "finish merge", false, MutationRequest{
+				ID: "finish-merge", Scope: "test", ExpectedRevision: resolved.Revision,
+			})
+			if err != nil || finished.Merging || len(finished.Files) != 0 {
+				t.Fatalf("expected clean merge completion: %+v, %v", finished, err)
+			}
+			if parents := git(t, root, "show", "-s", "--format=%P", "HEAD"); parents != current.Head+" "+incoming.Head {
+				t.Fatalf("merge commit parents = %q", parents)
+			}
+			if content := git(t, root, "show", "HEAD:edited.txt"); content != test.strategy {
+				t.Fatalf("merge kept %q, want %q", content, test.strategy)
+			}
+			if test.deletedBy == "" {
+				if content := git(t, root, "show", "HEAD:another file.txt"); content != "our contents" {
+					t.Fatalf("merge kept %q, want our contents", content)
+				}
+			} else {
+				if paths := git(t, root, "ls-tree", "--name-only", "HEAD", "--", "another file.txt"); paths != "" {
+					t.Fatalf("merge kept deleted file %q", paths)
+				}
+				if _, err := os.Lstat(filepath.Join(root, "another file.txt")); !os.IsNotExist(err) {
+					t.Fatalf("deleted file remains in the worktree: %v", err)
+				}
+			}
+			if _, err := Commit(ctx, repo, "ordinary empty commit", false); ErrorCode(err) != CodeNoStagedChanges {
+				t.Fatalf("ordinary empty commit returned %v", err)
+			}
+		})
+	}
+}
