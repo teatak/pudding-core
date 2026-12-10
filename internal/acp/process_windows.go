@@ -10,7 +10,14 @@ import (
 	"time"
 )
 
-func configureProcess(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true} }
+const createNoWindow = 0x08000000
+
+func configureProcess(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
 
 func terminateProcess(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
@@ -20,7 +27,9 @@ func terminateProcess(cmd *exec.Cmd) error {
 	// utility separately from the interrupted RPC, then use the held process.
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	if err := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run(); err == nil {
+	kill := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+	configureProcess(kill)
+	if err := kill.Run(); err == nil {
 		return nil
 	}
 	return cmd.Process.Kill()
