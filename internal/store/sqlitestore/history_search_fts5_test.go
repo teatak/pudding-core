@@ -167,3 +167,47 @@ func TestDeleteSessionRepairsMessagesFTS5(t *testing.T) {
 		t.Fatalf("session should be deleted after fts repair, count=%d", count)
 	}
 }
+
+func TestSearchMessagesFTS5HandlesPunctuatedTokensAndSyntaxFallback(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	createTestSession(t, st, "sess_fts_punct")
+
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{
+		SessionID:       "sess_fts_punct",
+		TurnID:          "turn_release",
+		UserMessageID:   "msg_release_user",
+		ClientMessageID: "client_release",
+		UserText:        "v0.23.1 发布前需要检查 Windows Store 签名和公证，路径在 scripts/notarize.mjs。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{
+		TurnID:         "turn_release",
+		Status:         store.TurnCompleted,
+		AssistantParts: store.TextPart("好的，我会核对 v0.24 计划以及 http://localhost:3000 的调试地址。"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	queries := []string{
+		"v0.23.1 OR v0.24 OR Windows OR Store OR 签名 OR 公证",
+		"scripts/notarize.mjs",
+		"http://localhost:3000",
+		`"v0.23.1`,
+		"v0.23.1 OR",
+	}
+	for _, q := range queries {
+		hits, err := st.SearchMessages(ctx, store.MessageSearchInput{
+			SessionID: "sess_fts_punct",
+			Query:     q,
+			Limit:     15,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q) returned error: %v", q, err)
+		}
+		if len(hits) == 0 {
+			t.Fatalf("SearchMessages(%q) returned 0 hits, want at least 1", q)
+		}
+	}
+}

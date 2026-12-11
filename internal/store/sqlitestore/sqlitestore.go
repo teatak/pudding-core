@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	_ "github.com/mattn/go-sqlite3"
 
@@ -2288,19 +2289,35 @@ func (s *Store) SearchMessages(ctx context.Context, in store.MessageSearchInput)
 		return searchLiteralMessagesTx(ctx, tx, sessionID, query, limit)
 	}
 
-	rows, err := tx.QueryContext(ctx,
-		`SELECT `+messageSelectColumnsAliasM+`
-		FROM messages_fts f
-		JOIN messages m ON m.rowid = f.rowid
-		WHERE f.text MATCH ? AND m.session_id=?
-		ORDER BY rank
-		LIMIT ?`,
-		query, sessionID, limit,
-	)
+	runFTS := func(ftsQuery string) ([]*store.Message, error) {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT `+messageSelectColumnsAliasM+`
+			FROM messages_fts f
+			JOIN messages m ON m.rowid = f.rowid
+			WHERE f.text MATCH ? AND m.session_id=?
+			ORDER BY rank
+			LIMIT ?`,
+			ftsQuery, sessionID, limit,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return collectSearchMessages(rows, nil, nil, limit)
+	}
+
+	hits, err := runFTS(query)
+	if err != nil && isFTS5QuerySyntaxError(err) {
+		if sanitized := sanitizeFTS5Query(query); sanitized != "" && sanitized != query {
+			hits, err = runFTS(sanitized)
+		}
+		if err != nil && isFTS5QuerySyntaxError(err) {
+			return searchLiteralMessagesTx(ctx, tx, sessionID, query, limit)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: search messages: %w", err)
 	}
-	return collectSearchMessages(rows, nil, nil, limit)
+	return hits, nil
 }
 
 func searchLiteralMessagesTx(ctx context.Context, tx *sql.Tx, sessionID, query string, limit int) ([]*store.Message, error) {
@@ -2422,6 +2439,100 @@ func ftsTermsExpression(terms []string, operator string) string {
 		quoted = append(quoted, `"`+strings.ReplaceAll(term, `"`, `""`)+`"`)
 	}
 	return strings.Join(quoted, " "+operator+" ")
+}
+
+func isFTS5QuerySyntaxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "fts5: syntax error") ||
+		strings.Contains(msg, "unterminated string") ||
+		strings.Contains(msg, "no such column:") ||
+		strings.Contains(msg, "unknown special query")
+}
+
+func sanitizeFTS5Query(query string) string {
+	var out strings.Builder
+	runes := []rune(query)
+	n := len(runes)
+	needSpace := false
+
+	writeToken := func(tok string) {
+		if tok == "" {
+			return
+		}
+		if needSpace {
+			out.WriteByte(' ')
+		}
+		out.WriteString(tok)
+		needSpace = true
+	}
+
+	for i := 0; i < n; {
+		r := runes[i]
+		if unicode.IsSpace(r) {
+			i++
+			continue
+		}
+		if r == '(' || r == ')' {
+			writeToken(string(r))
+			i++
+			continue
+		}
+		if r == '"' {
+			start := i
+			i++
+			closed := false
+			for i < n {
+				if runes[i] == '"' {
+					if i+1 < n && runes[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return ""
+			}
+			writeToken(string(runes[start:i]))
+			continue
+		}
+		start := i
+		for i < n && !unicode.IsSpace(runes[i]) && runes[i] != '(' && runes[i] != ')' && runes[i] != '"' {
+			i++
+		}
+		tok := string(runes[start:i])
+		if tok == "AND" || tok == "OR" || tok == "NOT" {
+			writeToken(tok)
+			continue
+		}
+		prefix := ""
+		stem := tok
+		if strings.HasSuffix(stem, "*") && len(stem) > 1 {
+			prefix = "*"
+			stem = strings.TrimSuffix(stem, "*")
+		}
+		if fts5NeedsQuoting(stem) {
+			writeToken(`"` + strings.ReplaceAll(stem, `"`, `""`) + `"` + prefix)
+		} else {
+			writeToken(tok)
+		}
+	}
+	return out.String()
+}
+
+func fts5NeedsQuoting(token string) bool {
+	for _, r := range token {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			return true
+		}
+	}
+	return false
 }
 
 func significantSearchTerms(terms []string) []string {
