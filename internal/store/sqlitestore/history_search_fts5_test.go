@@ -4,6 +4,7 @@ package sqlitestore
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/teatak/pudding-core/internal/store"
@@ -24,11 +25,12 @@ func TestSearchMessagesUsesFTS5AndSessionScope(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{
+	finished, err := st.FinishTurn(ctx, store.FinishTurnInput{
 		TurnID:         "turn_a",
 		Status:         store.TurnCompleted,
 		AssistantParts: store.TextPart("Dashboard 需要先解析 HTML, 再提取指标。"),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{
@@ -49,13 +51,18 @@ func TestSearchMessagesUsesFTS5AndSessionScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) == 0 {
-		t.Fatal("expected hits")
-	}
+	var got []string
 	for _, hit := range hits {
+		got = append(got, hit.ID)
 		if hit.SessionID != "sess_a" {
 			t.Fatalf("search leaked another session: %+v", hit)
 		}
+	}
+	want := []string{"msg_a_user", finished.AssistantMessage.ID}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("matched message IDs %v, want user and assistant messages %v", got, want)
 	}
 
 	literalHits, err := st.SearchMessages(ctx, store.MessageSearchInput{
@@ -171,43 +178,89 @@ func TestDeleteSessionRepairsMessagesFTS5(t *testing.T) {
 func TestSearchMessagesFTS5HandlesPunctuatedTokensAndSyntaxFallback(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
-	createTestSession(t, st, "sess_fts_punct")
-
-	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{
-		SessionID:       "sess_fts_punct",
-		TurnID:          "turn_release",
-		UserMessageID:   "msg_release_user",
-		ClientMessageID: "client_release",
-		UserText:        "v0.23.1 发布前需要检查 Windows Store 签名和公证，路径在 scripts/notarize.mjs。",
-	}); err != nil {
-		t.Fatal(err)
+	const session = "sess_fts_punct"
+	createTestSession(t, st, session)
+	createTestSession(t, st, "other")
+	for _, msg := range []struct{ session, id, text string }{
+		{session, "release", "Ship v0.23.1 to the Windows Store using scripts/notarize.mjs."},
+		{session, "next", "v0.24 connects to http://localhost:3000"},
+		{session, "noise", "Choose tea or coffee for 23 people."},
+		{session, "auth", "Open app/(auth)/page.tsx"},
+		{session, "profile", "Open app/(profile)/page.tsx"},
+		{session, "signed", "C# 客户端需要签名和公证"},
+		{session, "unsigned", "C# client only"},
+		{session, "cpp", "C++ client only"},
+		{session, "start", "deploy now"},
+		{session, "near", "rollback deploy now"},
+		{session, "far", "rollback after all the integration checks and then deploy"},
+		{session, "example", "The query example is NEAR(cyan yellow, many)."},
+		{"other", "other-match", "v0.23.1 C# 签名 app/(auth)/page.tsx"},
+	} {
+		turn := "turn_" + msg.id
+		if _, err := st.BeginTurn(ctx, store.BeginTurnInput{
+			SessionID: msg.session, TurnID: turn, UserMessageID: msg.id, ClientMessageID: "client_" + msg.id, UserText: msg.text,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: turn, Status: store.TurnCompleted}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{
-		TurnID:         "turn_release",
-		Status:         store.TurnCompleted,
-		AssistantParts: store.TextPart("好的，我会核对 v0.24 计划以及 http://localhost:3000 的调试地址。"),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	queries := []string{
-		"v0.23.1 OR v0.24 OR Windows OR Store OR 签名 OR 公证",
-		"scripts/notarize.mjs",
-		"http://localhost:3000",
-		`"v0.23.1`,
-		"v0.23.1 OR",
-	}
-	for _, q := range queries {
-		hits, err := st.SearchMessages(ctx, store.MessageSearchInput{
-			SessionID: "sess_fts_punct",
-			Query:     q,
-			Limit:     15,
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"v0.23.1 OR v0.24 OR Windows OR Store OR 签名 OR 公证", []string{"next", "release", "signed"}},
+		{"scripts/notarize.mjs", []string{"release"}},
+		{"http://localhost:3000", []string{"next"}},
+		{"app/(auth)/page.tsx", []string{"auth"}},
+		{"app/(missing)/page.tsx", nil},
+		{`"v0.23.1`, []string{"release"}},
+		{"v0.23.1 OR", []string{"release"}},
+		{"^deploy OR v0.23.1", []string{"release", "start"}},
+		{"^ deploy OR 签名", []string{"signed", "start"}},
+		{"text:rollback OR v0.23.1", []string{"far", "near", "release"}},
+		{"NEAR(rollback deploy, 5) OR v0.23.1", []string{"near", "release"}},
+		{"NEAR (rollback deploy, 5) OR 签名", []string{"near", "signed"}},
+		{"depl + ploy OR 签名", []string{"far", "near", "signed", "start"}},
+		{"C#", []string{"signed", "unsigned"}},
+		{`"C#"`, []string{"signed", "unsigned"}},
+		{"签名", []string{"signed"}},
+		{"v0.23.1 OR 签名", []string{"release", "signed"}},
+		{"C# AND 签名", []string{"signed"}},
+		{"C# NOT 签名", []string{"unsigned"}},
+		{"text : (签名 OR 公证)", []string{"signed"}},
+		{"(签名 OR C++) AND client", []string{"cpp"}},
+		{"NEAR(rollback deploy, many)", nil},
+		{"NEAR(cyan yellow, many) OR 签名", []string{"example", "signed"}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			hits, err := st.SearchMessages(ctx, store.MessageSearchInput{SessionID: session, Query: tc.query})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, hit := range hits {
+				got = append(got, hit.ID)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("matched message IDs %v, want %v", got, tc.want)
+			}
 		})
-		if err != nil {
-			t.Fatalf("SearchMessages(%q) returned error: %v", q, err)
-		}
-		if len(hits) == 0 {
-			t.Fatalf("SearchMessages(%q) returned 0 hits, want at least 1", q)
-		}
 	}
+	t.Run("mixed search preserves indexed relevance before applying the limit", func(t *testing.T) {
+		for _, query := range []string{"rollback", "rollback OR 签字"} {
+			hits, err := st.SearchMessages(ctx, store.MessageSearchInput{SessionID: session, Query: query, Limit: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hits) != 1 {
+				t.Fatalf("search %q returned %d hits, want 1", query, len(hits))
+			}
+			if hits[0].ID != "near" {
+				t.Fatalf("search %q returned %q, want the highest-ranked message %q", query, hits[0].ID, "near")
+			}
+		}
+	})
 }

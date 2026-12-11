@@ -406,7 +406,7 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 		{
 			Name:        HistorySearch,
 			Description: "Full-text search canonical messages in one session. Hits include message and turn IDs for history lookup. Defaults to the current session; pass session_id only when the user clearly refers to another session. Use when the answer is not in context or was compacted away.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"SQLite FTS5 query. Use keywords, quoted phrases, or prefix terms such as chan*. For Chinese, prefer at least three characters."},"session_id":{"type":"string","description":"Optional session id. Defaults to the current session; empty never means all sessions."},"limit":{"type":"integer","description":"Maximum hits, default 10 and hard cap 30."}},"required":["query"],"additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search message text using keywords, quoted phrases, prefix terms such as chan*, or FTS5 operators. Short terms such as C# or 签名 match literally."},"session_id":{"type":"string","description":"Optional session id. Defaults to the current session; empty never means all sessions."},"limit":{"type":"integer","description":"Maximum hits, default 10 and hard cap 30."}},"required":["query"],"additionalProperties":false}`),
 			Capability:  store.ModeChat,
 		},
 		{
