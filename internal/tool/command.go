@@ -57,6 +57,13 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 		}
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
+	var query []string
+	if call.CommandSandbox == CommandSandboxHostQuery {
+		query = hostProcessQuery(args)
+		if query == nil || call.CommandGrant != nil {
+			return toolJSONError(out, "approval_context_changed", "Host query is no longer eligible")
+		}
+	}
 	if args.Background {
 		return r.commandStart(ctx, call, args)
 	}
@@ -85,7 +92,11 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 	if err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
-	if call.CommandGrant != nil {
+	if query != nil {
+		executable, commandArgs, shell = "/bin/ps", query, "direct"
+		env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
+		call.CommandSandbox = CommandSandboxBypass
+	} else if call.CommandGrant != nil {
 		executable, commandArgs, env, err = call.CommandGrant.invocation(call)
 		if err != nil {
 			return toolJSONError(out, "approval_context_changed", err.Error())

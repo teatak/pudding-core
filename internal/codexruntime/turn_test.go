@@ -148,6 +148,23 @@ func TestThreadEnablesHostDiscoveryAndExecution(t *testing.T) {
 	}
 }
 
+func TestHostedThreadRequiresConfirmedPolicy(t *testing.T) {
+	for _, result := range []string{
+		`{"thread":{"id":"A"}}`,
+		`{"thread":{"id":"A"},"sandbox":{"type":"workspaceWrite","networkAccess":false},"approvalPolicy":"never"}`,
+		`{"thread":{"id":"A"},"sandbox":{"type":"readOnly","networkAccess":true},"approvalPolicy":"never"}`,
+		`{"thread":{"id":"A"},"sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"on-request"}`,
+	} {
+		for _, ephemeral := range []bool{false, true} {
+			c := Client{in: &rpcOutput{}, messages: make(chan message, 1)}
+			c.messages <- message{ID: json.RawMessage("1"), Result: json.RawMessage(result)}
+			if id, err := c.HostedThread(t.Context(), "", t.TempDir(), "model", "http://127.0.0.1/local-agent-mcp", ephemeral); err == nil || id != "" {
+				t.Fatalf("accepted orchestration policy %s", result)
+			}
+		}
+	}
+}
+
 func TestThreadApprovalModes(t *testing.T) {
 	for _, policy := range []struct {
 		mode              store.ApprovalMode

@@ -13,7 +13,7 @@
 | `input.queued` / `input.updated` | ✓ | ✓ | `clientMessageID`, `text?`, `status`;纯附件输入省略空 `text` |
 | `input.steered` | ✓ | ✓ | `turnID`, `clientMessageID`, `userMessageID`, `text?`;在安全采样边界应用引导后发布，后续输出位于该引导之后 |
 | `turn.delta` | — | — | `part(text/thought)`, `delta` |
-| `turn.tool` | — | — | `callID`, `name`, `phase`, `argsDelta?`, `stream?`, `content?`, `ok?`, `summaryKind?`, `summaryCount?`, `attachments?`;`phase=output` 的 stdout/stderr 只进前端 overlay,最终以 message.parts 兜底 |
+| `turn.tool` | — | — | `callID`, `name`, `phase`, `argsDelta?`, `stream?`, `content?`, `ok?`, `summaryKind?`, `summaryCount?`, `attachments?`, `approval?`。`phase=output` 的 stdout/stderr 只进前端 overlay,最终以 message.parts 兜底 |
 | `turn.completed` | ✓ | ✓ | `assistantMessageID` |
 | `turn.compaction` | — | — | `turnID`, `phase(started/finished)`，覆盖当前轮的整次自动压缩，含全部摘要分批；压缩期间订阅可收到当前状态 |
 | `turn.compacted` | ✓ | ✓ | `assistantMessageID`；摘要属于当前 turn，保持 running，刷新 canonical turn |
@@ -44,7 +44,8 @@ SSE 帧格式:lifecycle 事件带 `id: <seq>`;`event: <kind>`;`data: <Event JSON
 | Project | `store.Project` | `project` | id, name, rootDirs, createdAt, updatedAt |
 | ConversationTurn | `store.ConversationTurn` | `conversationTurn` | id, sessionID, clientMessageID, retryOfTurnID?, status, provider?, model?, mode?, error?, createdAt, updatedAt, messages[], fileChanges[] |
 | TurnFileChange | `store.TurnFileChange` | `turnFileChange` | id, sessionID, turnID, rootPath, kind(added/modified/deleted/renamed), originalPath?, path, additions, deletions, binary, tooLarge, oldSize, newSize, oldContent?, newContent? |
-| ContentPart | `store.ContentPart` | `contentPart` | type(text/thought/tool_use/tool_result), text?, id?, name?, args?, ok?, content?, summaryKind?, summaryCount?, attachments?(tool_result user-display artifacts) |
+| ContentPart | `store.ContentPart` | `contentPart` | type(text/thought/tool_use/tool_result), text?, id?, name?, args?, ok?, content?, summaryKind?, summaryCount?, attachments?(tool_result user-display artifacts), approval?(tool_result) |
+| ToolApproval | `event.ToolApproval` | `toolApproval` | source(user/model), status(approved/denied/cancelled), review?(model, decision, durationMs, inputTokens?, outputTokens?, cost?) |
 | Message | `store.Message` | `message` | id, sessionID, turnID, role, kind?, text, parts[], turnIndex?, clientMessageID?, interrupted?, createdAt |
 | QueuedInput | `store.QueuedInput` | `queuedInput` | sessionID, clientMessageID, text, status, provider?, model?, mode?, modelConfig?, turnID?, createdAt, updatedAt |
 | ProviderProfile(设置视图) | `api.providerProfileView` | `providerProfile` | id, displayName, protocol, baseURL, apiKey?, apiKeySet, models |
@@ -132,6 +133,8 @@ messages（包括工具结果、已交付的提问回答和中断输出）继续
 | `builtin_plugin_save` | `code` | `{operation:create|update,plugin_id,version,files[]}` | 完整文本包经隔离校验后替换已安装插件；失败保留旧版本；不接受凭据 |
 | `builtin_command_run` | `code` | `{scope:"project", command:string, cwd?, env?, timeout_ms?, background?, tty?}` | 前台返回 `{ok, command, shell, cwd, exitCode, stdout, stderr, ...}`;`background:true` 返回 `{ok, processID, status, running, command, tty, ...}` |
 | `builtin_command_session` | `code` | `{action:"poll"|"write"|"stop", process_id, offset?, max_bytes?, tail_bytes?, wait_ms?, data?}` | poll 返回有界输出与 offset;write 返回 `bytesWritten`;stop 返回终态 |
+| `builtin_browser_observe` | `browser` 插件 | `{tabID?,windowID?,frameID?,include?,query?,tableIndex?,textMode?,textOffset?,maxTextChars?,offset?,maxElements?,optionOffset?}` | 默认读正文和控件，可指定 `text`、`controls` 或 `table`。关键词先匹配再分页，表格按数据行续读 |
+| `builtin_browser_screenshot` | `browser` 插件 | `{tabID?,windowID?,clip?:{x,y,width,height}}` | 默认截取当前视口，局部截图使用视口 CSS 像素，按实际 `captureBounds` 换算点击位置 |
 | `builtin_browser_select` | `browser` 插件 | `{tabID?,selector,label?\|value?}`；label/value 必须且只能选一个，允许空选项值 | 原生单选下拉按精确标签/值选择，返回读回的值；歧义、禁用和不支持的控件明确报错 |
 | `builtin_set_turn_topic` | `chat` | `{title}` | 当前轮主题打点；后续未设置新主题的轮次继承；当前主题上下文含 `startMessageID` 和 `startedAt` 供历史查询 |
 | `builtin_git_status` | `code` | `{scope:"project", cwd?}` | `{ok, cwd, repoRoot, head, branch, upstream, detached, ahead, behind, clean, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
@@ -156,11 +159,11 @@ executable。cwd 必须位于当前 Project/turn grant 授权目录中;前台默
 `builtin_browser_type` 的 `commit:true` 触发 change/blur，空文本配合 `clear:true`
 可清空输入。输入和下拉选择均读回确认；`delivered:true,effect:"unverified"` 只说明
 操作交付，不代表业务成功。完整浏览器契约见 [contracts/README.md](../contracts/README.md)。
-命令审批由 Project 的 `ask | auto | full` 决定。`auto` 用 shell AST 拆分静态命令段并
-逐段应用负面风险规则:未知命令名不会仅因未知而审批;删除、Git 外部写入、发布、凭证、
-显式网络工具、提权/系统操作、越界路径、wrapper 和动态 shell 结构仍请求
-审批。常规 Git `clone/fetch/pull` 与依赖下载自动允许。安全的自定义环境和后台命令沿用
-同一套风险判断,不额外强制审批。
+会话的 `ask | auto | full` 决定命令审批方式。`auto` 先执行原有静态规则和已有授权检查。
+只有仍待确认的[工具调用](code-cli-sandbox-design.md#5-审批规则)才交给当前模型审核。目录和 Computer Use 的 App 授权仍需人工确认。
+转交人工时，`approval.requested.payload.modelReview` 携带模型意见。最终决定记录在同一
+`callID` 的 `turn.tool.approval` 与 `tool_result.approval`，不拼入给模型的工具输出。
+`review.cost` 仅记录服务商返回的金额，未提供时省略。审批记录不作为后续授权依据。
 
 macOS desktop daemon 启动时通过用户交互式登录 shell 捕获一次开发环境快照,仅保留
 `PATH`、工具链目录、证书和 SSH Agent socket 等受控白名单变量;捕获失败或超时则

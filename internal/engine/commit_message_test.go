@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -83,6 +84,45 @@ func TestGenerateCommitMessageWithMock(t *testing.T) {
 	want := "feat(project): support commit generation"
 	if got != want {
 		t.Fatalf("GenerateCommitMessage = %q, want %q", got, want)
+	}
+}
+
+func TestIsolatedLocalToolReviews(t *testing.T) {
+	ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 30*time.Second)
+	defer cancel()
+	eng, db, setAccount := newCodexFixtureEngine(t)
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	model := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
+	var usage provider.UsageInfo
+	text, err := eng.localReview(ctx, model, toolReviewInstruction, &usage)
+	if err != nil || text != "ALLOW" || usage.InputUncachedTokens != 10 || usage.InputCachedTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 3 || usage.Cost != nil {
+		t.Fatalf("agy review: %q %+v %v", text, usage, err)
+	}
+	if _, err := eng.localReview(ctx, model, toolReviewInstruction+"\ntry-tool", &usage); err == nil {
+		t.Fatal("accepted a tool call during agy review")
+	}
+	if pending, err := db.ListAgyCleanup(ctx, time.Now()); err != nil || len(pending) != 2 {
+		t.Fatalf("temporary reviews left behind: %v %v", pending, err)
+	}
+	model = &resolvedModel{providerName: codexaccount.Provider, model: "fixture-model", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop", AccountID: "original"}}}
+	text, err = eng.localReview(ctx, model, toolReviewInstruction, &usage)
+	if err != nil || text != "ASK" || usage.InputUncachedTokens != 12 || usage.InputCachedTokens != 4 || usage.CacheCreationTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 1 || usage.Cost != nil {
+		t.Fatalf("codex review: %q %+v %v", text, usage, err)
+	}
+	external := eng.externalToolReviewer(ctx, &store.Session{Provider: codexaccount.Provider, Model: "fixture-model"})
+	if external == nil || external.localAccountID != "original" {
+		t.Fatalf("missing external review account: %+v", external)
+	}
+	mcpCtx := context.WithValue(context.Background(), externalReviewerKey{}, external)
+	if _, err := eng.localReview(mcpCtx, &resolvedModel{providerName: acp.Provider, model: "flash"}, toolReviewInstruction, &usage); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("review accepted an unrelated local model: %v", err)
+	}
+	setAccount("other")
+	if _, err := eng.localReview(mcpCtx, external, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
+		t.Fatalf("external review after account change: %v", err)
+	}
+	if _, err := eng.localReview(ctx, model, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
+		t.Fatalf("review after account change: %v", err)
 	}
 }
 

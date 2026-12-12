@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/teatak/pudding-core/internal/engine/testdata/host"
 )
 
 func main() {
@@ -59,10 +61,12 @@ func main() {
 		return []any{
 			map[string]any{"id": "model", "type": "select", "currentValue": model, "options": []map[string]string{{"value": "flash", "name": "Flash"}, {"value": "pro", "name": "Pro"}}},
 			map[string]any{"id": "thought_level", "type": "select", "currentValue": effort, "options": levels},
-			map[string]any{"id": "mode", "type": "select", "currentValue": mode, "options": []map[string]string{{"value": "default"}, {"value": "auto"}}},
+			map[string]any{"id": "mode", "type": "select", "currentValue": mode, "options": []map[string]string{{"value": "default"}, {"value": "auto"}, {"value": "plan"}}},
 		}
 	}
 	var collaboration fixtureCollaboration
+	var planningSession string
+	var failReview bool
 	var pending any
 	var formSupported bool
 	failedToolOnCancel := false
@@ -179,6 +183,93 @@ func main() {
 			text := ""
 			for _, part := range p.Prompt {
 				text += part.Text
+			}
+			if strings.HasPrefix(text, "Review a single proposed operation") {
+				if collaboration.url != "" || model != "flash" {
+					os.Exit(17)
+				}
+				if strings.HasSuffix(text, "try-tool") {
+					notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "forbidden", "name": "run_command", "status": "pending"})
+				}
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ALLOW"}})
+				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 12, "cachedReadTokens": 2, "outputTokens": 4, "thoughtTokens": 3, "totalTokens": 16}})
+				continue
+			}
+			if strings.Contains(text, "Implementation plan from the planner") {
+				if mode != "default" || effort != "low" || model != "flash" || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
+					os.Exit(16)
+				}
+				receipt, err := host.Execute(collaboration.url, collaboration.token, text)
+				if err != nil {
+					panic(err)
+				}
+				// An ACP tool can complete after the final answer has streamed.
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "late-read", "name": "read_file", "status": "in_progress", "rawInput": map[string]string{"path": "notes.txt"}})
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": receipt}})
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "late-read", "status": "completed", "rawOutput": "verified"})
+				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 10, "cachedReadTokens": 3, "outputTokens": 7, "thoughtTokens": 5, "totalTokens": 17}})
+				continue
+			}
+			if strings.Contains(text, "Pudding execution receipt.") && mode == "plan" {
+				if err := host.CheckReadOnly(collaboration.url, collaboration.token); err != nil {
+					panic(err)
+				}
+				if failReview {
+					failReview = false
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "lost review"}})
+					continue
+				}
+				answer := "review failed"
+				if sessionID == planningSession && !strings.Contains(text, "private executor text") {
+					switch {
+					case strings.Contains(text, `"status":"completed"`) && strings.Contains(text, "fixture verified"):
+						answer = "reviewed verified result"
+					case strings.Contains(text, "Only inspect now"):
+						answer = "reviewed new instructions"
+					case strings.Contains(text, `"status":"blocked"`):
+						answer = "reviewed blocker"
+					case strings.Contains(text, "codex_account_changed"):
+						answer = "account changed"
+					}
+				}
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": answer}})
+				reply(m.ID, map[string]any{"stopReason": "end_turn"})
+				continue
+			}
+			if strings.Contains(text, "handoff fixture ") {
+				if strings.Contains(text, "Original request for this retry") {
+					if !strings.Contains(text, "fixture verified") || strings.Contains(text, "private executor text") {
+						_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "incorrect retry context"}})
+						continue
+					}
+					notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "reviewed saved receipt"}})
+					reply(m.ID, map[string]any{"stopReason": "end_turn"})
+					continue
+				}
+				failReview = strings.Contains(text, "handoff fixture retry")
+				planningSession = sessionID
+				if mode != "default" || !strings.Contains(text, "builtin_exit_plan_mode") || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
+					os.Exit(9)
+				}
+				if strings.Contains(text, "handoff fixture direct") {
+					if err := host.Direct(collaboration.url, collaboration.token); err != nil {
+						panic(err)
+					}
+					notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "direct verified result"}})
+					reply(m.ID, map[string]any{"stopReason": "end_turn"})
+					continue
+				}
+				if err := host.SubmitPlan(collaboration.url, collaboration.token); err != nil {
+					panic(err)
+				}
+				if strings.HasSuffix(text, "unfinished") {
+					notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "late", "name": "run_command", "status": "in_progress"})
+				}
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "irrelevant acknowledgement"}})
+				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{
+					"inputTokens": 10, "cachedReadTokens": 3, "outputTokens": 7, "thoughtTokens": 5, "totalTokens": 17,
+				}})
+				continue
 			}
 			if strings.HasSuffix(text, "ask-panel") {
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "panel", "name": "ask_question", "status": "pending", "rawInput": map[string]any{"questions": []map[string]string{{"question": "Choose a color"}, {"question": "Choose shapes"}}}})

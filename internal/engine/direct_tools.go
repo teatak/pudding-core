@@ -71,7 +71,14 @@ func (e *Engine) PrepareDebugPlugins(ctx context.Context, sessionID string, mode
 // ToolDefinitions is the same session-, mode- and runtime-scoped tool catalog
 // used by model requests.
 func (e *Engine) ToolDefinitions(ctx context.Context, sessionID string, mode store.AgentMode) ([]provider.ToolDef, error) {
-	return e.toolDefinitions(ctx, sessionID, mode)
+	defs, err := e.toolDefinitions(ctx, sessionID, mode)
+	if err != nil || currentOrchestration(ctx) == nil {
+		return defs, err
+	}
+	if activeExecution(ctx) != nil {
+		return executionTools(defs), nil
+	}
+	return planningTools(ctx, defs), nil
 }
 
 // CallTool runs one externally requested tool in a canonical turn. It keeps the

@@ -214,7 +214,7 @@ func (b *Builder) buildMessagesWithCooling(ctx context.Context, sess *store.Sess
 	// Reset is a hard task-context boundary, unlike compaction. Filter both the
 	// ordinary history and the source used to restore historical skill calls;
 	// otherwise skill reinjection or native provider state could revive old work.
-	msgs = store.SubagentContextMessages(msgs)
+	msgs = store.PlanningMessages(store.SubagentContextMessages(msgs))
 	msgs = messagesWithSkillReferences(msgs, EffectiveMessages(msgs), sess.LoadedPluginIDs)
 	msgs = historyInTurnOrder(msgs)
 	externalTurns := ExternalMCPTurns(msgs)
@@ -570,7 +570,7 @@ func wrapSystemReminder(text string) string {
 func EffectiveMessages(msgs []*store.Message) []*store.Message {
 	// Compaction and request estimation call this independently of buildMessages.
 	// A later summary must not pull a pre-reset tail message across the boundary.
-	msgs = store.SubagentContextMessages(msgs)
+	msgs = store.PlanningMessages(store.SubagentContextMessages(msgs))
 	compactIndex := -1
 	for i, msg := range msgs {
 		if _, ok := store.CompactMetadataFromMessage(msg); ok {

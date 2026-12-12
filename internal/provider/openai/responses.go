@@ -169,7 +169,7 @@ func readResponsesSSE(ctx context.Context, body io.Reader, out chan<- provider.C
 			}
 			if frame.Response.Usage != nil {
 				usage := responsesUsageInfo(*frame.Response.Usage)
-				if !usage.Empty() && !emit(ctx, out, provider.Chunk{Usage: &usage}) {
+				if (!usage.Empty() || usage.Cost != nil) && !emit(ctx, out, provider.Chunk{Usage: &usage}) {
 					return ctx.Err()
 				}
 			}
@@ -187,7 +187,7 @@ func readResponsesSSE(ctx context.Context, body io.Reader, out chan<- provider.C
 		case "response.incomplete":
 			if frame.Response.Usage != nil {
 				usage := responsesUsageInfo(*frame.Response.Usage)
-				if !usage.Empty() && !emit(ctx, out, provider.Chunk{Usage: &usage}) {
+				if (!usage.Empty() || usage.Cost != nil) && !emit(ctx, out, provider.Chunk{Usage: &usage}) {
 					return ctx.Err()
 				}
 			}
@@ -319,6 +319,7 @@ type responsesOutputItem struct {
 }
 
 type responsesUsage struct {
+	Cost                json.RawMessage         `json:"cost"`
 	InputTokens         int                     `json:"input_tokens"`
 	OutputTokens        int                     `json:"output_tokens"`
 	InputTokensDetails  *promptTokensDetails    `json:"input_tokens_details,omitempty"`
@@ -331,6 +332,7 @@ func responsesUsageInfo(u responsesUsage) provider.UsageInfo {
 	reasoning := clampUsage(u.OutputTokensDetails.reasoningTokens())
 	output := clampUsage(u.OutputTokens - reasoning)
 	return provider.UsageInfo{
+		Cost:                  reportedCost(u.Cost),
 		InputUncachedTokens:   input,
 		InputCachedTokens:     cached,
 		OutputContentTokens:   output,

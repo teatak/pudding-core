@@ -171,7 +171,7 @@ func readSSE(ctx context.Context, body io.Reader, out chan<- provider.Chunk) err
 		}
 		if frame.Usage != nil {
 			usage := chatUsageInfo(*frame.Usage)
-			if !usage.Empty() && !emit(ctx, out, provider.Chunk{Usage: &usage}) {
+			if (!usage.Empty() || usage.Cost != nil) && !emit(ctx, out, provider.Chunk{Usage: &usage}) {
 				return ctx.Err()
 			}
 		}
@@ -530,6 +530,7 @@ func (d chatStreamDelta) reasoningDeltas() []string {
 }
 
 type chatUsage struct {
+	Cost                    json.RawMessage         `json:"cost"`
 	PromptTokens            int                     `json:"prompt_tokens"`
 	CompletionTokens        int                     `json:"completion_tokens"`
 	PromptTokensDetails     *promptTokensDetails    `json:"prompt_tokens_details,omitempty"`
@@ -544,12 +545,21 @@ type completionTokenDetails struct {
 	ReasoningTokens int `json:"reasoning_tokens"`
 }
 
+func reportedCost(raw json.RawMessage) *float64 {
+	var amount *float64
+	if len(raw) == 0 || json.Unmarshal(raw, &amount) != nil || amount == nil || *amount < 0 {
+		return nil
+	}
+	return amount
+}
+
 func chatUsageInfo(u chatUsage) provider.UsageInfo {
 	cached := clampUsage(u.PromptTokensDetails.cachedTokens())
 	input := clampUsage(u.PromptTokens - cached)
 	reasoning := clampUsage(u.CompletionTokensDetails.reasoningTokens())
 	output := clampUsage(u.CompletionTokens - reasoning)
 	return provider.UsageInfo{
+		Cost:                  reportedCost(u.Cost),
 		InputUncachedTokens:   input,
 		InputCachedTokens:     cached,
 		OutputContentTokens:   output,

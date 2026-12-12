@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/provider"
@@ -22,16 +24,39 @@ import (
 	"github.com/teatak/pudding-core/internal/tool"
 )
 
+// Ordinary conversation lookup also runs for usage display when signed out.
+// An executor must pin a usable registration before its turn enters the queue.
+func (e *Engine) codexAccountID(executor bool) (string, error) {
+	if e.codexAccounts == nil {
+		return "", ErrLocalAgent
+	}
+	state, err := e.codexAccounts.Status()
+	if err != nil {
+		return "", err
+	}
+	if executor {
+		if !state.Installed {
+			return "", codexaccount.ErrNotInstalled
+		}
+		if state.Active == "" || !slices.ContainsFunc(state.Accounts, func(a codexaccount.Account) bool { return a.ID == state.Active && a.SignedIn && a.PlanEnabled }) {
+			return "", codexaccount.ErrSignedOut
+		}
+	}
+	return state.Active, nil
+}
+
 type codexSessionRuntime struct {
-	mu           sync.Mutex
-	client       *codexruntime.Client
-	hostSecret   string
-	accountID    string
-	cwd          string
-	approvalMode store.ApprovalMode
-	hostEndpoint string
-	threadID     string
-	resetPending atomic.Bool
+	mu            sync.Mutex
+	client        *codexruntime.Client
+	hostSecret    string
+	accountID     string
+	cwd           string
+	approvalMode  store.ApprovalMode
+	hostEndpoint  string
+	threadID      string
+	hosted        bool
+	executorState store.LocalAgentState
+	resetPending  atomic.Bool
 
 	// Indexed under Engine.localMu for account/project-wide invalidation without
 	// blocking on an active turn's mutex.
@@ -63,6 +88,7 @@ func (e *Engine) closeCodexRuntimeLocked(rt *codexSessionRuntime) {
 	rt.approvalMode = ""
 	rt.hostEndpoint = ""
 	rt.threadID = ""
+	rt.hosted = false
 	rt.resetPending.Store(false)
 	e.localMu.Lock()
 	rt.metaAccountID = ""
@@ -140,7 +166,10 @@ func (e *Engine) codexInput(id string, input []store.ContentPart) ([]codexruntim
 	return result, nil
 }
 
-func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolved *resolvedModel, parts *turnPartAccumulator, active *activeTurn) (store.TurnStatus, string, store.AgentMode) {
+func (rt *codexSessionRuntime) closeExecutor(e *Engine) { e.closeCodexRuntimeLocked(rt) }
+
+func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn, explicit []store.ContentPart) (store.TurnStatus, string, store.AgentMode) {
+	id, turnID, resolved, parts, active := t.sessionID, t.turnID, t.model, t.parts, t.active
 	mode := resolved.mode
 	fail := func(err error) (store.TurnStatus, string, store.AgentMode) {
 		if ctx.Err() != nil {
@@ -158,7 +187,9 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return fail(err)
 	}
 	defer release()
-	rt := e.codexRuntime(id)
+	flow := currentOrchestration(ctx)
+	executor := parts.execution
+	review := explicit != nil && !executor
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if err := e.auxCtx.Err(); err != nil {
@@ -168,9 +199,15 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	home := filepath.Join(e.attachmentHome, "local-agents", "codex", hex.EncodeToString(sum[:]))
 	prep, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	state, err := e.store.GetLocalAgentState(ctx, id, codexaccount.Provider, cfg.AccountID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return fail(err)
+	var state *store.LocalAgentState
+	if executor {
+		state = &rt.executorState
+		state.CWD = cfg.CWD
+	} else {
+		state, err = e.store.GetLocalAgentState(ctx, id, codexaccount.Provider, cfg.AccountID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fail(err)
+		}
 	}
 	reason := ""
 	if state == nil || state.CWD != cfg.CWD {
@@ -190,10 +227,28 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		!rt.resetPending.Load() &&
 		rt.accountID == cfg.AccountID &&
 		rt.cwd == cfg.CWD &&
-		rt.approvalMode == session.ApprovalMode &&
+		(flow != nil || rt.approvalMode == session.ApprovalMode) &&
+		rt.hosted == (flow != nil) &&
 		rt.hostEndpoint == e.localHostEndpoint &&
 		rt.threadID != "" &&
 		rt.threadID == state.AgentSessionID
+	if review && !reuse {
+		return fail(errors.New("Codex planner is no longer available for review"))
+	}
+	if executor && !reuse && state.AgentSessionID != "" {
+		return fail(errors.New("Codex execution thread is no longer available for this plan revision"))
+	}
+	if flow != nil && !review && (!executor || rt.client == nil) {
+		models, err := e.codexAccounts.Models(prep, cfg.AccountID)
+		if err != nil {
+			return fail(err)
+		}
+		if !slices.ContainsFunc(models, func(m acp.CatalogModel) bool {
+			return m.ID == resolved.model && (cfg.ReasoningEffort == "" || slices.ContainsFunc(m.ReasoningOptions, func(option acp.Choice) bool { return option.Value == cfg.ReasoningEffort }))
+		}) {
+			return fail(errors.New("selected Codex model or reasoning effort is unavailable"))
+		}
+	}
 	var cli *codexruntime.Client
 	var secret, thread string
 	if reuse {
@@ -211,7 +266,11 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 			e.revokeLocalHost(secret)
 			return fail(err)
 		}
-		thread, err = cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, session.ApprovalMode)
+		if flow != nil {
+			thread, err = cli.HostedThread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, executor)
+		} else {
+			thread, err = cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, session.ApprovalMode)
+		}
 		if err != nil {
 			cli.Close()
 			e.revokeLocalHost(secret)
@@ -222,6 +281,7 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		rt.accountID = cfg.AccountID
 		rt.cwd = cfg.CWD
 		rt.approvalMode = session.ApprovalMode
+		rt.hosted = flow != nil
 		rt.hostEndpoint = e.localHostEndpoint
 		rt.threadID = thread
 		rt.resetPending.Store(false)
@@ -240,30 +300,21 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		}
 	}()
 	state.AgentSessionID = thread
-	if err = e.store.PutLocalAgentState(ctx, state); err != nil {
-		closeRuntime = true
-		return fail(err)
+	if !executor {
+		if err = e.store.PutLocalAgentState(ctx, state); err != nil {
+			closeRuntime = true
+			return fail(err)
+		}
 	}
 	cancel()
-	partsIn, err := e.localTurnInput(ctx, id, turnID, state.LastTurnID == "")
+	var input []codexruntime.Input
+	if explicit != nil {
+		input, err = e.codexInput(id, explicit)
+	} else {
+		input, err = e.codexConversationInput(ctx, id, turnID, state.LastTurnID, secret != "", reason)
+	}
 	if err != nil {
 		return fail(err)
-	}
-	input, err := e.codexInput(id, partsIn)
-	if err != nil {
-		return fail(err)
-	}
-	history, err := e.localPendingHistory(ctx, id, turnID, state.LastTurnID, secret != "")
-	if err != nil {
-		return fail(err)
-	}
-	if len(history) > 0 {
-		input = append([]codexruntime.Input{{Type: "text", Text: history[0].Text}}, input...)
-		if reason != "" {
-			if err = e.store.RecordLocalAgentContext(ctx, id, turnID, store.LocalAgentContext{Reason: reason}); err != nil {
-				return fail(err)
-			}
-		}
 	}
 	var outputMu sync.Mutex
 	hostCtx, stopHost := context.WithCancel(ctx)
@@ -289,28 +340,44 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		e.startLocalHost(secret, hostTurn)
 	}
 	tools := codexToolTurn{engine: e, sessionID: id, turnID: turnID, parts: parts, calls: make(map[string]tool.Call)}
-	result, err := cli.Run(ctx, thread, resolved.model, cfg.ReasoningEffort, input, codexruntime.Handlers{
+	result, err := cli.Run(hostCtx, thread, resolved.model, cfg.ReasoningEffort, input, codexruntime.Handlers{
 		PreviousTotalTokens: state.CodexReportedTotal,
 		RecordUsage: func(u codexruntime.Tokens) {
-			e.recordUsage(context.WithoutCancel(ctx), id, turnID, resolved.providerName, resolved.model, 0, provider.UsageInfo{
-				InputUncachedTokens:   max(0, u.InputTokens-u.CachedInputTokens-u.CacheWriteInputTokens),
-				InputCachedTokens:     u.CachedInputTokens,
-				CacheCreationTokens:   u.CacheWriteInputTokens,
-				OutputContentTokens:   max(0, u.OutputTokens-u.ReasoningOutputTokens),
-				OutputReasoningTokens: u.ReasoningOutputTokens,
-			}, 1)
+			e.recordUsage(context.WithoutCancel(ctx), id, turnID, resolved.providerName, resolved.model, 0, codexUsageInfo(u), 1)
 		},
 		Tool: func(item codexruntime.Item, raw json.RawMessage, complete bool) error {
 			outputMu.Lock()
 			defer outputMu.Unlock()
+			if executor && item.Type == "agentMessage" && complete && item.Text != "" {
+				parts.receipt.Reset()
+				parts.receipt.WriteString(item.Text)
+				return nil
+			}
 			return tools.update(item, raw, complete, ctx.Err() != nil)
 		},
 		Approval: func(approvalCtx context.Context, method string, req codexruntime.Approval) string {
+			if flow != nil {
+				return "cancel"
+			}
 			return tools.permission(approvalCtx, method, req)
 		},
-		Ready:    func() { active.mu.Lock(); defer active.mu.Unlock(); active.acceptingSteers = ctx.Err() == nil },
+		Ready: func() {
+			active.mu.Lock()
+			defer active.mu.Unlock()
+			active.checkLocalSteer = nil
+			if executor {
+				active.pauseExecutor = stopHost
+			}
+			active.acceptingSteers = ctx.Err() == nil
+		},
 		Steering: active.steerNotify,
 		TakeSteers: func(seal bool) ([]codexruntime.Input, error) {
+			if executor {
+				if seal {
+					active.stopAcceptingSteers()
+				}
+				return nil, nil
+			}
 			outputMu.Lock()
 			defer outputMu.Unlock()
 			message, err := e.takeLocalSteers(turnID, parts, active, seal)
@@ -322,6 +389,15 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		Delta: func(thought bool, text string) error {
 			outputMu.Lock()
 			defer outputMu.Unlock()
+			if executor {
+				if !thought {
+					parts.receipt.WriteString(text)
+				}
+				return nil
+			}
+			if flow != nil && flow.plan != "" {
+				return nil
+			}
 			part := provider.PartText
 			if thought {
 				part = provider.PartThought
@@ -338,6 +414,9 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	active.stopAcceptingSteers()
 	stopHost()
 	e.finishLocalHost(secret, hostTurn)
+	if err == nil && flow != nil && flow.plan != "" && (len(tools.calls) > 0 || !cli.Alive()) {
+		err = errors.New("Codex planner did not finish cleanly")
+	}
 	if closeErr := tools.finish(ctx.Err() != nil); err == nil && closeErr != nil {
 		err = closeErr
 	}
@@ -359,9 +438,11 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 	if err == nil && (result.Status == "completed" || result.Status == "interrupted") {
 		state.LastTurnID = turnID
 	}
-	if saveErr := e.store.PutLocalAgentState(context.Background(), state); saveErr != nil {
-		closeRuntime = true
-		return fail(saveErr)
+	if !executor {
+		if saveErr := e.store.PutLocalAgentState(context.Background(), state); saveErr != nil {
+			closeRuntime = true
+			return fail(saveErr)
+		}
 	}
 	if err != nil {
 		closeRuntime = true
@@ -374,6 +455,40 @@ func (e *Engine) streamCodexTurn(ctx context.Context, id, turnID string, resolve
 		return store.TurnCancelled, "", mode
 	}
 	return fail(fmt.Errorf("Codex turn ended with status %s", result.Status))
+}
+
+func codexUsageInfo(u codexruntime.Tokens) provider.UsageInfo {
+	return provider.UsageInfo{
+		InputUncachedTokens:   max(0, u.InputTokens-u.CachedInputTokens-u.CacheWriteInputTokens),
+		InputCachedTokens:     u.CachedInputTokens,
+		CacheCreationTokens:   u.CacheWriteInputTokens,
+		OutputContentTokens:   max(0, u.OutputTokens-u.ReasoningOutputTokens),
+		OutputReasoningTokens: u.ReasoningOutputTokens,
+	}
+}
+
+func (e *Engine) codexConversationInput(ctx context.Context, id, turnID, lastTurnID string, host bool, reason string) ([]codexruntime.Input, error) {
+	partsIn, err := e.localTurnInput(ctx, id, turnID, lastTurnID == "")
+	if err != nil {
+		return nil, err
+	}
+	input, err := e.codexInput(id, partsIn)
+	if err != nil {
+		return nil, err
+	}
+	history, err := e.localPendingHistory(ctx, id, turnID, lastTurnID, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(history) > 0 {
+		input = append([]codexruntime.Input{{Type: "text", Text: history[0].Text}}, input...)
+		if reason != "" {
+			if err = e.store.RecordLocalAgentContext(ctx, id, turnID, store.LocalAgentContext{Reason: reason}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return input, nil
 }
 
 func codexSystemSkillRoots(codexHome string) []tool.ReadOnlyRoot {

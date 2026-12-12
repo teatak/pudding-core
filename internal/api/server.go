@@ -498,13 +498,14 @@ func requestBaseURL(r *http.Request) string {
 }
 
 type createSessionReq struct {
-	ApprovalMode    store.ApprovalMode `json:"approvalMode"`
-	ClientRequestID *string            `json:"clientRequestID"`
-	ExternalAgent   bool               `json:"externalAgent"`
-	Title           string             `json:"title"`
-	Provider        string             `json:"provider"`
-	Model           string             `json:"model"`
-	ProjectID       string             `json:"projectID"`
+	ExecutionModel  *store.ExecutionModel `json:"executionModel,omitempty"`
+	ApprovalMode    store.ApprovalMode    `json:"approvalMode"`
+	ClientRequestID *string               `json:"clientRequestID"`
+	ExternalAgent   bool                  `json:"externalAgent"`
+	Title           string                `json:"title"`
+	Provider        string                `json:"provider"`
+	Model           string                `json:"model"`
+	ProjectID       string                `json:"projectID"`
 }
 
 func (s *Server) createSession(c *cart.Context) error {
@@ -518,12 +519,13 @@ func (s *Server) createSession(c *cart.Context) error {
 		return nil
 	}
 	req.Provider = strings.TrimSpace(req.Provider)
-	if isRemoteLocalAgent(c.Request.Context(), req.Provider) && !engine.IsSupportedLocalAgent(req.Provider) {
+	if isRemoteLocalAgent(c.Request.Context(), req.Provider) && !engine.IsSupportedLocalAgent(req.Provider) ||
+		req.ExecutionModel != nil && isRemoteLocalAgent(c.Request.Context(), req.ExecutionModel.Provider) && !engine.IsSupportedLocalAgent(strings.TrimSpace(req.ExecutionModel.Provider)) {
 		return badRequest(c, "unsupported local agent")
 	}
 	req.Model = strings.TrimSpace(req.Model)
 	req.ProjectID = strings.TrimSpace(req.ProjectID)
-	if req.ExternalAgent && (req.Provider != "" || req.Model != "") {
+	if req.ExternalAgent && (req.Provider != "" || req.Model != "" || req.ExecutionModel != nil) {
 		return badRequest(c, "external agent session must start without a local model")
 	}
 	if !req.ExternalAgent && (req.Provider == "" || req.Model == "") {
@@ -538,7 +540,7 @@ func (s *Server) createSession(c *cart.Context) error {
 			return badRequest(c, "invalid_client_request_id")
 		}
 	}
-	sess := &store.Session{ID: store.NewSessionID(), Title: req.Title, Provider: req.Provider, Model: req.Model, ProjectID: req.ProjectID, ApprovalMode: req.ApprovalMode}
+	sess := &store.Session{ID: store.NewSessionID(), Title: req.Title, Provider: req.Provider, Model: req.Model, ProjectID: req.ProjectID, ApprovalMode: req.ApprovalMode, ExecutionModel: req.ExecutionModel}
 	var err error
 	if req.ClientRequestID != nil {
 		sess, err = s.store.CreateSessionOnce(c.Request.Context(), *req.ClientRequestID, sess)
@@ -791,6 +793,14 @@ func (s *Server) patchSession(c *cart.Context) error {
 	if upd.ApprovalMode != nil && !engine.IsDesktopRequest(c.Request.Context()) {
 		c.JSON(http.StatusForbidden, map[string]string{"error": "approval_mode_desktop_required"})
 		return nil
+	}
+	if m := upd.ExecutionModel; m != nil && isRemoteLocalAgent(c.Request.Context(), m.Provider) {
+		if !engine.IsSupportedLocalAgent(strings.TrimSpace(m.Provider)) {
+			return badRequest(c, "unsupported local agent")
+		}
+		if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(c.Request.Context()), id); err != nil {
+			return s.fail(c, err)
+		}
 	}
 	if upd.Provider != nil {
 		provider := strings.TrimSpace(*upd.Provider)

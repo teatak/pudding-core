@@ -35,13 +35,20 @@ type browserTabVersion struct {
 }
 
 type browserObserveReq struct {
-	MaxTextChars int `json:"maxTextChars"`
-	MaxElements  int `json:"maxElements"`
-	Offset       int `json:"offset"`
+	Include      string `json:"include"`
+	TableIndex   *int   `json:"tableIndex"`
+	Query        string `json:"query"`
+	TextMode     string `json:"textMode"`
+	TextOffset   int    `json:"textOffset"`
+	OptionOffset *int   `json:"optionOffset"`
+	MaxTextChars int    `json:"maxTextChars"`
+	MaxElements  int    `json:"maxElements"`
+	Offset       int    `json:"offset"`
 }
 
 type browserScreenshotReq struct {
-	FullPage bool `json:"fullPage"` // Decode only to reject unsupported legacy requests.
+	Clip     *browser.Bounds `json:"clip"`
+	FullPage bool            `json:"fullPage"` // Decode only to reject unsupported legacy requests.
 }
 
 type browserActionResp = browser.ActionResult
@@ -196,13 +203,15 @@ func (s *Server) closeBrowserSession(c *cart.Context) error {
 	if err != nil {
 		return s.browserError(c, err)
 	}
-	s.rememberClosedBrowserTabs(sessionID, tabs)
-	s.closeBrowserTabGate(sessionID)
 	if err := s.browser.CloseSessionBrowser(c.Request.Context(), sessionID); err != nil {
-		s.clearBrowserTabGate(sessionID)
+		for _, tabID := range browser.ClosedTabIDs(err) {
+			if stateErr := s.BrowserTabClosed(c.Request.Context(), sessionID, tabID); stateErr != nil {
+				return s.fail(c, errors.Join(err, stateErr))
+			}
+		}
 		return s.browserError(c, err)
 	}
-	if err := s.clearClosedBrowserSessionState(c.Request.Context(), sessionID); err != nil {
+	if err := s.BrowserSessionClosed(c.Request.Context(), sessionID, tabs); err != nil {
 		return s.fail(c, err)
 	}
 	c.Response.WriteHeader(http.StatusNoContent)
@@ -468,17 +477,6 @@ func (s *Server) clearClosedBrowserSessionState(ctx context.Context, sessionID s
 	return s.store.ClearBrowserState(ctx, sessionID)
 }
 
-func (s *Server) clearBrowserTabGate(sessionID string) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return
-	}
-	s.browserMu.Lock()
-	defer s.browserMu.Unlock()
-	delete(s.browserAllowedTabs, sessionID)
-	delete(s.browserClosedTabs, sessionID)
-}
-
 func (s *Server) allowBrowserTabInGate(sessionID, tabID string) {
 	sessionID = strings.TrimSpace(sessionID)
 	tabID = strings.TrimSpace(tabID)
@@ -636,7 +634,7 @@ func (s *Server) revokeBrowserFileAccess(ctx context.Context, sessionID string) 
 			return err
 		}
 		s.rememberClosedBrowserTabs(sessionID, tabs)
-		if err := s.browser.CloseSessionBrowser(ctx, sessionID); err != nil {
+		if err := s.browser.ReleaseSession(ctx, sessionID); err != nil {
 			return err
 		}
 		return s.clearClosedBrowserSessionState(ctx, sessionID)
@@ -853,14 +851,21 @@ func (s *Server) observeBrowserTab(c *cart.Context) error {
 	if err := decode(c, &req); err != nil && !errors.Is(err, io.EOF) {
 		return badRequest(c, "invalid json body")
 	}
-	if req.Offset < 0 {
-		return badRequest(c, "offset must be non-negative")
-	}
-	result, err := s.browser.Observe(c.Request.Context(), sessionID, tabID, browser.ObserveOptions{
+	opts := browser.ObserveOptions{
+		Include:      req.Include,
+		TableIndex:   req.TableIndex,
+		Query:        req.Query,
+		TextMode:     req.TextMode,
+		TextOffset:   req.TextOffset,
+		OptionOffset: req.OptionOffset,
 		MaxTextChars: req.MaxTextChars,
 		MaxElements:  req.MaxElements,
 		Offset:       req.Offset,
-	})
+	}
+	if err := opts.Validate(); err != nil {
+		return badRequest(c, err.Error())
+	}
+	result, err := s.browser.Observe(c.Request.Context(), sessionID, tabID, opts)
 	if err != nil {
 		return s.browserError(c, err)
 	}
@@ -885,7 +890,11 @@ func (s *Server) screenshotBrowserTab(c *cart.Context) error {
 		return badRequest(c, "Full-page screenshots are not supported. Capture the viewport and scroll for more content.")
 	}
 
-	result, err := s.browser.Screenshot(c.Request.Context(), sessionID, tabID, browser.ScreenshotOptions{})
+	opts := browser.ScreenshotOptions{Clip: req.Clip}
+	if err := opts.Validate(); err != nil {
+		return badRequest(c, err.Error())
+	}
+	result, err := s.browser.Screenshot(c.Request.Context(), sessionID, tabID, opts)
 	if err != nil {
 		return s.browserError(c, err)
 	}

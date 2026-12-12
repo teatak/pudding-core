@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,7 +29,9 @@ import (
 	"github.com/teatak/pudding-core/internal/home"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
+	"github.com/teatak/pudding-core/internal/provider/google"
 	"github.com/teatak/pudding-core/internal/provider/mock"
+	"github.com/teatak/pudding-core/internal/provider/openai"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
@@ -113,6 +118,15 @@ func TestTurnPartAccumulatorMergesLateToolCallIDByProviderIndex(t *testing.T) {
 	}
 	if got := string(parts.Parts()[0].Args); got != `{"q":"value"}` {
 		t.Fatalf("args = %s", got)
+	}
+
+	executor := turnPartAccumulator{execution: true, nativeCallIDs: make(map[string]string)}
+	first, _, _ := executor.AppendTool(provider.ToolCallChunk{Index: 0, Name: "lookup", ArgsDelta: `{"q":`})
+	last, _, _ := executor.AppendTool(provider.ToolCallChunk{Index: 0, CallID: "call_late", ArgsDelta: `"value"}`})
+	calls := executor.PendingToolCalls()
+	if first == "" || first == "call_late" || first != last || executor.nativeCallIDs[first] != "call_late" ||
+		len(calls) != 1 || calls[0].CallID != first || string(calls[0].Args) != `{"q":"value"}` {
+		t.Fatalf("executor call changed identity during streaming: %q -> %q, calls=%+v", first, last, calls)
 	}
 }
 
@@ -1011,6 +1025,851 @@ func TestSubmitPersistsThoughtParts(t *testing.T) {
 			}
 		case <-timeout:
 			t.Fatalf("missing thought/text delta events: thought=%v text=%v", seenThought, seenText)
+		}
+	}
+}
+
+func TestOrchestrationTurn(t *testing.T) {
+	ctx := context.Background()
+	db := storetest.New(t)
+	const sid = "orchestration"
+	const plan = "## Scope\nOnly change the project file.\n\n## Checks\nVerify the result."
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: "main", Model: "planner", ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession,
+		ExecutionModel: &store.ExecutionModel{Provider: "worker", Model: "executor", ReasoningEffort: "high"}}); err != nil {
+		t.Fatal(err)
+	}
+	for name, model := range map[string]string{"main": "planner", "worker": "executor"} {
+		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: name, DisplayName: name, Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: model, Capabilities: &store.ModelCaps{Tools: true}}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode}, {Name: tool.FileWrite, Capability: store.ModeCode}}, result: tool.Result{Ok: true, Content: "executor-only result"}}
+	var main, work []provider.Request
+	var beforeReview *store.SessionUsageStat
+	answer := func(content string) <-chan provider.Chunk {
+		return compactChunks(provider.Chunk{Delta: content}, provider.Chunk{Done: true, Finish: provider.FinishStop})
+	}
+	call := func(name, id, args string) <-chan provider.Chunk {
+		return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{CallID: id, Name: name, ArgsDelta: args}}, provider.Chunk{Done: true, Finish: provider.FinishToolCalls})
+	}
+	planner := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		main = append(main, req)
+		switch len(main) {
+		case 1:
+			return answer("private planner history"), nil
+		case 2:
+			payload, _ := json.Marshal(map[string]string{"plan": plan})
+			return compactChunks(provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 10, InputCachedTokens: 6}},
+				provider.Chunk{Tool: &provider.ToolCallChunk{Name: exitPlanTool, ArgsDelta: string(payload)}},
+				provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
+		case 3:
+			var err error
+			beforeReview, err = db.SessionUsage(ctx, sid)
+			if err != nil {
+				return nil, err
+			}
+			return compactChunks(provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 17}},
+				provider.Chunk{Delta: "reviewed"}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+		case 4:
+			return compactChunks(
+				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 0, CallID: "edit", Name: tool.FileWrite, ArgsDelta: `{"path":"mixed.txt","content":"wrong"}`}},
+				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 1, CallID: "plan", Name: exitPlanTool, ArgsDelta: `{"plan":"Make the same edit"}`}},
+				provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
+		default:
+			return answer("reviewed"), nil
+		}
+	})
+	executor := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		work = append(work, req)
+		if len(work) == 1 {
+			return call(tool.FileRead, "", `{"scope":"project","path":"notes.txt"}`), nil
+		}
+		id := runner.calls[0].CallID
+		receipt := fmt.Sprintf(`{"status":"completed","summary":"verified work","verification":[%q]}`, id)
+		return compactChunks(provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 54}}, provider.Chunk{Delta: receipt}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+	})
+	eng := New(db, event.NewHub(), mapResolver{"main": planner, "worker": executor}, db, WithAttachmentHome(t.TempDir()), WithTools(runner))
+	defer eng.Stop()
+	submit := func(id, text string) *store.ConversationTurn {
+		t.Helper()
+		res, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: id, Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitTurnDone(t, db, sid)
+		turn, err := db.GetConversationTurn(ctx, sid, res.TurnID)
+		if err != nil || turn.Status != store.TurnCompleted {
+			t.Fatalf("turn: %+v %v", turn, err)
+		}
+		return turn
+	}
+	submit("q", "Discuss only")
+	if len(work) != 0 || len(main) != 1 {
+		t.Fatal("question was dispatched")
+	}
+	turn := submit("do", "apply the change")
+	if len(main) != 3 || len(work) != 2 || len(runner.calls) != 1 || runner.calls[0].TurnID != turn.ID {
+		t.Fatalf("requests: planner %d, worker %d, tools %+v, turn %+v", len(main), len(work), runner.calls, turn)
+	}
+	if !hasToolDef(main[1].Tools, tool.FileWrite) || !hasToolDef(main[1].Tools, exitPlanTool) {
+		t.Fatal("lead must be able to edit directly or hand off")
+	}
+	if hasToolDef(main[2].Tools, tool.FileWrite) || !hasToolDef(main[2].Tools, exitPlanTool) || hasToolDef(work[0].Tools, exitPlanTool) || !hasToolDef(work[0].Tools, tool.FileWrite) {
+		t.Fatal("incorrect review or execution tool scope")
+	}
+	if work[0].Model != "executor" || len(work[0].Messages) != 2 || !strings.Contains(work[0].Messages[0].Text, "apply the change") || !strings.Contains(work[0].Messages[1].Text, plan) {
+		t.Fatalf("execution input: %+v", work[0].Messages)
+	}
+	if !strings.Contains(fmt.Sprint(work[1].Messages), "[verification ID: "+runner.calls[0].CallID+"]\nexecutor-only result") {
+		t.Fatal("execution model did not receive tool result")
+	}
+	check := func(req provider.Request) {
+		t.Helper()
+		txt := fmt.Sprint(req.Messages)
+		if strings.Contains(txt, "executor-only result") || !strings.Contains(txt, "verified work") {
+			t.Fatalf("wrong context: %s", txt)
+		}
+	}
+	check(main[2])
+	if len(turn.Messages) != 6 || turn.Messages[5].Text != "reviewed" || turn.Messages[3].Parts[0].Content != "executor-only result" ||
+		turn.Messages[1].Parts[0].CallID == turn.Messages[2].Parts[0].CallID ||
+		turn.Messages[4].Parts[0].CallID != turn.Messages[1].Parts[0].CallID || !turn.Messages[4].Parts[0].Ok {
+		t.Fatalf("turn messages: %+v", turn.Messages)
+	}
+	usage, err := eng.SessionUsage(ctx, sid)
+	if beforeReview == nil || beforeReview.LastProvider != "main" || beforeReview.LastInputTokens() != 16 {
+		t.Fatalf("executor replaced the planner context: %+v", beforeReview)
+	}
+	if err != nil || usage.LastTurnUsage == nil || usage.LastTurnUsage.InputUncachedTokens != 81 || usage.CumulativeTotalTokens != 87 ||
+		usage.ContextUsedTokens == nil || *usage.ContextUsedTokens != 17 {
+		t.Fatalf("usage: %+v, %v", usage, err)
+	}
+	follow := submit("follow", "make another change")
+	check(main[3])
+	if !hasToolDef(main[3].Tools, tool.FileWrite) {
+		t.Fatal("review restrictions leaked into the next turn")
+	}
+	if len(work) != 2 || len(runner.calls) != 1 {
+		t.Fatal("mixed batch wrote a file or ran the executor")
+	}
+	var rejected []string
+	for _, m := range follow.Messages {
+		for _, p := range m.Parts {
+			if p.Type == store.ContentPartToolResult && !p.Ok {
+				rejected = append(rejected, p.CallID)
+			}
+		}
+	}
+	if strings.Join(rejected, ",") != "edit,plan" {
+		t.Fatalf("expected both mixed calls to be rejected, got %v", rejected)
+	}
+	paused := &store.ExecutionModel{Provider: "worker", Model: "executor", ReasoningEffort: "high", Disabled: true}
+	if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ExecutionModel: paused}); err != nil {
+		t.Fatal(err)
+	}
+	submit("single", "ordinary turn")
+	if hasToolDef(main[5].Tools, exitPlanTool) || !hasToolDef(main[5].Tools, tool.FileWrite) {
+		t.Fatal("normal tools not restored")
+	}
+	for _, invalid := range []store.ExecutionModel{{Provider: "worker", Model: "removed"}, {Provider: "local_agent:codex", Model: "external"}} {
+		if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ExecutionModel: &invalid}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "invalid", Text: "apply"}); !errors.Is(err, ErrProviderConfig) {
+			t.Fatalf("invalid executor accepted: %v", err)
+		}
+	}
+	if len(main) != 6 || len(work) != 2 {
+		t.Fatal("a different model ran after configuration failure")
+	}
+}
+
+func TestOrchestrationProjectTurn(t *testing.T) {
+	for _, action := range []string{"queue", "deny", "stop", "resume", "steer", "retry"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			db, hub := storetest.New(t), event.NewHub()
+			root := t.TempDir()
+			path := filepath.Join(root, "notes.txt")
+			if err := os.WriteFile(path, []byte("user edits\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			checkFile := func(want string) {
+				t.Helper()
+				if got, err := os.ReadFile(path); err != nil || string(got) != want+"\n" {
+					t.Fatalf("notes = %q, want %q: %v", got, want, err)
+				}
+			}
+			if err := db.CreateProject(ctx, &store.Project{ID: "project", Name: "demo", RootDirs: []string{root}}); err != nil {
+				t.Fatal(err)
+			}
+			const sid = "project-turn"
+			executor := &store.ExecutionModel{Provider: "api", Model: "work", ReasoningEffort: "low"}
+			if err := db.CreateSession(ctx, &store.Session{ID: sid, ProjectID: "project", Provider: "api", Model: "lead", ApprovalMode: store.ApprovalAsk,
+				ExecutionModel: executor}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "api", DisplayName: "api", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "lead"}, {ID: "work"}}}); err != nil {
+				t.Fatal(err)
+			}
+			var planning, working []provider.Request
+			call := func(name, id, args string) (<-chan provider.Chunk, error) {
+				return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{CallID: id, Name: name, ArgsDelta: args}}, provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
+			}
+			answer := func(text string) (<-chan provider.Chunk, error) {
+				return compactChunks(provider.Chunk{Delta: text}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+			}
+			client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+				if req.Model == "lead" {
+					planning = append(planning, req)
+					switch len(planning) {
+					case 1:
+						return call(exitPlanTool, "plan", `{"plan":"# Update notes twice\nOnly notes.txt. Verify the final contents."}`)
+					case 2:
+						if action == "retry" {
+							return nil, errors.New("lost review")
+						}
+						if action == "resume" {
+							return call(exitPlanTool, "remaining", `{"plan":"# Finish notes.txt\nFirst edit already applied. Replace intermediate with done, then read back."}`)
+						}
+						if action == "steer" {
+							return call(exitPlanTool, "revision", `{"plan":"# Revised\nRead notes.txt without changing it."}`)
+						}
+					}
+					return answer("reviewed")
+				}
+				working = append(working, req)
+				for _, p := range req.Messages[len(req.Messages)-1].Parts {
+					if p.Type == provider.PartToolResult && p.Name == tool.FilePatch && strings.Contains(p.Content, "[verification ID: ") {
+						t.Error("patch was advertised as verification")
+					}
+				}
+				const finishEdit = `{"scope":"project","path":"notes.txt","old_text":"intermediate","new_text":"done"}`
+				switch {
+				case len(working) == 1:
+					return call(tool.FilePatch, "edit1", `{"scope":"project","path":"notes.txt","old_text":"user edits","new_text":"intermediate"}`)
+				case len(working) == 2 && action != "steer":
+					return call(tool.FilePatch, "edit2", finishEdit)
+				case len(working) == 3 && action == "resume":
+					return call(tool.FilePatch, "finish", finishEdit)
+				}
+				for _, p := range req.Messages[len(req.Messages)-1].Parts {
+					if p.Type == provider.PartToolResult && p.CallID == "verify" && p.Ok {
+						_, tail, found := strings.Cut(p.Content, "[verification ID: ")
+						id, _, closed := strings.Cut(tail, "]")
+						if !found || !closed {
+							return nil, errors.New("missing readback verification id")
+						}
+						return answer(fmt.Sprintf(`{"status":"completed","summary":"read notes","verification":[%q]}`, id))
+					}
+				}
+				return call(tool.FileRead, "verify", `{"scope":"project","path":"notes.txt"}`)
+			})
+			eng := New(db, hub, mapResolver{"api": client}, db, WithTools(tool.NewBuiltinRunner()), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
+			defer eng.Stop()
+			events, unsubscribe := hub.Subscribe(sid)
+			defer unsubscribe()
+			if action == "queue" {
+				if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "busy", UserMessageID: "prior", ClientMessageID: "prior", UserText: "previous"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "apply", Text: "Apply it. Don't modify the database."})
+			if err != nil || res.Queued != (action == "queue") {
+				t.Fatalf("submit: %+v %v", res, err)
+			}
+			if res.Queued {
+				paused := *executor
+				paused.Disabled = true
+				if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ExecutionModel: &paused}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "busy", Status: store.TurnCompleted}); err != nil {
+					t.Fatal(err)
+				}
+				eng.TryDrainQueued(sid)
+			}
+			approval := func(oldText, newText string) event.Event {
+				t.Helper()
+				var editID string
+				for {
+					select {
+					case ev := <-events:
+						if ev.Kind == event.TurnTool && ev.Name == tool.FilePatch && ev.Phase == "streaming_args" {
+							var args map[string]string
+							if json.Unmarshal([]byte(ev.ArgsDelta), &args) == nil && args["path"] == "notes.txt" &&
+								args["old_text"] == oldText && args["new_text"] == newText {
+								editID = ev.CallID
+							}
+						}
+						if ev.Kind == event.ApprovalRequested {
+							if editID == "" || ev.CallID != editID || ev.SessionID != sid || (res.TurnID != "" && ev.TurnID != res.TurnID) {
+								t.Fatalf("wrong approval: %+v", ev)
+							}
+							return ev
+						}
+					case <-ctx.Done():
+						t.Fatalf("missing approval for %s to %s, pending: %+v", oldText, newText, eng.PendingApprovals(sid))
+					}
+				}
+			}
+			first := approval("user edits", "intermediate")
+			checkFile("user edits")
+			switch action {
+			case "deny":
+				err = eng.DenyApproval(ctx, sid, first.ApprovalID, "leave it alone")
+			case "stop":
+				err = eng.Cancel(sid)
+			case "steer":
+				_, err = eng.Steer(ctx, SteerInput{SessionID: sid, TurnID: first.TurnID, ClientMessageID: "steer", Text: "Only read it now."})
+			default:
+				err = eng.ApproveApproval(ctx, sid, first.ApprovalID, ApprovalScopeTurn, nil)
+				if err == nil {
+					second := approval("intermediate", "done")
+					checkFile("intermediate")
+					if action == "resume" {
+						err = eng.Cancel(sid)
+					} else {
+						err = eng.ApproveApproval(ctx, sid, second.ApprovalID, ApprovalScopeTurn, nil)
+					}
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.WaitSession(ctx, sid); err != nil {
+				t.Fatal(err)
+			}
+			turn, err := db.GetConversationTurn(ctx, sid, first.TurnID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "stop" {
+				checkFile("user edits")
+				if turn.Status != store.TurnCancelled || len(planning) != 1 || len(working) != 1 || len(eng.PendingApprovals(sid)) != 0 {
+					t.Fatalf("stop: %+v", turn)
+				}
+				return
+			}
+			before, wantRequests := "user edits", 4
+			if action == "resume" {
+				checkFile("intermediate")
+				if turn.Status != store.TurnCancelled || len(turn.FileChanges) != 1 || len(eng.PendingApprovals(sid)) != 0 || len(planning) != 1 {
+					t.Fatalf("cancellation lost progress or continued the old plan: %+v", turn)
+				}
+				res, err = eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "continue", Text: "Finish the remaining edit."})
+				if err != nil || res.Queued || res.TurnID == first.TurnID {
+					t.Fatalf("resume: %+v %v", res, err)
+				}
+				last := approval("intermediate", "done")
+				checkFile("intermediate")
+				if err := eng.ApproveApproval(ctx, sid, last.ApprovalID, ApprovalScopeTurn, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := eng.WaitSession(ctx, sid); err != nil {
+					t.Fatal(err)
+				}
+				turn, err = db.GetConversationTurn(ctx, sid, res.TurnID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(planning) != 3 || !strings.Contains(fmt.Sprint(planning[2].Messages), "read notes") {
+					t.Fatal("resume did not reach review")
+				}
+				before, wantRequests = "intermediate", 5
+			}
+			if action == "retry" {
+				if turn.Status != store.TurnFailed {
+					t.Fatalf("expected failed review: %+v", turn)
+				}
+				if _, err := eng.Retry(ctx, sid, turn.ID, "retry"); err != nil {
+					t.Fatal(err)
+				}
+				if err := eng.WaitSession(ctx, sid); err != nil {
+					t.Fatal(err)
+				}
+				if len(planning) != 3 || !strings.Contains(fmt.Sprint(planning[2].Messages), "read notes") {
+					t.Fatal("retry lost the execution receipt")
+				}
+			} else if turn.Status != store.TurnCompleted {
+				t.Fatalf("turn: %+v", turn)
+			}
+			if action == "deny" || action == "steer" {
+				checkFile("user edits")
+				if len(turn.FileChanges) != 0 || !strings.Contains(fmt.Sprint(planning[1].Messages), "blocked") {
+					t.Fatalf("missing blocked handoff: %+v", turn)
+				}
+				if action == "deny" && len(working) != 1 {
+					t.Fatal("executor kept working after denial")
+				}
+				if err := eng.ApproveApproval(ctx, sid, first.ApprovalID, ApprovalScopeTurn, nil); !errors.Is(err, ErrApprovalNotFound) {
+					t.Fatalf("stale approval remained actionable: %v", err)
+				}
+				if action == "steer" && (len(working) != 3 || !strings.Contains(fmt.Sprint(working[1].Messages), "Only read it now.") || !strings.Contains(fmt.Sprint(working[1].Messages), "edit1")) {
+					t.Fatalf("lost steering or prior tool results: %+v", working)
+				}
+				return
+			}
+			if len(working) != wantRequests || working[0].Model != "work" || !strings.Contains(fmt.Sprint(working[0].Messages), "Don't modify the database") || len(turn.FileChanges) != 1 || turn.FileChanges[0].Path != "notes.txt" {
+				t.Fatalf("execution requests=%d, turn=%+v", len(working), turn)
+			}
+			checkFile("done")
+			replayer := turnfiles.NewReplayer(db)
+			undo, err := replayer.Apply(ctx, sid, turn.ID, turnfiles.ReplayUndo, []string{root}, turn.FileChangeRevision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFile(before)
+			if _, err := replayer.Apply(ctx, sid, turn.ID, turnfiles.ReplayRedo, []string{root}, undo.Revision); err != nil {
+				t.Fatal(err)
+			}
+			checkFile("done")
+		})
+	}
+}
+
+func TestOrchestrationProviderHandoff(t *testing.T) {
+	// Exercise the actual wire adapters. The planner streams a split argument,
+	// and Google returns signed continuation state with no native tool ID.
+	ctx := context.Background()
+	db := storetest.New(t)
+	for name, protocol := range map[string]string{"lead": "openai-compatible", "work": "google"} {
+		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: name, DisplayName: name, Protocol: protocol, Models: []store.ProviderModel{{ID: name}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.CreateSession(ctx, &store.Session{ID: "wire", Provider: "lead", Model: "lead", ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession,
+		ExecutionModel: &store.ExecutionModel{Provider: "work", Model: "work"}}); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		requests = append(requests, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		send := func(frames ...string) {
+			for _, frame := range frames {
+				fmt.Fprintf(w, "data: %s\n\n", frame)
+			}
+		}
+		switch len(requests) {
+		case 1:
+			send(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"handoff","type":"function","function":{"name":"builtin_exit_plan_mode","arguments":"{\"plan\":\"## Start"}}]}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\nEnd marker 47\"}"}}]},"finish_reason":"tool_calls"}]}`, "[DONE]")
+		case 2:
+			send(`{"candidates":[{"content":{"parts":[{"thoughtSignature":"private-wire-signature","functionCall":{"name":"builtin_file_read","args":{"scope":"project","path":"notes.txt"}}}]},"finishReason":"STOP"}]}`)
+		case 3:
+			_, after, ok := strings.Cut(string(body), "[verification ID: ")
+			id, _, closed := strings.Cut(after, "]")
+			if !ok || !closed {
+				t.Error("worker cannot identify verification evidence")
+				return
+			}
+			text, _ := json.Marshal(fmt.Sprintf(`{"status":"completed","summary":"wire-checked","verification":[%q]}`, id))
+			send(fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"text":%s}]},"finishReason":"STOP"}]}`, text))
+		case 4:
+			send(`{"choices":[{"delta":{"content":"accepted"},"finish_reason":"stop"}]}`, "[DONE]")
+		default:
+			t.Errorf("unexpected model request %d", len(requests))
+		}
+	}))
+	defer srv.Close()
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode, InputSchema: json.RawMessage(`{"type":"object"}`)}}, result: tool.Result{Ok: true, Content: "private-wire-result"}}
+	eng := New(db, event.NewHub(), mapResolver{
+		"lead": openai.New(openai.Config{BaseURL: srv.URL, HTTPClient: srv.Client()}),
+		"work": google.New(google.Config{BaseURL: srv.URL, HTTPClient: srv.Client()}),
+	}, db, WithTools(runner), WithAttachmentHome(t.TempDir()))
+	defer eng.Stop()
+	res, err := eng.Submit(ctx, SubmitInput{SessionID: "wire", ClientMessageID: "apply", Text: "Check notes.txt."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	turn, err := db.GetConversationTurn(ctx, "wire", res.TurnID)
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || turn.Status != store.TurnCompleted || len(requests) != 4 || len(runner.calls) != 1 {
+		t.Fatalf("turn=%+v err=%v requests=%d calls=%d", turn, err, len(requests), len(runner.calls))
+	}
+	for _, body := range requests[1:3] {
+		if !strings.Contains(body, `"contents"`) || strings.Count(body, `## Start\nEnd marker 47`) != 1 {
+			t.Fatal("Google did not receive the complete plan exactly once")
+		}
+	}
+	if !strings.Contains(requests[2], "private-wire-signature") || !strings.Contains(requests[2], "private-wire-result") {
+		t.Fatal("executor lost its own continuation")
+	}
+	if strings.Contains(requests[3], "private-wire-") || !strings.Contains(requests[3], "wire-checked") || !strings.Contains(requests[3], `"tool_call_id":"handoff"`) {
+		t.Fatal("OpenAI did not receive an isolated, paired receipt")
+	}
+}
+
+func TestOrchestrationRevisedPlanAfterBudgetError(t *testing.T) {
+	ctx := context.Background()
+	db := storetest.New(t)
+	const sid, tid = "budget", "revise"
+	if err := db.CreateSession(ctx, &store.Session{ID: sid}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c", UserText: "Only edit notes."}); err != nil {
+		t.Fatal(err)
+	}
+	var requests []provider.Request
+	client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		requests = append(requests, req)
+		return compactChunks(provider.Chunk{Delta: `{"status":"blocked","summary":"need file path"}`}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+	})
+	eng := New(db, event.NewHub(), mapResolver{"work": client}, db)
+	defer eng.Stop()
+	flow := &orchestration{active: &activeTurn{}, model: &executionSnapshot{
+		Provider: "work", Model: "small", Protocol: "openai-compatible", Config: provider.ModelConfig{ContextWindow: 16000},
+	}}
+	if _, err := eng.executePlan(ctx, flow, sid, tid, strings.Repeat("oversized plan ", 20000)); !errors.Is(err, ErrContextBudget) || len(requests) != 0 {
+		t.Fatalf("oversized plan: requests=%d error=%v", len(requests), err)
+	}
+	if _, err := eng.executePlan(ctx, flow, sid, tid, "short revision"); err != nil || len(requests) != 1 {
+		t.Fatalf("revised plan: requests=%d error=%v", len(requests), err)
+	}
+	messages := fmt.Sprint(requests[0].Messages)
+	if !strings.Contains(messages, "Only edit notes.") || !strings.Contains(messages, "short revision") || strings.Contains(messages, "oversized plan") {
+		t.Fatal("executor should receive the user constraint and only the revised plan")
+	}
+}
+
+func TestOrchestrationExecutorCompaction(t *testing.T) {
+	ctx := context.Background()
+	db := storetest.New(t)
+	const sid, tid = "worker-budget", "long-task"
+	const user, plan = "Leave the editor disabled.", "Change the two approval controls."
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, ActiveMode: store.ModeCode}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c", UserText: user}); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode}}}
+	const marker = "first check retained"
+	old := "first result " + strings.Repeat("a", 26000)
+	recent := "second result " + strings.Repeat("b", 26000)
+	var work []provider.Request
+	var summaries []provider.Request
+	client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		if len(req.Tools) == 0 {
+			summaries = append(summaries, req)
+			return compactChunks(provider.Chunk{Delta: marker, Usage: &provider.UsageInfo{InputUncachedTokens: 80, InputCachedTokens: 20, OutputContentTokens: 4}},
+				provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+		}
+		work = append(work, req)
+		if len(work) <= 3 {
+			id := fmt.Sprintf("verify%d", len(work))
+			runner.result = tool.Result{Ok: true, Content: []string{old, recent, "final result"}[len(work)-1]}
+			return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{CallID: id, Name: tool.FileRead, ArgsDelta: `{"scope":"project","path":"notes.txt"}`}},
+				provider.Chunk{Done: true, Finish: provider.FinishToolCalls, Continuation: &provider.Continuation{Kind: "signed-" + id, Data: json.RawMessage(`{}`)}}), nil
+		}
+		receipt := fmt.Sprintf(`{"status":"completed","summary":"done","verification":[%q]}`, runner.calls[0].CallID)
+		return compactChunks(provider.Chunk{Delta: receipt}, provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 50}},
+			provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+	})
+	eng := New(db, event.NewHub(), mapResolver{"worker": client}, db, WithTools(runner), WithAttachmentHome(t.TempDir()))
+	defer eng.Stop()
+	eng.recordUsage(ctx, sid, tid, "lead", "planner", 18, provider.UsageInfo{InputUncachedTokens: 16}, 1)
+	flow := &orchestration{active: &activeTurn{}, model: &executionSnapshot{
+		Provider: "worker", Model: "executor", Protocol: "openai-compatible", Config: provider.ModelConfig{ContextWindow: 24000},
+	}}
+	ctx = context.WithValue(ctx, orchestrationKey{}, flow)
+	result := eng.runAcceptedPlan(ctx, flow, tool.Call{SessionID: sid, TurnID: tid}, plan)
+	if !result.Ok || len(work) != 4 || len(summaries) != 1 {
+		t.Fatalf("work=%d summaries=%d receipt=%.240s", len(work), len(summaries), result.Content)
+	}
+	summary := summaries[0]
+	source := fmt.Sprint(summary.Messages)
+	if summary.Model != "executor" || !strings.Contains(source, old) || !strings.Contains(source, runner.calls[0].CallID) ||
+		strings.Contains(source, recent) || strings.Contains(source, user) || strings.Contains(source, plan) || strings.Contains(source, "signed-") {
+		t.Fatal("summary must use only earlier execution records")
+	}
+	for _, req := range work[2:] {
+		if len(req.Messages) < len(work[0].Messages) || fmt.Sprint(req.Messages[:len(work[0].Messages)]) != fmt.Sprint(work[0].Messages) {
+			t.Fatal("compaction changed the user and plan prefix")
+		}
+		index := slices.IndexFunc(req.Messages, func(m provider.Message) bool { return strings.Contains(m.Text, marker) })
+		if index < 0 || index+1 >= len(req.Messages) || req.Messages[index+1].Role != provider.RoleUser || req.Messages[index+1].Text == "" {
+			t.Fatal("unsigned summary must be separated from the next signed tool call")
+		}
+		text := fmt.Sprint(req.Messages)
+		if !strings.Contains(text, user) || !strings.Contains(text, plan) || !strings.Contains(text, marker) ||
+			!strings.Contains(text, "[verification ID: "+runner.calls[1].CallID+"]\n"+recent) || !strings.Contains(text, "signed-verify2") ||
+			strings.Contains(text, old) || strings.Contains(text, "signed-verify1") {
+			t.Fatal("executor lost current instructions or replayed a compacted exchange")
+		}
+	}
+	turn, err := db.GetConversationTurn(ctx, sid, tid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(turn.Messages)
+	if err != nil || !bytes.Contains(data, []byte(old)) || bytes.Contains(data, []byte(marker)) {
+		t.Fatalf("execution compaction changed the visible transcript: %v", err)
+	}
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: tid, Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := db.SessionUsage(ctx, sid)
+	if err != nil || usage.LastTurnUsage == nil || usage.LastTurnUsage.InputCachedTokens != 20 || usage.CumulativeTotalTokens() != 170 ||
+		usage.LastProvider != "lead" || usage.LastInputTokens() != 16 {
+		t.Fatalf("summary must be charged once without replacing the planner context: %+v %v", usage, err)
+	}
+}
+
+func TestOrchestrationExecutorBudget(t *testing.T) {
+	ctx := context.Background()
+	const sid, tid = "calibration", "revision"
+	db := storetest.New(t)
+	if err := db.CreateSession(ctx, &store.Session{ID: sid}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c", UserText: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	eng := New(db, event.NewHub(), nil, db)
+	defer eng.Stop()
+	flow := &orchestration{model: &executionSnapshot{Provider: "worker", Model: "small", Protocol: "openai-compatible", Config: provider.ModelConfig{ContextWindow: 16000}}}
+	history := executionHistory{
+		executionText(executionUser, provider.RoleUser, "original constraint"),
+		executionText(executionPlan, provider.RoleUser, strings.Repeat("old plan ", 1000)),
+		executionText(executionReceipt, provider.RoleAssistant, "blocked by missing path"),
+		executionText(executionUser, provider.RoleUser, "new guidance"),
+		executionText(executionPlan, provider.RoleUser, "current plan"),
+	}
+	var summaries int
+	unavailable := errors.New("summary unavailable")
+	fail := true
+	client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		summaries++
+		if fail {
+			return nil, unavailable
+		}
+		return compactChunks(provider.Chunk{Delta: "previous progress"}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+	})
+	prepare := func(threshold int) (executionRequest, error) {
+		return eng.prepareExecutionRequest(ctx, sid, tid, flow, client, provider.Request{Model: "small", Config: flow.model.Config}, history, threshold)
+	}
+	first, err := prepare(0)
+	if err != nil || summaries != 0 {
+		t.Fatalf("automatic compaction disabled: summaries=%d err=%v", summaries, err)
+	}
+	// Calibrate against this executor's full input, including cache reads and writes.
+	eng.recordUsage(context.WithValue(ctx, executionKey{}, flow), sid, tid, "worker", "small", 100,
+		provider.UsageInfo{InputUncachedTokens: 50, InputCachedTokens: 120, CacheCreationTokens: 30}, 1)
+	threshold := first.tokens * 3 / 2
+	soft, err := prepare(threshold)
+	if err != nil || summaries != 1 || soft.tokens != 2*first.tokens || fmt.Sprint(soft.request.Messages) != fmt.Sprint(first.request.Messages) {
+		t.Fatalf("failed summary should keep the original request if it still fits: summaries=%d tokens=%d err=%v", summaries, soft.tokens, err)
+	}
+	flow.model.Config.ContextWindow = soft.tokens
+	if _, err := prepare(0); !errors.Is(err, ErrContextBudget) || summaries != 1 {
+		t.Fatalf("disabled compaction must still enforce the window: summaries=%d err=%v", summaries, err)
+	}
+	if _, err := prepare(threshold); !errors.Is(err, ErrContextBudget) || !errors.Is(err, unavailable) {
+		t.Fatalf("no room for output after failed compaction: %v", err)
+	}
+	fail = false
+	revised, err := prepare(threshold)
+	if err != nil || revised.tokens >= flow.model.Config.ContextWindow {
+		t.Fatalf("revised request: tokens=%d err=%v", revised.tokens, err)
+	}
+	text := fmt.Sprint(revised.request.Messages)
+	if !strings.Contains(text, "original constraint") || !strings.Contains(text, "new guidance") ||
+		!strings.Contains(text, "current plan") || !strings.Contains(text, "previous progress") || strings.Contains(text, "old plan") {
+		t.Fatal("revision must retain user instructions and the latest plan")
+	}
+}
+
+func TestOrchestrationVerification(t *testing.T) {
+	const receipt = `{"status":"completed","summary":"read back both files","verification":["read"]}`
+	const fenced = "```json\n" + receipt + "\n```"
+	evidence := []executionEvidence{{Name: tool.FileRead, CallID: "read", OK: true}}
+	for _, tc := range []struct {
+		raw, want string
+	}{
+		{receipt, "completed"},
+		{fenced, "completed"},
+		{"Patched and read back both files.\n\n" + fenced, "completed"},
+		{"Done.\n" + strings.Replace(fenced, `"read"`, `"missing"`, 1), "blocked"},
+		{fenced + "\nVerification failed.", "failed"},
+		{fenced + "\n" + fenced, "failed"},
+		{"Example: " + receipt, "failed"},
+		{`{"status":"blocked","summary":["need a decision"]}`, "blocked"},
+		{`{"status":"completed","summary":["checked"],"verification":["read"]}`, "completed"},
+		{`{"status":"completed","summary":"checked","verification":[{"id":"read"}]}`, "completed"},
+		{`{"status":"completed","summary":"checked","verification":[{"id":"unknown","result":"passed"}]}`, "blocked"},
+		{`{"status":"completed","summary":"checked","verification":[{"result":"passed"}]}`, "failed"},
+		{`{"status":"completed","summary":["checked",{}],"verification":["read"]}`, "failed"},
+		{`{"status":"completed","summary":[],"verification":["read"]}`, "failed"},
+		{`{"status":"unexpected","summary":"checked"}`, "failed"},
+	} {
+		got := parseExecutionReport(tc.raw, evidence)
+		if got.Status != tc.want {
+			t.Errorf("report %q: status %s, want %s", tc.raw, got.Status, tc.want)
+		}
+		if tc.want == "failed" && (!strings.Contains(got.Summary, "Invalid execution receipt") || strings.Contains(got.Summary, tc.raw) || len(got.Tools) != 1) {
+			t.Errorf("format error must identify the problem and keep actual evidence without nesting the receipt: %+v", got)
+		}
+	}
+
+	t.Run("normalize executor lists and verify only recorded results", func(t *testing.T) {
+		const raw = `{"status":"completed","summary":["Updated search.","Added tests."],
+			"verification":[{"id":"test","command":"claimed command","result":"11 passed"},{"id":"types","result":"passed"}],
+			"remaining":["Manual review"],"tools":[{"name":"builtin_file_read","callID":"test","ok":true}]}`
+		tools := []executionEvidence{
+			toolEvidence(store.ContentPart{Name: tool.CommandSession, CallID: "test", Ok: true,
+				Content: `{"command":"node --test","exitCode":0,"verificationStatus":"passed"}`}),
+			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "types", Ok: true,
+				Content: `{"command":"npm run typecheck","exitCode":0}`}),
+		}
+		result := executionResult(context.Background(), parseExecutionReport(raw, tools), nil)
+		var got executionReport
+		if !result.Ok || json.Unmarshal([]byte(result.Content), &got) != nil || got.Status != "completed" ||
+			got.Summary != "Updated search.\nAdded tests." || !slices.Equal(got.Verification, []string{"test", "types"}) ||
+			string(got.Remaining) != `["Manual review"]` || len(got.Tools) != 2 || got.Tools[0].Command != "node --test" ||
+			strings.Contains(result.Content, "claimed command") || strings.Contains(result.Content, "11 passed") {
+			t.Fatalf("normalized receipt: %s", result.Content)
+		}
+		tools[0].VerificationStatus = "failed"
+		if got := parseExecutionReport(raw, tools); got.Status != "blocked" {
+			t.Fatalf("claimed result overrode failed tool: %+v", got)
+		}
+	})
+
+	t.Run("review uses post-edit evidence and omits exploration", func(t *testing.T) {
+		root := t.TempDir()
+		file := filepath.Join(root, "app.go")
+		read := func(id string) executionEvidence {
+			return toolEvidence(store.ContentPart{Name: tool.FileRead, CallID: id, Ok: true,
+				Content: fmt.Sprintf(`{"path":%q,"content":"private source text"}`, file)})
+		}
+		patch := func(id, path string) executionEvidence {
+			return toolEvidence(store.ContentPart{Name: tool.FilePatch, CallID: id, Ok: true,
+				Content: fmt.Sprintf(`{"projectRoot":%q,"files":[{"path":%q}]}`, root, path)})
+		}
+		tools := []executionEvidence{
+			{Name: tool.FileSearch, CallID: "lookup", OK: true},
+			read("before"),
+			patch("edit", "app.go"),
+			read("read"),
+			patch("docs", "README.md"),
+			{Name: tool.FileRead, CallID: "missing", OK: false},
+			toolEvidence(store.ContentPart{Name: tool.FileSlice, CallID: "slice", Ok: true,
+				Content: fmt.Sprintf(`{"path":%q,"truncated":true,"content":"private excerpt"}`, filepath.Join(root, "README.md"))}),
+		}
+		run := func(ids string) tool.Result {
+			raw := strings.Replace(receipt, `"read"`, ids, 1)
+			return executionResult(context.Background(), parseExecutionReport(raw, tools), nil)
+		}
+		result := run(`"read","slice"`)
+		var review executionReport
+		if !result.Ok || json.Unmarshal([]byte(result.Content), &review) != nil || len(review.Tools) != 5 ||
+			strings.Contains(result.Content, "private") || review.Tools[0].CallID != "edit" ||
+			review.Tools[1].Path != file || review.Tools[1].CallID != "read" || review.Tools[2].CallID != "docs" ||
+			review.Tools[3].CallID != "missing" || review.Tools[3].OK || !review.Tools[4].Truncated {
+			t.Fatalf("review evidence: %s", result.Content)
+		}
+		for _, id := range []string{`"before"`, `"edit"`, `"missing"`} {
+			if result := run(id); result.Ok || !strings.Contains(result.Content, `"status":"blocked"`) {
+				t.Fatalf("accepted invalid evidence %s: %s", id, result.Content)
+			}
+		}
+		tools = append(tools, patch("later", "app.go"))
+		if run(`"read"`).Ok {
+			t.Fatal("old read verified a subsequent edit")
+		}
+
+		check := toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "test", Ok: true,
+			Content: `{"command":"go test ./...","exitCode":0,"verificationStatus":"passed"}`})
+		tools = []executionEvidence{check, patch("edit", "app.go")}
+		if run(`"test"`).Ok {
+			t.Fatal("test before the edit verified the new code")
+		}
+		check.CallID = "rerun"
+		tools = append(tools, check)
+		if !run(`"rerun"`).Ok || run(`"test","rerun"`).Ok {
+			t.Fatal("only the post-edit test should verify the new code")
+		}
+		tools = append(tools, toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "custom", Ok: true,
+			Content: `{"command":"node scripts/check.cjs","exitCode":0}`}))
+		if run(`"custom"`).Ok || !run(`"rerun","custom"`).Ok {
+			t.Fatal("an unclassified command may supplement a check, but cannot establish verification on its own")
+		}
+		for _, name := range []string{tool.TimeGetCurrent, tool.FileList, tool.FileSearch, tool.GitCommit, tool.PlanUpdate} {
+			tools = []executionEvidence{patch("edit", "app.go"), {Name: name, OK: true, CallID: "other"}}
+			if CanVerifyExecution(name, true) || run(`"other"`).Ok {
+				t.Errorf("%s counted as verification", name)
+			}
+		}
+		move := func(name, from, to string) executionEvidence {
+			return toolEvidence(store.ContentPart{Name: name, CallID: "change", Ok: true, Content: fmt.Sprintf(`{"from":%q,"to":%q}`, from, to)})
+		}
+		other := filepath.Join(root, "other.go")
+		rename := toolEvidence(store.ContentPart{Name: tool.CodeRename, CallID: "rename", Ok: true,
+			Content: fmt.Sprintf(`{"operation":"rename","projectRoot":%q,"files":[{"path":"app.go"}]}`, root)})
+		for _, change := range []executionEvidence{
+			move(tool.FileCopy, other, file), move(tool.FileMove, other, file), move(tool.FileMove, file, other),
+			move(tool.FileMove, root, root+"-new"), rename,
+		} {
+			tools = []executionEvidence{read("before"), change, read("after")}
+			if run(`"before"`).Ok || run(`"before","after"`).Ok || !run(`"after"`).Ok {
+				t.Errorf("wrong freshness after %s: %+v", change.Name, change)
+			}
+		}
+		tools = []executionEvidence{read("source"), move(tool.FileCopy, file, other), {Name: tool.FileRead, CallID: "dest", Path: other, OK: true}}
+		if run(`"source"`).Ok || !run(`"source","dest"`).Ok {
+			t.Fatal("copying from a file invalidated an unchanged source")
+		}
+	})
+
+	for _, tc := range []struct {
+		payload  string
+		verified bool
+	}{
+		{`{"fresh":true,"diagnostics":[]}`, true},
+		{`{"fresh":true,"diagnostics":[{"severity":"warning"}]}`, true},
+		{`{"fresh":false,"diagnostics":[]}`, false},
+		{`{"fresh":true,"diagnostics":[],"unsupportedPaths":["notes.txt"]}`, false},
+		{`{"fresh":true,"diagnostics":[{"severity":"error"}]}`, false},
+		{`{"fresh":true,"diagnostics":[],"truncated":true}`, false},
+	} {
+		ev := toolEvidence(store.ContentPart{Name: tool.CodeDiagnostics, CallID: "diag", Ok: true, Content: tc.payload})
+		report := executionReport{Tools: []executionEvidence{ev}, Verification: []string{"diag"}}
+		if report.verified() != tc.verified {
+			t.Errorf("diagnostics %s: %+v", tc.payload, ev)
+		}
+	}
+
+	for _, tc := range []struct {
+		payload  string
+		verified bool
+	}{
+		{`{"command":"go test","exitCode":0,"verificationStatus":"passed"}`, true},
+		{`{"command":"date","exitCode":0}`, false},
+		{`{"command":"go test","exitCode":1}`, false},
+		{`{"command":"go test","exitCode":0,"verificationStatus":"failed"}`, false},
+		{`{"running":true}`, false},
+	} {
+		ev := toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "run", Ok: true, Content: tc.payload})
+		report := executionReport{Tools: []executionEvidence{ev}, Verification: []string{"run"}}
+		if report.verified() != tc.verified {
+			t.Fatalf("evidence: %+v", ev)
+		}
+		report.Verification = []string{"not-run"}
+		if report.verified() {
+			t.Fatal("accepted missing evidence")
 		}
 	}
 }

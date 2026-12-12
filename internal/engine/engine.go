@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -145,17 +146,19 @@ type Engine struct {
 }
 
 type activeTurn struct {
-	localAgent bool
-	external   *externalTurn
-	turnID     string
-	cancel     context.CancelFunc
-	done       chan struct{}
+	toolApprovals map[string]*event.ToolApproval // guarded by Engine.mu, consumed on tool completion
+	localAgent    bool
+	external      *externalTurn
+	turnID        string
+	cancel        context.CancelFunc
+	done          chan struct{}
 
 	mu              sync.Mutex
 	acceptingSteers bool
 	pendingSteers   []pendingSteer
 	steerNotify     chan struct{}
 	checkLocalSteer func() error
+	pauseExecutor   context.CancelFunc
 }
 
 type pendingSteer struct {
@@ -168,6 +171,13 @@ func newActiveTurn(turnID string, cancel context.CancelFunc) *activeTurn {
 }
 
 func (t *activeTurn) notifySteer() {
+	// A local host tool can be waiting for approval while the transport is
+	// processing output. Interrupt both directly after persisting the steer.
+	if t.pauseExecutor != nil {
+		t.acceptingSteers = false
+		t.pauseExecutor()
+		return
+	}
 	select {
 	case t.steerNotify <- struct{}{}:
 	default:
@@ -200,6 +210,7 @@ func (t *activeTurn) consumeSteersOrSeal() []pendingSteer {
 func (t *activeTurn) stopAcceptingSteers() {
 	t.mu.Lock()
 	t.acceptingSteers = false
+	t.pauseExecutor = nil
 	t.mu.Unlock()
 }
 
@@ -461,6 +472,7 @@ func (e *Engine) AudioInputSupported(ctx context.Context, sessionID string) (boo
 }
 
 type resolvedModel struct {
+	execution      *executionSnapshot
 	localAccountID string
 	providerName   string
 	providerBrand  string
@@ -503,6 +515,11 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		return nil, err
 	}
 	resolved.mode = initialMode(sess)
+	if hasExecutionModel(sess) && parentID == "" && (kind != "system" || in.retryOfTurnID != "") {
+		if err := e.configureExecution(ctx, sess, resolved); err != nil {
+			return nil, err
+		}
+	}
 	var client provider.Client
 	if acp.IsProvider(resolved.providerName) {
 		out, err := e.preflightLocal(ctx, &in, sess, resolved, parentID)
@@ -542,6 +559,12 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 			if err := resolved.refreshConfigJSON(); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if resolved.execution != nil {
+		resolved.execution.Config.ConversationSource = resolved.config.ConversationSource
+		if err := resolved.refreshConfigJSON(); err != nil {
+			return nil, err
 		}
 	}
 	switch kind {
@@ -686,27 +709,10 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 		return e.localUsage(ctx, sessionID, resolved.providerName, resolved.localAccountID)
 	}
 	mode := initialMode(sess)
-	var defs []provider.ToolDef
-	if modelSupportsTools(resolved.config) {
-		defs, err = e.toolDefinitions(ctx, sessionID, mode)
-		if err != nil {
-			return nil, err
-		}
-	}
-	req, err := e.builder.BuildForProviderWithTools(
-		ctx,
-		sessionID,
-		resolved.providerName,
-		resolved.model,
-		string(mode),
-		defs,
-		resolved.config,
-	)
+	req, err := e.buildRoleRequest(ctx, sessionID, resolved, mode, hasExecutionModel(sess))
 	if err != nil {
 		return nil, err
 	}
-	req.Config = resolved.config
-	req.Tools = defs
 	if err := e.appendDirectoryAccess(ctx, sessionID, "", mode, &req); err != nil {
 		return nil, err
 	}
@@ -883,16 +889,14 @@ func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, c
 			return nil, fmt.Errorf("%w: unsupported local agent/model", ErrLocalAgent)
 		}
 		cfg := provider.ModelConfig{}
-		brand, protocol, account := "Antigravity", "acp", ""
-		if sess.Provider == codexaccount.Provider {
-			if e.codexAccounts == nil {
-				return nil, ErrLocalAgent
-			}
-			registration, err := e.codexAccounts.Status()
+		adapter := agentAdapters[sess.Provider]
+		var account string
+		if adapter.account != nil {
+			id, err := adapter.account(e, false)
 			if err != nil {
 				return nil, err
 			}
-			brand, protocol, account = "Codex", "codex-app-server", registration.Active
+			account = id
 		}
 		state, err := e.store.GetLocalAgentState(ctx, sess.ID, sess.Provider, account)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -904,7 +908,7 @@ func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, c
 		} else if sess.Provider == acp.Provider {
 			cfg.Capabilities = e.cachedACPCapabilities()
 		}
-		resolved, err := resolvedModelFromParts(sess.Provider, brand, protocol, sess.Model, cfg)
+		resolved, err := resolvedModelFromParts(sess.Provider, adapter.brand, adapter.protocol, sess.Model, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -932,9 +936,14 @@ func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, c
 
 	p, err := e.config.GetProviderProfile(ctx, providerName)
 	if err == nil {
-		if entry, ok := p.ModelByID(model); ok {
+		if entry, ok := p.ModelByID(model); ok && (!entry.Unavailable || !hasExecutionModel(sess)) {
 			return resolvedModelFromParts(providerName, p.Brand, p.Protocol, model, modelConfigFromEntry(entry))
 		}
+	}
+	if hasExecutionModel(sess) {
+		// fallbackModel also rewrites the saved selection. Never replace either
+		// side of an explicitly configured pair, even while estimating usage.
+		return nil, fmt.Errorf("%w: planning model %q unavailable for provider %q", ErrProviderConfig, model, providerName)
 	}
 	// Usage, compaction and other session-wide callers also resolve saved children.
 	// Only look up ownership when a configured model cannot be found.
@@ -1157,7 +1166,7 @@ func (r *resolvedModel) normalizeReasoningOptions() error {
 }
 
 func (r *resolvedModel) refreshConfigJSON() error {
-	cfgJSON, err := json.Marshal(r.config)
+	cfgJSON, err := json.Marshal(turnModelConfig{ModelConfig: r.config, Execution: r.execution})
 	if err != nil {
 		return err
 	}
@@ -1443,6 +1452,19 @@ func (e *Engine) WaitSession(ctx context.Context, sessionID string) error {
 func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved *resolvedModel, client provider.Client, active *activeTurn) {
 	defer e.wg.Done()
 	ctx = context.WithValue(ctx, parentTurnModelKey{}, resolved)
+	if resolved.execution != nil {
+		flow := &orchestration{active: active, model: resolved.execution}
+		ctx = context.WithValue(ctx, orchestrationKey{}, flow)
+		defer func() {
+			if flow.executor != nil {
+				flow.executor.closeExecutor(e)
+			}
+		}()
+		if resolved.execution.Config.LocalAgent != nil {
+			stop := context.AfterFunc(e.auxCtx, active.cancel)
+			defer stop()
+		}
+	}
 
 	var parts turnPartAccumulator
 	var status store.TurnStatus
@@ -1456,10 +1478,8 @@ func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved
 			return
 		}
 	}
-	if resolved.providerName == codexaccount.Provider {
-		status, errMsg, mode = e.streamCodexTurn(ctx, sessionID, turnID, resolved, &parts, active)
-	} else if acp.IsProvider(resolved.providerName) {
-		status, errMsg, mode = e.streamLocalTurn(ctx, sessionID, turnID, resolved, &parts, active)
+	if acp.IsProvider(resolved.providerName) {
+		status, errMsg, mode = e.runHostedTurn(ctx, hostedTurn{sessionID, turnID, resolved, &parts, active})
 	} else {
 		status, errMsg, mode = e.streamTurn(ctx, sessionID, turnID, resolved, client, &parts, active)
 	}
@@ -1584,15 +1604,16 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 		return
 	}
 
-	var cfg provider.ModelConfig
+	var snapshot turnModelConfig
 	if len(res.Input.ModelConfig) > 0 {
-		if err := json.Unmarshal(res.Input.ModelConfig, &cfg); err != nil {
+		if err := json.Unmarshal(res.Input.ModelConfig, &snapshot); err != nil {
 			e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, fmt.Sprintf("model config: %v", err), nil)
 			return
 		}
 	}
+	cfg := snapshot.ModelConfig
 	if acp.IsProvider(res.Input.Provider) {
-		resolved := &resolvedModel{providerName: res.Input.Provider, model: res.Input.Model, mode: res.Input.Mode, protocol: "acp", config: cfg, configJSON: res.Input.ModelConfig}
+		resolved := &resolvedModel{providerName: res.Input.Provider, model: res.Input.Model, mode: res.Input.Mode, protocol: agentAdapters[res.Input.Provider].protocol, config: cfg, configJSON: res.Input.ModelConfig, execution: snapshot.Execution}
 		e.wg.Add(1)
 		go e.runTurn(turnCtx, sessionID, res.Turn.ID, resolved, nil, active)
 		return
@@ -1608,6 +1629,7 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 		return
 	}
 	resolved := &resolvedModel{
+		execution:     snapshot.Execution,
 		providerName:  res.Input.Provider,
 		providerBrand: profile.Brand,
 		protocol:      profile.Protocol,
@@ -1918,6 +1940,7 @@ func (e *Engine) commitTurnPartsWithStatus(
 	}
 	commitParts := parts.PartsRange(parts.committedParts, upto)
 	if _, err := e.store.AppendTurnOutput(context.Background(), store.AppendTurnOutputInput{
+		Execution:     parts.execution,
 		TurnID:        turnID,
 		Parts:         commitParts,
 		ProviderState: store.CloneProviderState(state),
@@ -1930,6 +1953,10 @@ func (e *Engine) commitTurnPartsWithStatus(
 }
 
 func (e *Engine) buildProviderRequest(ctx context.Context, sessionID string, resolved *resolvedModel, mode store.AgentMode) (provider.Request, error) {
+	return e.buildRoleRequest(ctx, sessionID, resolved, mode, resolved.execution != nil)
+}
+
+func (e *Engine) buildRoleRequest(ctx context.Context, sessionID string, resolved *resolvedModel, mode store.AgentMode, planning bool) (provider.Request, error) {
 	var defs []provider.ToolDef
 	if modelSupportsTools(resolved.config) {
 		var err error
@@ -1937,6 +1964,9 @@ func (e *Engine) buildProviderRequest(ctx context.Context, sessionID string, res
 		if err != nil {
 			return provider.Request{}, err
 		}
+	}
+	if planning {
+		defs = planningTools(ctx, defs)
 	}
 	req, err := e.builder.BuildForProviderWithTools(
 		ctx,
@@ -1952,6 +1982,9 @@ func (e *Engine) buildProviderRequest(ctx context.Context, sessionID string, res
 	}
 	req.Config = resolved.config
 	req.Tools = defs
+	if planning {
+		req.System += leadInstruction(ctx)
+	}
 	return req, nil
 }
 
@@ -2229,6 +2262,14 @@ func (e *Engine) consumeStream(
 				if part == "" {
 					part = provider.PartText
 				}
+				if parts.execution {
+					// The executor's final text is a receipt for the planner. Only
+					// its actual tool calls and results appear in the transcript.
+					if part == provider.PartText {
+						parts.receipt.WriteString(chunk.Delta)
+					}
+					continue
+				}
 				if part != provider.PartText && part != provider.PartThought {
 					continue
 				}
@@ -2250,6 +2291,9 @@ func (e *Engine) consumeStream(
 }
 
 func mergeUsageInfo(dst *provider.UsageInfo, src provider.UsageInfo) {
+	if src.Cost != nil {
+		dst.Cost = src.Cost
+	}
 	if src.InputUncachedTokens != 0 {
 		dst.InputUncachedTokens = src.InputUncachedTokens
 	}
@@ -2277,18 +2321,38 @@ func (e *Engine) recordUsage(
 	if usage.Empty() && requestCount <= 0 {
 		return
 	}
-	e.recordUsageInput(ctx, sessionID, store.UsageRecordInput{
+	execution := activeExecution(ctx)
+	if execution != nil && estimatedInputTokens > 0 {
+		if actual := usage.InputUncachedTokens + usage.InputCachedTokens + usage.CacheCreationTokens; actual > 0 {
+			execution.inputFactor = float64(actual) / float64(estimatedInputTokens)
+		}
+	}
+	in := usageRecord(turnID, providerName, model, usage, requestCount)
+	in.AccountingOnly = execution != nil
+	in.EstimatedInputTokens = estimatedInputTokens
+	e.recordUsageInput(ctx, sessionID, in)
+}
+
+func usageRecord(turnID, providerName, model string, usage provider.UsageInfo, requestCount int) store.UsageRecordInput {
+	return store.UsageRecordInput{
 		TurnID:                turnID,
 		Provider:              providerName,
 		Model:                 model,
-		EstimatedInputTokens:  estimatedInputTokens,
 		RequestCount:          requestCount,
 		InputUncachedTokens:   usage.InputUncachedTokens,
 		InputCachedTokens:     usage.InputCachedTokens,
 		CacheCreationTokens:   usage.CacheCreationTokens,
 		OutputContentTokens:   usage.OutputContentTokens,
 		OutputReasoningTokens: usage.OutputReasoningTokens,
-	})
+	}
+}
+
+// Summaries and approval reviews use isolated contexts. Charge the session
+// and turn without replacing the live prompt size or its calibration.
+func (e *Engine) recordIsolatedUsage(ctx context.Context, sessionID, turnID string, model *resolvedModel, usage provider.UsageInfo) {
+	in := usageRecord(turnID, model.providerName, model.model, usage, 1)
+	in.AccountingOnly = true
+	e.recordUsageInput(context.WithoutCancel(ctx), sessionID, in)
 }
 
 func (e *Engine) recordUsageInput(ctx context.Context, sessionID string, in store.UsageRecordInput) {
@@ -2393,18 +2457,23 @@ func mergeStreamEvents(previous, next event.Event) (event.Event, bool) {
 
 func (e *Engine) executePendingTools(ctx context.Context, sessionID, turnID string, currentMode store.AgentMode, allowedTools []provider.ToolDef, parts *turnPartAccumulator) (store.TurnStatus, string, store.AgentMode, bool) {
 	calls := parts.PendingToolCalls()
+	flow := currentOrchestration(ctx)
 	if len(calls) == 0 {
 		return store.TurnFailed, "provider finished with tool_calls but emitted no complete tool call", currentMode, false
 	}
 	nextMode := currentMode
 	modeChanged := false
 	contextChanged := false
+	// Reject the whole mixed batch so a direct edit cannot race ahead of its handoff.
+	mixedPlan := flow != nil && !parts.execution && len(calls) > 1 && slices.ContainsFunc(calls, func(c tool.Call) bool {
+		return c.Name == exitPlanTool
+	})
 	for index := 0; index < len(calls); {
 		if ctx.Err() != nil {
 			return store.TurnCancelled, "", nextMode, modeChanged
 		}
 		end := index
-		for end < len(calls) && end-index < maxParallelFileReads && parallelFileRead(calls[end], allowedTools) {
+		for !mixedPlan && end < len(calls) && end-index < maxParallelFileReads && parallelFileRead(calls[end], allowedTools) {
 			end++
 		}
 		if end-index > 1 {
@@ -2427,7 +2496,22 @@ func (e *Engine) executePendingTools(ctx context.Context, sessionID, turnID stri
 			Phase:     "running",
 		})
 		previousMode := nextMode
-		result, updatedMode, changed := e.dispatchToolCall(ctx, sessionID, turnID, nextMode, allowedTools, call)
+		var result tool.Result
+		updatedMode, changed := nextMode, false
+		switch {
+		case mixedPlan:
+			result = tool.Result{Content: "No calls in this batch ran. Use direct tools or submit builtin_exit_plan_mode alone."}
+		case flow != nil && !tool.HasDefinition(allowedTools, call.Name):
+			result = toolNotAllowedResult(call, nextMode)
+		case flow != nil && !parts.execution && call.Name == exitPlanTool:
+			wasDelegated := flow.delegated
+			result = e.handoffPlan(ctx, flow, call)
+			changed = flow.delegated != wasDelegated
+		case parts.execution && flow.stopReason() != "":
+			result = tool.Result{Content: flow.stopReason()}
+		default:
+			result, updatedMode, changed = e.dispatchToolCall(ctx, sessionID, turnID, nextMode, allowedTools, call)
+		}
 		nextMode = updatedMode
 		modeChanged = modeChanged || nextMode != previousMode
 		contextChanged = contextChanged || changed
@@ -2550,6 +2634,7 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 	var result tool.Result
 	var commandState *commandApprovalState
 	var commandAccess *tool.CommandProjectAccess
+	var autoReason string
 	risk, classified, err := e.classifyToolCall(sessionID, &call)
 	if err != nil {
 		return tool.Result{CallID: call.CallID, Name: call.Name, Ok: false, Content: err.Error()}
@@ -2589,9 +2674,10 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 		required, err := e.toolCallApprovalRequired(ctx, sessionID, policy.mode, risk, approvalDetails)
 		if commandAccess != nil {
 			required = true
-		}
-		if commandAccess != nil {
 			call.CommandSandbox = tool.CommandSandboxEnforce
+		} else if required && policy.mode == store.ApprovalAuto && risk.AutoHostQuery {
+			required = false
+			call.CommandSandbox = tool.CommandSandboxHostQuery
 		}
 		call.CommandStateKey = commandSandboxStateKey(project, sessionID)
 		if call.Name == tool.CommandRun && err == nil && required {
@@ -2604,6 +2690,7 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 		} else if call.Name == tool.CommandRun && call.CommandSandbox == tool.CommandSandboxEnforce && commandAccess == nil {
 			if boundaryFailure, failed := tool.CommandBoundaryFailure(call, risk); failed {
 				result = boundaryFailure
+				e.recordApprovalDecision(sessionID, approvalDiagnostic{"pudding", "command", "sandbox_boundary"}, "blocked", time.Time{})
 			}
 		}
 		commandGrantKey := ""
@@ -2643,6 +2730,18 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 				}
 			}
 		}
+		if !required && call.Name == tool.CommandRun {
+			switch {
+			case call.CommandGrant != nil:
+				autoReason = "session_grant"
+			case call.CommandSandbox == tool.CommandSandboxHostQuery:
+				autoReason = "host_process_query"
+			case policy.mode == store.ApprovalFull:
+				autoReason = "full_access"
+			default:
+				autoReason = "sandbox_low_risk"
+			}
+		}
 		if result.CallID == "" && result.Name == "" && required {
 			if call.Name == tool.CommandRun {
 				if approvalDetails == nil {
@@ -2651,13 +2750,11 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 				approvalDetails["sessionGrantMissReason"] = reuseMissReason
 			}
 			var approved bool
-			result, approved = e.requestToolCallApproval(ctx, sessionID, turnID, call, risk, project, approvalDetails, commandGrantKey, commandState, commandAccess)
-			if approved {
-				if call.Name == tool.CommandRun && call.CommandSandbox == tool.CommandSandboxEnforce {
-					execution, _ := tool.RequestedCommandExecution(call.Args)
-					if execution == tool.CommandExecutionHost {
-						call.CommandSandbox = tool.CommandSandboxBypass
-					}
+			result, approved = e.requestToolCallApproval(ctx, sessionID, turnID, call, risk, policy, approvalDetails, commandGrantKey, commandState, commandAccess)
+			if approved && call.Name == tool.CommandRun && call.CommandSandbox == tool.CommandSandboxEnforce {
+				execution, _ := tool.RequestedCommandExecution(call.Args)
+				if execution == tool.CommandExecutionHost {
+					call.CommandSandbox = tool.CommandSandboxBypass
 				}
 			}
 		}
@@ -2666,6 +2763,11 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 		}
 	}
 	if result.CallID == "" && result.Name == "" {
+		if flow := activeExecution(ctx); flow != nil {
+			if reason := flow.stopReason(); reason != "" {
+				return approvalToolResult(call, false, map[string]any{"ok": false, "reason": reason})
+			}
+		}
 		if commandState != nil && !e.commandApprovalStillCurrent(ctx, sessionID, turnID, mode, commandState) {
 			return approvalToolResult(call, false, map[string]any{"ok": false, "reason": "approval_context_changed", "detail": "Command permissions or project changed; submit the command again."})
 		}
@@ -2673,6 +2775,9 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 			if err := commandAccess.Validate(); err != nil {
 				return approvalToolResult(call, false, map[string]any{"ok": false, "reason": "approval_context_changed", "detail": err.Error()})
 			}
+		}
+		if autoReason != "" {
+			e.recordAutoApproval(sessionID, "pudding", "command", autoReason)
 		}
 		result = e.callTrackedTool(ctx, sessionID, turnID, mode, call)
 	}
@@ -3230,6 +3335,9 @@ func toolNotAllowedResult(call tool.Call, mode store.AgentMode) tool.Result {
 }
 
 type turnPartAccumulator struct {
+	execution      bool
+	nativeCallIDs  map[string]string
+	receipt        strings.Builder
 	parts          []store.ContentPart
 	committedParts int
 	toolPartByKey  map[string]int
@@ -3288,7 +3396,11 @@ func (a *turnPartAccumulator) AppendTool(chunk provider.ToolCallChunk) (string, 
 	partIndex, ok := a.toolPartByKey[key]
 	if !ok {
 		callID := chunk.CallID
-		if callID == "" {
+		if a.nativeCallIDs != nil {
+			// The executor API can reuse the planner's call IDs. Give every
+			// tool one stable transcript ID, even before the native ID arrives.
+			callID = store.NewID("call")
+		} else if callID == "" {
 			callID = a.syntheticToolCallID(chunk.Index)
 		}
 		a.parts = append(a.parts, store.ContentPart{
@@ -3301,7 +3413,11 @@ func (a *turnPartAccumulator) AppendTool(chunk provider.ToolCallChunk) (string, 
 	}
 	part := &a.parts[partIndex]
 	if chunk.CallID != "" {
-		part.CallID = chunk.CallID
+		if a.nativeCallIDs != nil {
+			a.nativeCallIDs[part.CallID] = chunk.CallID
+		} else {
+			part.CallID = chunk.CallID
+		}
 	}
 	if part.CallID == "" {
 		part.CallID = a.syntheticToolCallID(chunk.Index)
@@ -3362,6 +3478,7 @@ func (a *turnPartAccumulator) AppendToolResult(result tool.Result) {
 		MCPResult:    append(json.RawMessage(nil), result.MCPResult...),
 		SummaryKind:  result.SummaryKind,
 		SummaryCount: result.SummaryCount,
+		Approval:     result.Approval,
 		Attachments:  store.NormalizeAttachments(result.Attachments),
 	})
 }

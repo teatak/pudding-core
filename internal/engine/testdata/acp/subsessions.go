@@ -1,12 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
-	"time"
+
+	"github.com/teatak/pudding-core/internal/engine/testdata/host"
 )
 
 // Finish the dispatching turn so the first result is delivered with the next
@@ -14,37 +13,12 @@ import (
 type fixtureCollaboration struct{ url, token, child string }
 
 func (f *fixtureCollaboration) call(tool string, args any, dest any) error {
-	raw, err := json.Marshal(map[string]any{"id": 1, "jsonrpc": "2.0", "method": "tools/call", "params": map[string]any{"name": "run_tool", "arguments": map[string]any{"tool": "builtin_subagent_" + tool, "arguments": args}}})
+	blocks, err := host.Call(f.url, f.token, "builtin_subagent_"+tool, args)
 	if err != nil {
 		return err
-	}
-	req, err := http.NewRequest("POST", f.url, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+f.token)
-	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	var msg struct {
-		Result struct {
-			IsError bool
-			Content []struct{ Text string }
-		}
-		Error json.RawMessage
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
-		return err
-	}
-	if msg.Result.IsError || len(msg.Result.Content) == 0 {
-		return fmt.Errorf("%s: %s %+v", tool, msg.Error, msg.Result.Content)
 	}
 	if dest != nil {
-		return json.Unmarshal([]byte(msg.Result.Content[0].Text), dest)
+		return json.Unmarshal([]byte(blocks[0]), dest)
 	}
 	return nil
 }

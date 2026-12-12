@@ -224,6 +224,39 @@ func TestProjectsUseLatestSessionActivity(t *testing.T) {
 	}
 }
 
+func TestSessionExecutionModelPersistsIndependently(t *testing.T) {
+	st, path := openTestStore(t)
+	ctx := context.Background()
+	executor := store.ExecutionModel{Provider: "mock", Model: "same", ReasoningEffort: "high"}
+	sess, err := st.CreateSessionOnce(ctx, "pair", &store.Session{Provider: "mock", Model: "same", ExecutionModel: &executor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	low := "low"
+	if _, err := st.UpdateSession(ctx, sess.ID, store.SessionUpdate{ReasoningEffort: &low}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	got, err := st.GetSession(ctx, sess.ID)
+	if err != nil || got.ExecutionModel == nil || *got.ExecutionModel != executor || got.ReasoningEffort != low {
+		t.Fatalf("after restart: %+v, %v", got, err)
+	}
+	if _, err = st.UpdateSession(ctx, sess.ID, store.SessionUpdate{ExecutionModel: &store.ExecutionModel{Model: "missing provider"}}); !errors.Is(err, store.ErrInvalidSession) {
+		t.Fatalf("incomplete execution selection: %v", err)
+	}
+	got, err = st.UpdateSession(ctx, sess.ID, store.SessionUpdate{ExecutionModel: &store.ExecutionModel{Disabled: true}})
+	if err != nil || got.ExecutionModel == nil || !got.ExecutionModel.Disabled || got.ReasoningEffort != low {
+		t.Fatalf("disable: %+v, %v", got, err)
+	}
+}
+
 func TestSessionReasoningEffortPersistsAndClearsOnModelChange(t *testing.T) {
 	st, path := openTestStore(t)
 	ctx := context.Background()

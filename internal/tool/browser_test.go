@@ -18,29 +18,63 @@ import (
 )
 
 func TestBuiltinBrowserObservePagination(t *testing.T) {
-	next := 120
+	next, nextText := 120, 6007
 	fake := &fakeToolBrowser{observation: browser.ObserveResult{
+		TextMode: "viewport", TextOffset: 6000, NextTextOffset: &nextText, TextChars: 7000, Truncated: true,
 		Elements:      []browser.ObservedElement{{Index: 100, Tag: "button", Selector: "#create"}},
 		TotalElements: 125, NextOffset: &next,
 	}}
 	runner := NewBuiltinRunner(WithBrowser(fake))
-	res := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","maxElements":20,"offset":100}`)})
-	if !res.Ok || fake.observeOptions.Offset != 100 || fake.observeOptions.MaxElements != 20 {
+	res := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","maxElements":20,"offset":100,"textMode":"viewport","textOffset":6000,"maxTextChars":7}`)})
+	if !res.Ok || fake.observeOptions != (browser.ObserveOptions{Offset: 100, MaxElements: 20, TextMode: "viewport", TextOffset: 6000, MaxTextChars: 7}) {
 		t.Fatalf("observation options lost: %+v result=%+v", fake.observeOptions, res)
 	}
 	observation := decodeToolResult(t, res)["observation"].(map[string]any)
 	if observation["totalElements"] != float64(125) || observation["nextOffset"] != float64(120) {
 		t.Fatalf("pagination lost: %+v", observation)
 	}
+	if observation["textMode"] != "viewport" || observation["textOffset"] != float64(6000) || observation["nextTextOffset"] != float64(6007) {
+		t.Fatalf("text pagination lost: %+v", observation)
+	}
 	fake.observation.NextOffset = nil
+	fake.observation.NextTextOffset = nil
+	fake.observation.Truncated = false
 	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","offset":120}`)})
 	observation = decodeToolResult(t, res)["observation"].(map[string]any)
 	if next, exists := observation["nextOffset"]; !exists || next != nil {
 		t.Fatalf("last page must have explicit null nextOffset: %+v", observation)
 	}
-	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","offset":-1}`)})
-	if res.Ok || fake.observeOptions.Offset != 120 {
-		t.Fatalf("invalid offset reached browser: %+v result=%+v", fake.observeOptions, res)
+	if next, exists := observation["nextTextOffset"]; !exists || next != nil {
+		t.Fatalf("last text page must have explicit null nextTextOffset: %+v", observation)
+	}
+	for _, start := range []int{0, 50} {
+		res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","offset":120,"maxElements":1,"optionOffset":` + strconv.Itoa(start) + `}`)})
+		opts := fake.observeOptions
+		if !res.Ok || opts.OptionOffset == nil || *opts.OptionOffset != start || opts.Offset != 120 || opts.MaxElements != 1 {
+			t.Fatalf("option page lost: %+v result=%+v", opts, res)
+		}
+	}
+	for _, args := range []string{`{"tabID":"tab_1","offset":-1}`, `{"tabID":"tab_1","textOffset":-1}`, `{"tabID":"tab_1","optionOffset":-1}`, `{"tabID":"tab_1","textMode":"other"}`, `{"tabID":"tab_1","include":"other"}`, `{"tabID":"tab_1","query":"  "}`} {
+		res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(args)})
+		if res.Ok || !strings.Contains(res.Content, "invalid_arguments") || fake.observeOptions.Offset != 120 {
+			t.Fatalf("invalid arguments reached browser: %+v result=%+v", fake.observeOptions, res)
+		}
+	}
+	fake.observation = browser.ObserveResult{Include: "text", Query: "骑车", Text: "[0] 骑车🚲"}
+	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","include":"text","query":"骑车"}`)})
+	if !res.Ok || fake.observeOptions.Include != "text" || fake.observeOptions.Query != "骑车" || res.SummaryKind != SummaryReadChars || res.SummaryCount != 7 {
+		t.Fatalf("text-only observe lost filters or character count: %+v result=%+v", fake.observeOptions, res)
+	}
+	observation = decodeToolResult(t, res)["observation"].(map[string]any)
+	if observation["include"] != "text" || observation["query"] != "骑车" || observation["text"] != "[0] 骑车🚲" {
+		t.Fatalf("lost search result: %+v", observation)
+	}
+	fake.observation = browser.ObserveResult{Include: "table", Table: &browser.ObservedTable{
+		Index: 1, Count: 2, Headers: []string{"Order", "Cost"}, Rows: [][]string{{"A", "12"}, {"B", "16"}}, TotalRows: 2,
+	}}
+	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","include":"table","tableIndex":1}`)})
+	if !res.Ok || fake.observeOptions.Include != "table" || fake.observeOptions.TableIndex == nil || *fake.observeOptions.TableIndex != 1 || res.SummaryCount != 2 || !strings.Contains(res.Content, `"rows":[["A","12"],["B","16"]]`) {
+		t.Fatalf("lost structured table: %+v result=%+v", fake.observeOptions, res)
 	}
 }
 
@@ -49,6 +83,34 @@ func TestBuiltinBrowserScreenshotRejectsFullPage(t *testing.T) {
 	res := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserScreenshot, Args: json.RawMessage(`{"tabID":"tab_1","fullPage":true}`)})
 	if res.Ok || !strings.Contains(res.Content, "Full-page screenshots are not supported") || len(res.Attachments) != 0 {
 		t.Fatalf("expected explicit full-page rejection: %+v", res)
+	}
+}
+
+func TestBuiltinBrowserScreenshotClip(t *testing.T) {
+	clip := browser.Bounds{X: 48, Y: 36, Width: 120, Height: 60}
+	var imageData bytes.Buffer
+	if err := png.Encode(&imageData, image.NewNRGBA(image.Rect(0, 0, 240, 120))); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeToolBrowser{screenshot: browser.ScreenshotResult{
+		Tab:  browser.TabSnapshot{ID: "tab_1", SessionID: "sess_browser"},
+		MIME: "image/png", DataBase64: base64.StdEncoding.EncodeToString(imageData.Bytes()),
+		Width: 240, Height: 120, CaptureBounds: clip, ViewportWidth: 1252, ViewportHeight: 994, DeviceScaleFactor: 2,
+	}}
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()), WithBrowser(fake))
+	call := Call{SessionID: "sess_browser", Name: BrowserScreenshot, Args: json.RawMessage(`{"tabID":"tab_1","clip":{"x":48,"y":36,"width":0,"height":60}}`)}
+	if res := runner.Call(context.Background(), call); res.Ok || !strings.Contains(res.Content, "invalid_arguments") || fake.shotOptions.Clip != nil {
+		t.Fatalf("invalid clip reached the browser: %+v", res)
+	}
+	call.Args = json.RawMessage(`{"tabID":"tab_1","clip":{"x":48,"y":36,"width":120,"height":60}}`)
+	res := runner.Call(context.Background(), call)
+	if !res.Ok || fake.shotOptions.Clip == nil || *fake.shotOptions.Clip != clip || len(res.Attachments) != 1 {
+		t.Fatalf("screenshot region not passed through: %+v %+v", fake.shotOptions, res)
+	}
+	payload := decodeToolResult(t, res)
+	bounds := payload["captureBounds"].(map[string]any)
+	if bounds["x"] != clip.X || bounds["y"] != clip.Y || payload["modelWidth"] != float64(240) || payload["modelHeight"] != float64(120) {
+		t.Fatalf("lost region origin or native detail: %+v", payload)
 	}
 }
 
@@ -152,7 +214,7 @@ func TestBuiltinBrowserStatusListsSessionTabs(t *testing.T) {
 	runner := NewBuiltinRunner(WithBrowser(&fakeToolBrowser{
 		tabs: []browser.TabSnapshot{
 			{ID: "tab_old", SessionID: "sess_browser", URL: "https://old.example", Title: "Old", UpdatedAt: now.Add(-time.Minute)},
-			{ID: "tab_new", SessionID: "sess_browser", URL: "https://new.example", Title: "New", UpdatedAt: now},
+			{ID: "tab_new", SessionID: "sess_browser", URL: "https://new.example", Title: "New", UpdatedAt: now, FaviconURL: "data:image/png;base64,AAAA"},
 		},
 	}))
 
@@ -167,6 +229,10 @@ func TestBuiltinBrowserStatusListsSessionTabs(t *testing.T) {
 	payload := decodeToolResult(t, res)
 	if payload["has_tab"] != true || payload["tab_count"] != float64(2) || len(payload["tabs"].([]any)) != 2 {
 		t.Fatalf("unexpected status payload: %+v", payload)
+	}
+	view := ModelResultContent(res.Name, res.Ok, res.Content, "turn", "call", true)
+	if !strings.Contains(res.Content, "data:image/png;base64,AAAA") || strings.Contains(view, "faviconURL") {
+		t.Fatal("tab icon should remain available only in the original result")
 	}
 }
 
@@ -309,6 +375,7 @@ type fakeToolBrowser struct {
 	observation     browser.ObserveResult
 	observeOptions  browser.ObserveOptions
 	screenshot      browser.ScreenshotResult
+	shotOptions     browser.ScreenshotOptions
 	tabs            []browser.TabSnapshot
 	releasedTabIDs  []string
 	closedSession   string
@@ -406,11 +473,15 @@ func (f *fakeToolBrowser) Observe(_ context.Context, sessionID, tabID string, op
 	f.observeOptions = options
 	out := f.observation
 	out.Tab = browser.TabSnapshot{ID: tabID, SessionID: sessionID}
-	out.Title, out.URL, out.Text = "Example", "https://example.com", "Example"
+	out.Title, out.URL = "Example", "https://example.com"
+	if out.Text == "" && out.Include == "" {
+		out.Text = "Example"
+	}
 	return out, nil
 }
 
-func (f *fakeToolBrowser) Screenshot(context.Context, string, string, browser.ScreenshotOptions) (browser.ScreenshotResult, error) {
+func (f *fakeToolBrowser) Screenshot(_ context.Context, _, _ string, opts browser.ScreenshotOptions) (browser.ScreenshotResult, error) {
+	f.shotOptions = opts
 	return f.screenshot, nil
 }
 

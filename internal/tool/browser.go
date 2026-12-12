@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/browser"
@@ -78,29 +79,20 @@ func (r *BuiltinRunner) browserObserve(ctx context.Context, call Call) Result {
 		return res
 	}
 	var args struct {
-		WindowID     string `json:"windowID"`
-		TabID        string `json:"tabID"`
-		MaxTextChars int    `json:"maxTextChars"`
-		FrameID      string `json:"frameID"`
-		MaxElements  int    `json:"maxElements"`
-		Offset       int    `json:"offset"`
+		browser.ObserveOptions
+		TabID string `json:"tabID"`
 	}
 	if err := decodeStructToolArgs(call.Args, &args); err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
-	if args.Offset < 0 {
-		return toolJSONError(out, "invalid_arguments", "offset must be non-negative")
+	if err := args.Validate(); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
 	tabID, err := r.browserResolveTabID(ctx, call.SessionID, args.TabID)
 	if err != nil {
 		return browserToolError(out, err)
 	}
-	result, err := r.browser.Observe(ctx, call.SessionID, tabID, browser.ObserveOptions{
-		WindowID: args.WindowID, FrameID: args.FrameID,
-		MaxTextChars: args.MaxTextChars,
-		MaxElements:  args.MaxElements,
-		Offset:       args.Offset,
-	})
+	result, err := r.browser.Observe(ctx, call.SessionID, tabID, args.ObserveOptions)
 	if err != nil {
 		return browserToolError(out, err)
 	}
@@ -111,6 +103,12 @@ func (r *BuiltinRunner) browserObserve(ctx context.Context, call Call) Result {
 	out.Content = jsonString(map[string]any{"ok": true, "observation": result})
 	out.SummaryKind = SummaryReturnedItems
 	out.SummaryCount = len(result.Elements)
+	if result.Table != nil {
+		out.SummaryCount = len(result.Table.Rows)
+	} else if len(result.Elements) == 0 && (result.Text != "" || result.Include == "text") {
+		out.SummaryKind = SummaryReadChars
+		out.SummaryCount = utf8.RuneCountInString(result.Text)
+	}
 	return out
 }
 
@@ -120,7 +118,7 @@ func (r *BuiltinRunner) browserScreenshot(ctx context.Context, call Call) Result
 		return res
 	}
 	var args struct {
-		WindowID string `json:"windowID"`
+		browser.ScreenshotOptions
 		TabID    string `json:"tabID"`
 		FullPage bool   `json:"fullPage"` // Decode only to reject unsupported legacy requests.
 	}
@@ -130,12 +128,15 @@ func (r *BuiltinRunner) browserScreenshot(ctx context.Context, call Call) Result
 	if args.FullPage {
 		return toolJSONError(out, "invalid_arguments", "Full-page screenshots are not supported. Capture the viewport and scroll for more content.")
 	}
+	if err := args.Validate(); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
 
 	tabID, err := r.browserResolveTabID(ctx, call.SessionID, args.TabID)
 	if err != nil {
 		return browserToolError(out, err)
 	}
-	result, err := r.browser.Screenshot(ctx, call.SessionID, tabID, browser.ScreenshotOptions{WindowID: args.WindowID})
+	result, err := r.browser.Screenshot(ctx, call.SessionID, tabID, args.ScreenshotOptions)
 	if err != nil {
 		return browserToolError(out, err)
 	}
@@ -534,14 +535,8 @@ func (r *BuiltinRunner) browserClose(ctx context.Context, call Call) Result {
 		if err := r.browser.ReleaseTab(ctx, call.SessionID, requestedTabID); err != nil && !errors.Is(err, browser.ErrTabNotFound) {
 			return browserToolError(out, err)
 		}
-		if r.browserLifecycle != nil {
-			if err := r.browserLifecycle.BrowserTabClosed(ctx, call.SessionID, requestedTabID); err != nil {
-				return browserToolError(out, err)
-			}
-		} else if r.browserState != nil {
-			if err := r.browserState.DeleteBrowserState(ctx, call.SessionID, requestedTabID); err != nil {
-				return browserToolError(out, err)
-			}
+		if err := r.forgetClosedBrowserTab(ctx, call.SessionID, requestedTabID); err != nil {
+			return browserToolError(out, err)
 		}
 		remaining, err := r.browserTabs(ctx, call.SessionID)
 		if err != nil {
@@ -561,6 +556,11 @@ func (r *BuiltinRunner) browserClose(ctx context.Context, call Call) Result {
 		closed++
 	}
 	if err := r.browser.CloseSessionBrowser(ctx, call.SessionID); err != nil {
+		for _, tabID := range browser.ClosedTabIDs(err) {
+			if stateErr := r.forgetClosedBrowserTab(ctx, call.SessionID, tabID); stateErr != nil {
+				return browserToolError(out, errors.Join(err, stateErr))
+			}
+		}
 		return browserToolError(out, err)
 	}
 	if r.browserLifecycle != nil {
@@ -577,6 +577,16 @@ func (r *BuiltinRunner) browserClose(ctx context.Context, call Call) Result {
 	out.SummaryKind = SummaryReturnedFields
 	out.SummaryCount = 3
 	return out
+}
+
+func (r *BuiltinRunner) forgetClosedBrowserTab(ctx context.Context, sessionID, tabID string) error {
+	if r.browserLifecycle != nil {
+		return r.browserLifecycle.BrowserTabClosed(ctx, sessionID, tabID)
+	}
+	if r.browserState != nil {
+		return r.browserState.DeleteBrowserState(ctx, sessionID, tabID)
+	}
+	return nil
 }
 
 func browserBaseResult(call Call) Result {
@@ -706,6 +716,8 @@ func browserToolError(out Result, err error) Result {
 	}
 	payload := map[string]any{"ok": false, "reason": reason, "detail": detail}
 	switch reason {
+	case "browser_close_cancelled":
+		payload["nextStep"] = "The user chose to stay. Do not retry closing. Check browser status for remaining tabs."
 	case "element_stale", "element_ambiguous", "browser_frame_expired":
 		payload["nextStep"] = "Observe the current page or frame again and use its unique element ref."
 	case "observation_stale":

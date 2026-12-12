@@ -343,6 +343,8 @@ type ToolCallChunk struct {
 }
 
 type UsageInfo struct {
+	// Cost is the actual amount reported in the provider's own billing units.
+	Cost                  *float64
 	InputUncachedTokens   int
 	InputCachedTokens     int
 	CacheCreationTokens   int

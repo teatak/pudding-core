@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ type ToolRisk struct {
 	LowRisk              bool                `json:"lowRisk,omitempty"`
 	ApprovalReasons      []string            `json:"approvalReasons,omitempty"`
 	ApprovalTriggers     map[string][]string `json:"-"`
+	AutoHostQuery        bool                `json:"-"`
 	hostAccessRequired   bool
 	requiredProjectPaths []string
 }
@@ -392,7 +394,7 @@ func classifyCommandCall(raw json.RawMessage, projectDirs []string, managedDirs 
 		if !executableAllowed && !isBareCommand(argv[0]) {
 			outsidePaths = append(outsidePaths, commandPathsOutsideProject([]string{argv[0]}, effectiveCWD, projectDirs)...)
 		}
-		sensitive := !executableAllowed || commandRequiresApproval(argv) || commandNeedsHostAccess(argv) || strings.Contains(argv[0], "$")
+		sensitive := !executableAllowed || commandRequiresApproval(argv, cmd.call) || commandNeedsHostAccess(argv) || strings.Contains(argv[0], "$")
 		commandLowRisk := !sensitive && len(outsidePaths) == 0
 		risk.LowRisk = risk.LowRisk && commandLowRisk
 		subject := commandOperation
@@ -498,6 +500,9 @@ func classifyCommandCall(raw json.RawMessage, projectDirs []string, managedDirs 
 		risk.Summary = "Run destructive project command: " + compactShellCommand(args.Command)
 	}
 	if args.Execution == CommandExecutionHost {
+		// Only host execution itself may require consent. Keep general host
+		// calls high-risk, including this query under Ask.
+		risk.AutoHostQuery = risk.LowRisk && len(risk.requiredProjectPaths) == 0 && risk.Operation == "ps" && hostProcessQuery(args) != nil
 		risk.ApprovalReasons = append(risk.ApprovalReasons, "host_execution")
 		risk.LowRisk = false
 		risk.Paths = compactRiskPaths(append(risk.Paths, risk.requiredProjectPaths...)...)
@@ -509,6 +514,12 @@ func classifyCommandCall(raw json.RawMessage, projectDirs []string, managedDirs 
 	}
 	risk.ApprovalReasons = compactRiskPaths(risk.ApprovalReasons...)
 	return risk, true
+}
+
+// NeedsDirectoryAccess includes explicit host requests with an operand outside
+// the allowed roots, even when no sandbox access plan was prepared.
+func (risk ToolRisk) NeedsDirectoryAccess() bool {
+	return len(risk.requiredProjectPaths) > 0
 }
 
 // Only the program name, variable name or redirection operator is sent to the card.
@@ -620,7 +631,16 @@ func commandPathArgsOutsideProject(argv []string, cwd string, projectDirs []stri
 		// Reuse the redirection boundary rather than a read-path exemption.
 		return commandRedirectionsOutsideProject(outputs, cwd, projectDirs)
 	}
-	outside := commandPathsOutsideProject(commandPathArgs(argv), cwd, projectDirs)
+	paths := commandPathArgs(argv)
+	outside := commandPathsOutsideProject(paths, cwd, projectDirs)
+	// Check even relative traversal roots, including a symlink under cwd.
+	if len(projectDirs) > 0 && len(outside) == 0 && commandOperation(argv[0]) == "find" && slices.Contains(argv, "-exec") {
+		for _, path := range paths {
+			if path != unknownPolicyWord && !commandPathInsideProject(path, cwd, projectDirs) {
+				outside = append(outside, resolveOutsideProjectPath(path, cwd))
+			}
+		}
+	}
 	if !commandReadsSandboxSystemPaths(commandOperation(argv[0])) {
 		return outside
 	}
@@ -902,7 +922,7 @@ func isDestructiveCommand(operation string) bool {
 	}
 }
 
-func commandRequiresApproval(argv []string) bool {
+func commandRequiresApproval(argv []string, call *syntax.CallExpr) bool {
 	if len(argv) == 0 {
 		return true
 	}
@@ -913,11 +933,24 @@ func commandRequiresApproval(argv []string) bool {
 	}
 	switch operation {
 	case "git":
+		if len(args) > 0 && args[0] == "show-ref" && (argv[0] == "git" || argv[0] == "/usr/bin/git") {
+			for _, flag := range args[1:] {
+				switch flag {
+				case "--tags", "--heads", "--branches", "--head", "--hash", "--dereference":
+				default:
+					return true
+				}
+			}
+			return false
+		}
 		return !isLowRiskGitCommand(args)
 	case "xcrun":
 		// Other forms can launch a developer tool.
 		return runtime.GOOS != "darwin" || (argv[0] != "xcrun" && argv[0] != "/usr/bin/xcrun") || !slices.Equal(args, []string{"--show-sdk-path"})
 	case "find":
+		if slices.Contains(args, "-exec") {
+			return !isReadOnlyFindExec(argv, call)
+		}
 		return !isReadOnlyFind(args)
 	case "fd", "fdfind":
 		return containsAnyArg(args, "-x", "-X") || containsArgPrefix(args, "--exec", "--exec-batch")
@@ -1769,6 +1802,77 @@ func containsArgPrefix(args []string, prefixes ...string) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+var (
+	findLineCount  = regexp.MustCompile(`^[0-9]+$`)
+	findPrintLines = regexp.MustCompile(`^[0-9]+(,[0-9]+)?p$`)
+)
+
+// Accept one literal root, optional filename and regular-file filters, and
+// exactly one batched read. find supplies every file operand from that root.
+func isReadOnlyFindExec(argv []string, call *syntax.CallExpr) bool {
+	if call == nil || len(call.Args) != len(argv) || len(argv) < 6 || (argv[0] != "find" && argv[0] != "/usr/bin/find") {
+		return false
+	}
+	for i, word := range call.Args {
+		if !isStaticCommandWord(word) || strings.Contains(argv[i], "$") {
+			return false
+		}
+		// A quoted -name glob is one find operand. An unquoted glob can
+		// expand into extra options or even another action before find runs.
+		for _, part := range word.Parts {
+			if lit, ok := part.(*syntax.Lit); ok && lit.Value != "{}" && strings.ContainsAny(lit.Value, "*?[]{}~\\") {
+				return false
+			}
+		}
+	}
+	root := argv[1]
+	if root == "" || root != strings.TrimSpace(root) || strings.HasPrefix(root, "-") || root == "!" || root == "(" ||
+		!slices.Equal(argv[len(argv)-2:], []string{"{}", "+"}) {
+		return false
+	}
+	args := argv[2 : len(argv)-2]
+	for len(args) >= 2 && args[0] != "-exec" {
+		switch args[0] {
+		case "-name", "-iname":
+		case "-type":
+			if args[1] != "f" {
+				return false
+			}
+		default:
+			return false
+		}
+		args = args[2:]
+	}
+	if len(args) < 2 || args[0] != "-exec" {
+		return false
+	}
+	opts := args[2:]
+	switch args[1] {
+	case "cat":
+		return len(opts) == 0
+	case "head", "tail":
+		return len(opts) == 0 || len(opts) == 2 && opts[0] == "-n" && findLineCount.MatchString(opts[1])
+	case "sed":
+		return len(opts) == 2 && opts[0] == "-n" && findPrintLines.MatchString(opts[1])
+	case "grep":
+		for len(opts) > 1 {
+			switch opts[0] {
+			case "-n", "-i", "-F", "-E":
+				opts = opts[1:]
+			case "-A", "-B", "-C":
+				if !findLineCount.MatchString(opts[1]) {
+					return false
+				}
+				opts = opts[2:]
+			default:
+				return false
+			}
+		}
+		return len(opts) == 1 && opts[0] != "" && !strings.HasPrefix(opts[0], "-") && !strings.Contains(opts[0], "{}") && opts[0] != ";"
 	}
 	return false
 }

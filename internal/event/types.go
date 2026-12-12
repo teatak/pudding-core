@@ -42,7 +42,7 @@ const (
 //
 //	turn.started   seq, turnID, clientMessageID, userMessageID?, retryOfTurnID?, text?
 //	turn.delta     turnID, part, delta      (不落库,无 seq)
-//	turn.tool      turnID, callID, name, phase, argsDelta/stream/content/ok/summaryKind/summaryCount/attachments (不落库,无 seq)
+//	turn.tool      turnID, callID, name, phase, argsDelta/stream/content/ok/summaryKind/summaryCount/attachments/approval (不落库,无 seq)
 //	turn.completed seq, turnID, assistantMessageID
 //	turn.compaction turnID, phase (started|finished, transient across all summary batches)
 //	turn.compacted seq, turnID, assistantMessageID (summary committed; turn stays running)
@@ -88,6 +88,7 @@ type Event struct {
 	Content            string          `json:"content,omitempty"`
 	SummaryKind        string          `json:"summaryKind,omitempty"`
 	SummaryCount       int             `json:"summaryCount,omitempty"`
+	Approval           *ToolApproval   `json:"approval,omitempty"`
 	Attachments        []Attachment    `json:"attachments,omitempty"`
 	ApprovalID         string          `json:"approvalID,omitempty"`
 	ApprovalKind       string          `json:"approvalKind,omitempty"`
@@ -98,6 +99,23 @@ type Event struct {
 	AssistantMessageID string          `json:"assistantMessageID,omitempty"`
 	Interrupted        bool            `json:"interrupted,omitempty"`
 	Error              string          `json:"error,omitempty"`
+}
+
+// ToolApproval is display metadata. It never grants access or forms part of a
+// tool's model-facing output. The final decision may differ from the review.
+type ToolApproval struct {
+	Status string      `json:"status"`
+	Source string      `json:"source"`
+	Review *ToolReview `json:"review,omitempty"`
+}
+
+type ToolReview struct {
+	Model        string   `json:"model"`
+	Decision     string   `json:"decision"`
+	DurationMS   int64    `json:"durationMs"`
+	InputTokens  *int     `json:"inputTokens,omitempty"`
+	OutputTokens *int     `json:"outputTokens,omitempty"`
+	Cost         *float64 `json:"cost,omitempty"` // Reported provider units, never inferred from price multipliers.
 }
 
 type Attachment struct {

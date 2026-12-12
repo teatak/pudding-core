@@ -428,19 +428,7 @@ func (e *Engine) generateCompactSummary(ctx context.Context, sessionID, turnID s
 	var usage provider.UsageInfo
 	var usageTurnID string
 	defer func() {
-		// Charge the session and active turn, but keep normal-request context and calibration separate.
-		e.recordUsageInput(context.Background(), sessionID, store.UsageRecordInput{
-			AccountingOnly:        true,
-			TurnID:                usageTurnID,
-			Provider:              resolved.providerName,
-			Model:                 resolved.model,
-			RequestCount:          1,
-			InputUncachedTokens:   usage.InputUncachedTokens,
-			InputCachedTokens:     usage.InputCachedTokens,
-			CacheCreationTokens:   usage.CacheCreationTokens,
-			OutputContentTokens:   usage.OutputContentTokens,
-			OutputReasoningTokens: usage.OutputReasoningTokens,
-		})
+		e.recordIsolatedUsage(ctx, sessionID, usageTurnID, resolved, usage)
 	}()
 	for {
 		select {

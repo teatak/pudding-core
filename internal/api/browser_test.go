@@ -44,21 +44,37 @@ func newBrowserTestServerWithStore(t *testing.T, ms interface {
 func TestBrowserObservePagination(t *testing.T) {
 	srv, st, svc := newBrowserTestServer(t)
 	svc.observation.TotalElements = 125
+	nextText := 12000
+	svc.observation.TextMode, svc.observation.TextOffset, svc.observation.NextTextOffset = "document", 6000, &nextText
 	if err := st.CreateSession(context.Background(), &store.Session{ID: "sess_observe", Provider: "mock", Model: "mock"}); err != nil {
 		t.Fatal(err)
 	}
 	opened := req(t, http.MethodPost, srv.URL+"/sessions/sess_observe/browser/open", map[string]string{"url": "example.org"})
 	tab := decodeJSON[browser.TabSnapshot](t, opened)
 	endpoint := srv.URL + "/sessions/sess_observe/browser/tabs/" + tab.ID + "/observe"
-	resp := req(t, http.MethodPost, endpoint, map[string]int{"offset": 100, "maxElements": 25})
+	resp := req(t, http.MethodPost, endpoint, map[string]any{"offset": 100, "maxElements": 25, "textMode": "document", "textOffset": 6000, "optionOffset": 0})
 	out := decodeJSON[browser.ObserveResult](t, resp)
 	if resp.StatusCode != http.StatusOK || svc.observeOptions.Offset != 100 || svc.observeOptions.MaxElements != 25 || out.TotalElements != 125 || out.NextOffset != nil {
 		t.Fatalf("observation pagination lost: status=%d options=%+v result=%+v", resp.StatusCode, svc.observeOptions, out)
 	}
-	resp = req(t, http.MethodPost, endpoint, map[string]int{"offset": -1})
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || svc.observeOptions.Offset != 100 {
-		t.Fatalf("invalid offset reached browser: status=%d options=%+v", resp.StatusCode, svc.observeOptions)
+	if svc.observeOptions.TextMode != "document" || svc.observeOptions.TextOffset != 6000 || out.TextMode != "document" || out.TextOffset != 6000 || out.NextTextOffset == nil || *out.NextTextOffset != nextText {
+		t.Fatalf("text pagination lost: options=%+v result=%+v", svc.observeOptions, out)
+	}
+	if svc.observeOptions.OptionOffset == nil || *svc.observeOptions.OptionOffset != 0 {
+		t.Fatal("first option page was mistaken for a default observation")
+	}
+	for _, invalid := range []map[string]any{{"offset": -1}, {"textOffset": -1}, {"optionOffset": -1}, {"textMode": "other"}, {"include": "unknown"}, {"query": "  "}, {"tableIndex": 1}, {"include": "table", "tableIndex": -1}} {
+		resp = req(t, http.MethodPost, endpoint, invalid)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || svc.observeOptions.Offset != 100 {
+			t.Fatalf("invalid arguments reached browser: status=%d options=%+v", resp.StatusCode, svc.observeOptions)
+		}
+	}
+	svc.observation = browser.ObserveResult{Include: "controls", Query: "invoice"}
+	resp = req(t, http.MethodPost, endpoint, map[string]any{"include": "controls", "query": "invoice"})
+	out = decodeJSON[browser.ObserveResult](t, resp)
+	if resp.StatusCode != http.StatusOK || svc.observeOptions.Include != "controls" || svc.observeOptions.Query != "invoice" || out.Include != "controls" || out.Query != "invoice" {
+		t.Fatalf("observation filters lost: status=%d options=%+v result=%+v", resp.StatusCode, svc.observeOptions, out)
 	}
 }
 

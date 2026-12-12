@@ -544,8 +544,33 @@ DeepSeek 使用独立的 `/v1/tools/search` 和 `/v1/tools/fetch`。搜索默认
 Code 模式在 Browser 出现在可用插件列表时，引导加载该插件，通过 `builtin_browser_open`
 打开授权项目内的 `file://` HTML/SVG 或本地开发服务器，再用 `builtin_browser_observe`
 检查页面、`builtin_browser_screenshot` 返回视口截图附件。修改后复用 tabID 并 reload。
+可传 `clip={x,y,width,height}`，按视口 CSS 像素先截取局部，再缩放给模型。坐标操作按返回的 `captureBounds` 换算。
 已有可见页不等于插件已加载；单张截图不证明动画连续性。指定动画时间、多帧采样及任意
 SVG 几何查询仍不在此工具契约中。
+
+浏览器工具的原始结果保留标签图标，供桌面显示和历史回读。当前调用和历史回放发给模型时，
+先从标签信息中去掉 `faviconURL`，再计算文本预算。页面内容、元素引用和截图附件保持原样。
+
+`builtin_browser_observe` 默认返回正文和控件。只读文字时传 `include=text`，只找操作目标时传 `include=controls`。
+读取表格用 `include=table` 和从 0 开始的 `tableIndex`。先看 `table.count`，再按需读取其他表格。
+`query` 筛选已加载的数据行，`maxElements` 限制行数。保持相同的表格和关键词，传 `offset=nextOffset` 继续。
+模型预览只展示能放下的完整行并相应调整续读位置。单行超出预算时可用结果引用回读原始内容。
+关键词 `query` 在当前已加载的内容中按字面匹配，忽略大小写和空白差异。搜控件名可拿到引用，搜订单号能定位同一行或列表项内的操作。
+匹配结果独立分页，续读时保持相同的关键词和目标。正文结果是合并了相邻命中的片段，每段开头的数字为该段在原文中的起点。
+去掉 `query` 并用这个数字作为 `textOffset` 即可展开原文。更换查询时重置翻页位置。
+正文默认按文档读取，续读时传 `textOffset=nextTextOffset`，直到返回 null。
+模型预览如果进一步截短正文，续读位置按模型实际看到的字数计算，原始结果保留原始分页。
+滚动后可用 `textMode=viewport` 仅看当前视口。续读时保持目标和模式一致，内容或视口变化后从头读。
+控件单独用 `offset=nextOffset` 翻页。模型预览截短控件树时，`nextOffset` 指向第一个尚未展示的控件，原始结果的分页位置不变。
+控件按可见区域优先排列，滚动后重新从头读取。跨域 iframe 仍需指定 `frameID`。
+原生下拉框的选项不进入正文。默认观察时，10 项以内的 `options` 列出全部选项，超过 10 项的只列出已选项，并返回 `nextOptionOffset=0`。
+多选框的 `value` 只表示第一项。核对完整选择时使用默认观察的已选项。需要枚举时，传该控件的 `offset` 和 `maxElements=1`，
+从 `optionOffset=0` 开始，每次最多 50 项。以控件的 `nextOptionOffset` 续读，直到该字段省略。显式分页只返回该页选项，包括未选项。
+压缩预览默认优先保留已选项，显式分页时保留整页选项。超出预算时可通过 `result_ref` 回读该次观察的完整结果。
+
+`builtin_browser_type` 省略 selector 时使用当前聚焦的可编辑控件。按 Tab 后，输入跟随新焦点。
+替换或追加后的文本超过控件的 `maxlength` 时，工具拒绝写入，不截断文本。
+`builtin_browser_select` 按唯一标签选中对应选项。多个选项共用同一个值时，仅指定该值会返回歧义错误。
 
 `builtin_browser_press_key` 向当前页发送配对的真实按下/释放事件，可指定元素 ref 或
 唯一 CSS selector 聚焦。支持 Enter、Tab、Escape、编辑/方向键、字母数字和修饰键；
@@ -581,6 +606,10 @@ browser-background 回归检查可信事件、单次触发及前台焦点。
 `builtin_browser_close` 指定 windowID 只关闭弹窗；弹窗保留 opener 通信，不保存为
 可恢复标签页，所属 tab/session 关闭时清理。这里的弹窗是网页 `window.open` 窗口，
 不包含系统文件选择器；JavaScript 对话框使用独立的 `builtin_browser_dialog`。
+
+省略 tabID 和 windowID 时，工具逐个关闭本会话的标签，并先处理各标签所属的弹窗。
+网页请求离开确认且用户选择留下时，返回 `browser_close_cancelled` 并停止。已关闭的标签保持关闭，
+当前草稿和后续标签保留。可用 `builtin_browser_status` 查看剩余标签，不自动重试关闭。
 
 `builtin_browser_dialog` 的 `action: inspect` 读取指定 tab/window 当前的
 alert/confirm/prompt（没有则 dialog 为 null），包含 dialogID、类型、正文、默认值、

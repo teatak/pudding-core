@@ -56,6 +56,16 @@ completed, such as the pull before a failed sync push. This is an additive API
 extension; request schemas, handshake version and database schema are
 unchanged.
 
+Project code sessions accept an optional `executionModel` on create or update.
+It holds a provider, model and optional reasoning effort. Setting `disabled: true`
+pauses execution and can retain the selection. Each queued turn snapshots both
+roles. Local agent catalogs advertise `canPlan` and `canExecute` independently.
+An omitted flag leaves that role unavailable. API models need tool support.
+The primary model can complete small tasks directly under normal approvals.
+Only a submitted plan starts the executor. After handoff the primary model
+reviews the receipt without write access for the rest of the turn. Usage
+totals cover both roles, while the context window tracks the primary model.
+
 Session usage separates `contextUsedTokens` from `contextEstimatedTokens`.
 For API models, used tokens are the latest matching provider/model request's
 reported input plus output, while estimated tokens describe the next request.
@@ -109,7 +119,7 @@ Core and Desktop must be updated together.
 Protocol 65 adds explicit `frameID` / `windowID` browser targets. Observe returns
 native frame IDs (including cross-origin/OOPIF) and session/tab-owned popup IDs.
 Observe, click, type, select, scroll, key and wait accept both target fields;
-screenshot accepts windowID and captures that window's full viewport. Close with
+screenshot accepts windowID and defaults to that window's full viewport. Close with
 windowID closes only that popup and never deletes its owning tab's persisted state.
 Popup targets are live-only: closing the owning tab/session releases them. Refs are
 scoped to their document; stale/detached frames fail instead of falling back.
@@ -155,16 +165,59 @@ Next-prompt suggestions remain unsent drafts, including after Tab acceptance.
 No database migration is needed. Long topics use multiple groups of at most ten
 turns; a new marker restarts grouping and may leave a shorter preceding group.
 
+Browser observations default to `include: "both"`. Use `"text"` to read text
+without building the control tree, or `"controls"` for actions without repeating
+document text. The omitted section has empty data in the API response.
+
+Use `include: "table"` for one loaded HTML table or ARIA table/grid. The
+zero-based `tableIndex` defaults to 0. Read `table.count` to discover other
+tables. The result includes optional `name`, `headers`, `rows`, `offset` and
+`totalRows`. A query filters data rows before pagination. Keep the index and
+query and pass `nextOffset` as `offset` until null. In table mode `maxElements`
+limits rows (default 30, maximum 100). Reading never loads more rows by scrolling.
+
+Optional `query` matches a literal phrase ignoring case and differences in
+whitespace. Filtering happens before pagination in the loaded document or
+specified frame. It finds controls by name, displayed text or placeholder.
+Matching a record such as an order number can also locate actions in its row
+or list item. Text matches return nearby excerpts, merging overlaps. Each
+`[source offset]` is the start of that excerpt in the unfiltered text. To
+expand it, remove `query` and pass the number as `textOffset` in the same
+`textMode`. With a query, text counts and cursors refer to the joined excerpts
+and control indices refer to the filtered list. Keep the query for pagination
+and option reads. Restart both cursors when changing the query.
+
 Browser observations add `offset` (default 0), `totalElements`, and nullable
 `nextOffset`. Controls intersecting the viewport precede offscreen controls, with
 DOM order preserved within each group. Follow `nextOffset` until null; restart
 from offset 0 after scrolling or page changes. Each page remains bounded to 100
 controls. This is an additive browser API/tool extension with no schema migration.
 
-Browser observations and viewport screenshots provide `observationID`; observations
-also declare `coordinateSpace: "viewport_css_pixels"`. Coordinate clicks must pass
+Native select options are separate from page text. By default, lists with up to
+10 options include all choices. Longer lists include only selected choices and
+`nextOptionOffset: 0`. To enumerate one list, use its control index as `offset`,
+`maxElements: 1`, and `optionOffset: 0`. Each returned select then includes its
+`optionOffset` and up to 50 choices in DOM order. Follow `nextOptionOffset` while
+present. Use the default observation to check the entire selection.
+
+Text pages use an independent `textOffset` (default 0) and nullable `nextTextOffset`.
+`textMode` defaults to `document`. Select `viewport` to read text intersecting the
+current view, including scrolled containers. Both modes read open shadow roots,
+assigned slots and accessible same-origin frames in rendered order. `textChars`
+counts Unicode code points in the selected scope. `maxTextChars` defaults to
+6,000 and is capped at 20,000. `truncated` indicates more text after this page.
+Offsets past the end return an empty page at the current length. Each call reads
+the live document, so reset after content changes or a change of view in viewport mode.
+
+Observations containing controls and viewport screenshots provide `observationID`.
+Text-only and table-only observations leave it empty. Top-level observations declare
+`coordinateSpace: "viewport_css_pixels"`. Coordinate clicks must pass
 the matching ID and are rejected after detected document, viewport or scroll changes.
 Prefer element refs, which are checked against node identity independently.
+Screenshots accept an optional `clip` with nonnegative `x`, `y` and positive
+`width`, `height` in viewport CSS pixels. The origin must be in view. The host
+clips at the right and bottom edges before model resizing. Map image points
+using the returned `captureBounds` origin and size, including at non-default zoom.
 `POST /sessions/{id}/browser/tabs/{tabID}/select` and `builtin_browser_select` accept
 `selector` plus exactly one of `label` or `value` (including an empty option value),
 or `labels`/`values` arrays for native multiple-select controls. Observe exposes bounded native options and ARIA

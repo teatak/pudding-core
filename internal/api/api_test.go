@@ -3691,11 +3691,28 @@ func TestCreateSessionCarriesProviderAndModel(t *testing.T) {
 	project := decodeJSON[store.Project](t, req(t, http.MethodPost, srv.URL+"/projects", map[string]any{
 		"name": "demo", "rootDirs": []string{t.TempDir()},
 	}))
-	projectSession := decodeJSON[store.Session](t, req(t, http.MethodPost, srv.URL+"/sessions", map[string]string{
+	executor := store.ExecutionModel{Provider: "other", Model: "m2", ReasoningEffort: "medium"}
+	projectSession := decodeJSON[store.Session](t, req(t, http.MethodPost, srv.URL+"/sessions", map[string]any{
 		"title": "project", "provider": "gem", "model": "m1", "projectID": project.ID,
+		"executionModel": executor,
 	}))
 	if projectSession.ActiveMode != store.ModeCode || projectSession.ModeLease != store.ModeLeaseSession || projectSession.ProjectID != project.ID {
 		t.Fatalf("project session must start in Code mode: %+v", projectSession)
+	}
+	if projectSession.ExecutionModel == nil || *projectSession.ExecutionModel != executor {
+		t.Fatalf("lost executor: %+v", projectSession)
+	}
+	path := srv.URL + "/sessions/" + projectSession.ID
+	paused := executor
+	paused.Disabled = true
+	for _, setting := range []store.ExecutionModel{{Disabled: true}, paused, executor} {
+		updated := decodeJSON[store.Session](t, req(t, http.MethodPatch, path, map[string]any{"executionModel": setting}))
+		read := decodeJSON[store.Session](t, req(t, http.MethodGet, path, nil))
+		for _, value := range []store.Session{updated, read} {
+			if value.ExecutionModel == nil || *value.ExecutionModel != setting || value.Provider != "gem" || value.Model != "m1" {
+				t.Fatalf("role settings: %+v", value)
+			}
+		}
 	}
 }
 

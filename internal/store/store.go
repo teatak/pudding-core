@@ -43,12 +43,39 @@ var (
 // 超窗的缺口由客户端收到 lifecycle 后 refetch messages 兜底。
 const EventsRetainPerSession = 1000
 
+// ExecutionModel selects a separate executor for code turns. Old sessions
+// without a setting keep their single model until explicitly configured.
+type ExecutionModel struct {
+	Provider        string `json:"provider,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	Disabled        bool   `json:"disabled,omitempty"`
+}
+
+func (m *ExecutionModel) Normalize() error {
+	if m == nil {
+		return nil
+	}
+	m.Provider = strings.TrimSpace(m.Provider)
+	m.Model = strings.TrimSpace(m.Model)
+	m.ReasoningEffort = strings.TrimSpace(m.ReasoningEffort)
+	// Switching off can keep the conversation's model and effort for later.
+	if m.Disabled && m.Provider == "" && m.Model == "" && m.ReasoningEffort == "" {
+		return nil
+	}
+	if m.Provider == "" || m.Model == "" {
+		return ErrInvalidSession
+	}
+	return nil
+}
+
 type Session struct {
-	PendingTitleTurnID  string `json:"-"`
-	ID                  string `json:"id"`
-	Title               string `json:"title"`
-	AssistantSessionID  string `json:"assistantSessionID,omitempty"`
-	AssistantTaskActive bool   `json:"assistantTaskActive,omitempty"`
+	ExecutionModel      *ExecutionModel `json:"executionModel,omitempty"`
+	PendingTitleTurnID  string          `json:"-"`
+	ID                  string          `json:"id"`
+	Title               string          `json:"title"`
+	AssistantSessionID  string          `json:"assistantSessionID,omitempty"`
+	AssistantTaskActive bool            `json:"assistantTaskActive,omitempty"`
 	// Provider and Model may both be empty until a local model is selected.
 	Provider          string       `json:"provider"`
 	Model             string       `json:"model"`
@@ -84,7 +111,8 @@ type ComputerAppGrant struct {
 }
 
 type SessionUpdate struct {
-	ApprovalMode *ApprovalMode `json:"approvalMode"`
+	ExecutionModel *ExecutionModel `json:"executionModel,omitempty"`
+	ApprovalMode   *ApprovalMode   `json:"approvalMode"`
 	// DirectoryGrants is internal; capability approval and directory management
 	// write it after explicit user consent, never through a generic session PATCH.
 	DirectoryGrants *[]string  `json:"-"`
@@ -277,6 +305,9 @@ func NormalizeRootSession(s *Session) error {
 	}
 	s.ReasoningEffort = strings.TrimSpace(s.ReasoningEffort)
 	s.ReasoningModelKey = strings.TrimSpace(s.ReasoningModelKey)
+	if err := s.ExecutionModel.Normalize(); err != nil {
+		return err
+	}
 	if s.ApprovalMode == "" {
 		s.ApprovalMode = ApprovalAuto
 	}
@@ -312,6 +343,9 @@ func NormalizeRootSession(s *Session) error {
 func (m ApprovalMode) valid() bool { return m == ApprovalAsk || m == ApprovalAuto || m == ApprovalFull }
 
 func NormalizeSessionUpdate(upd *SessionUpdate) error {
+	if err := upd.ExecutionModel.Normalize(); err != nil {
+		return err
+	}
 	if upd.ApprovalMode != nil && !upd.ApprovalMode.valid() {
 		return ErrInvalidSession
 	}
@@ -544,76 +578,78 @@ const (
 )
 
 type ContentPart struct {
-	MCPResult           json.RawMessage   `json:"mcpResult,omitempty"`
-	ModelOutput         *modeloutput.Spec `json:"modelOutput,omitempty"`
-	Type                ContentPartType   `json:"type"`
-	Text                string            `json:"text,omitempty"`
-	CallID              string            `json:"id,omitempty"`
-	Name                string            `json:"name,omitempty"`
-	Args                json.RawMessage   `json:"args,omitempty"`
-	Ok                  bool              `json:"ok,omitempty"`
-	Content             string            `json:"content,omitempty"`
-	SummaryKind         string            `json:"summaryKind,omitempty"`
-	SummaryCount        int               `json:"summaryCount,omitempty"`
-	Attachments         []Attachment      `json:"attachments,omitempty"`
-	AttachmentKey       string            `json:"attachmentKey,omitempty"`
-	URL                 string            `json:"url,omitempty"`
-	Path                string            `json:"path,omitempty"`
-	SourcePath          string            `json:"sourcePath,omitempty"`
-	MIME                string            `json:"mime,omitempty"`
-	Size                int64             `json:"size,omitempty"`
-	Origin              string            `json:"origin,omitempty"`
-	AttachmentCreatedAt string            `json:"createdAt,omitempty"`
-	AudioTranscript     string            `json:"audioTranscript,omitempty"`
-	Surface             string            `json:"surface,omitempty"`
-	Resource            string            `json:"resource,omitempty"`
-	SelectionText       string            `json:"selectionText,omitempty"`
-	ResourceKind        string            `json:"kind,omitempty"`
-	RootID              string            `json:"rootID,omitempty"`
-	StartLine           int               `json:"startLine,omitempty"`
-	StartColumn         int               `json:"startColumn,omitempty"`
-	EndLine             int               `json:"endLine,omitempty"`
-	EndColumn           int               `json:"endColumn,omitempty"`
-	Title               string            `json:"title,omitempty"`
-	Schema              json.RawMessage   `json:"schema,omitempty"`
-	Result              json.RawMessage   `json:"result,omitempty"`
+	MCPResult           json.RawMessage     `json:"mcpResult,omitempty"`
+	ModelOutput         *modeloutput.Spec   `json:"modelOutput,omitempty"`
+	Type                ContentPartType     `json:"type"`
+	Text                string              `json:"text,omitempty"`
+	CallID              string              `json:"id,omitempty"`
+	Name                string              `json:"name,omitempty"`
+	Args                json.RawMessage     `json:"args,omitempty"`
+	Ok                  bool                `json:"ok,omitempty"`
+	Content             string              `json:"content,omitempty"`
+	SummaryKind         string              `json:"summaryKind,omitempty"`
+	SummaryCount        int                 `json:"summaryCount,omitempty"`
+	Approval            *event.ToolApproval `json:"approval,omitempty"`
+	Attachments         []Attachment        `json:"attachments,omitempty"`
+	AttachmentKey       string              `json:"attachmentKey,omitempty"`
+	URL                 string              `json:"url,omitempty"`
+	Path                string              `json:"path,omitempty"`
+	SourcePath          string              `json:"sourcePath,omitempty"`
+	MIME                string              `json:"mime,omitempty"`
+	Size                int64               `json:"size,omitempty"`
+	Origin              string              `json:"origin,omitempty"`
+	AttachmentCreatedAt string              `json:"createdAt,omitempty"`
+	AudioTranscript     string              `json:"audioTranscript,omitempty"`
+	Surface             string              `json:"surface,omitempty"`
+	Resource            string              `json:"resource,omitempty"`
+	SelectionText       string              `json:"selectionText,omitempty"`
+	ResourceKind        string              `json:"kind,omitempty"`
+	RootID              string              `json:"rootID,omitempty"`
+	StartLine           int                 `json:"startLine,omitempty"`
+	StartColumn         int                 `json:"startColumn,omitempty"`
+	EndLine             int                 `json:"endLine,omitempty"`
+	EndColumn           int                 `json:"endColumn,omitempty"`
+	Title               string              `json:"title,omitempty"`
+	Schema              json.RawMessage     `json:"schema,omitempty"`
+	Result              json.RawMessage     `json:"result,omitempty"`
 }
 
 func (p ContentPart) MarshalJSON() ([]byte, error) {
 	type contentPartJSON struct {
-		MCPResult       json.RawMessage   `json:"mcpResult,omitempty"`
-		ModelOutput     *modeloutput.Spec `json:"modelOutput,omitempty"`
-		Type            ContentPartType   `json:"type"`
-		Text            string            `json:"text,omitempty"`
-		CallID          string            `json:"id,omitempty"`
-		Name            string            `json:"name,omitempty"`
-		Args            json.RawMessage   `json:"args,omitempty"`
-		Ok              *bool             `json:"ok,omitempty"`
-		Content         string            `json:"content,omitempty"`
-		SummaryKind     string            `json:"summaryKind,omitempty"`
-		SummaryCount    *int              `json:"summaryCount,omitempty"`
-		Attachments     []Attachment      `json:"attachments,omitempty"`
-		AttachmentKey   string            `json:"attachmentKey,omitempty"`
-		URL             string            `json:"url,omitempty"`
-		Path            string            `json:"path,omitempty"`
-		SourcePath      string            `json:"sourcePath,omitempty"`
-		MIME            string            `json:"mime,omitempty"`
-		Size            int64             `json:"size,omitempty"`
-		Origin          string            `json:"origin,omitempty"`
-		CreatedAt       string            `json:"createdAt,omitempty"`
-		AudioTranscript string            `json:"audioTranscript,omitempty"`
-		Surface         string            `json:"surface,omitempty"`
-		Resource        string            `json:"resource,omitempty"`
-		SelectionText   string            `json:"selectionText,omitempty"`
-		ResourceKind    string            `json:"kind,omitempty"`
-		RootID          string            `json:"rootID,omitempty"`
-		StartLine       int               `json:"startLine,omitempty"`
-		StartColumn     int               `json:"startColumn,omitempty"`
-		EndLine         int               `json:"endLine,omitempty"`
-		EndColumn       int               `json:"endColumn,omitempty"`
-		Title           string            `json:"title,omitempty"`
-		Schema          json.RawMessage   `json:"schema,omitempty"`
-		Result          json.RawMessage   `json:"result,omitempty"`
+		MCPResult       json.RawMessage     `json:"mcpResult,omitempty"`
+		ModelOutput     *modeloutput.Spec   `json:"modelOutput,omitempty"`
+		Type            ContentPartType     `json:"type"`
+		Text            string              `json:"text,omitempty"`
+		CallID          string              `json:"id,omitempty"`
+		Name            string              `json:"name,omitempty"`
+		Args            json.RawMessage     `json:"args,omitempty"`
+		Ok              *bool               `json:"ok,omitempty"`
+		Content         string              `json:"content,omitempty"`
+		SummaryKind     string              `json:"summaryKind,omitempty"`
+		SummaryCount    *int                `json:"summaryCount,omitempty"`
+		Approval        *event.ToolApproval `json:"approval,omitempty"`
+		Attachments     []Attachment        `json:"attachments,omitempty"`
+		AttachmentKey   string              `json:"attachmentKey,omitempty"`
+		URL             string              `json:"url,omitempty"`
+		Path            string              `json:"path,omitempty"`
+		SourcePath      string              `json:"sourcePath,omitempty"`
+		MIME            string              `json:"mime,omitempty"`
+		Size            int64               `json:"size,omitempty"`
+		Origin          string              `json:"origin,omitempty"`
+		CreatedAt       string              `json:"createdAt,omitempty"`
+		AudioTranscript string              `json:"audioTranscript,omitempty"`
+		Surface         string              `json:"surface,omitempty"`
+		Resource        string              `json:"resource,omitempty"`
+		SelectionText   string              `json:"selectionText,omitempty"`
+		ResourceKind    string              `json:"kind,omitempty"`
+		RootID          string              `json:"rootID,omitempty"`
+		StartLine       int                 `json:"startLine,omitempty"`
+		StartColumn     int                 `json:"startColumn,omitempty"`
+		EndLine         int                 `json:"endLine,omitempty"`
+		EndColumn       int                 `json:"endColumn,omitempty"`
+		Title           string              `json:"title,omitempty"`
+		Schema          json.RawMessage     `json:"schema,omitempty"`
+		Result          json.RawMessage     `json:"result,omitempty"`
 	}
 	out := contentPartJSON{
 		Type:            p.Type,
@@ -649,6 +685,7 @@ func (p ContentPart) MarshalJSON() ([]byte, error) {
 		out.ModelOutput = p.ModelOutput
 		out.Ok = &p.Ok
 		out.SummaryKind = p.SummaryKind
+		out.Approval = p.Approval
 		out.Attachments = NormalizeAttachments(p.Attachments)
 		if p.SummaryKind != "" {
 			out.SummaryCount = &p.SummaryCount
@@ -1427,6 +1464,7 @@ func NormalizeContentParts(parts []ContentPart) []ContentPart {
 			part.Attachments = NormalizeAttachments(part.Attachments)
 		} else {
 			part.Attachments = nil
+			part.Approval = nil
 		}
 		if part.Type != ContentPartUIContext {
 			part.Surface, part.Resource, part.SelectionText = "", "", ""
@@ -2074,10 +2112,33 @@ func MarkUnsafeTurnFileChangeLayouts(changes []*TurnFileChange) {
 }
 
 type AppendTurnOutputInput struct {
+	Execution     bool
 	TurnID        string
 	Parts         []ContentPart
 	ProviderState *ProviderState
 	Interrupted   bool
+}
+
+// ExecutionMetadata marks visible executor tool messages. Their receipt,
+// paired with the planner's handoff, is the planner's context boundary.
+const ExecutionMetadata = `{"orchestrationRole":"executor"}`
+
+func PlanningMessages(messages []*Message) []*Message {
+	var projected []*Message
+	for i, m := range messages {
+		if m != nil && string(m.Metadata) == ExecutionMetadata {
+			if projected == nil {
+				projected = make([]*Message, i, len(messages))
+				copy(projected, messages[:i])
+			}
+		} else if projected != nil {
+			projected = append(projected, m)
+		}
+	}
+	if projected == nil {
+		return messages
+	}
+	return projected
 }
 
 type AppendTurnOutputResult struct {

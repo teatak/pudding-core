@@ -59,6 +59,12 @@ func (e *Engine) completeToolCall(sessionID, turnID string, allowed []provider.T
 			result.ModelOutput = definition.ModelOutput
 		}
 	}
+	e.mu.Lock()
+	if active := e.running[sessionID]; active != nil && active.turnID == turnID {
+		result.Approval = active.toolApprovals[result.CallID]
+		delete(active.toolApprovals, result.CallID)
+	}
+	e.mu.Unlock()
 	parts.AppendToolResult(result)
 	parts.AppendAttachments(result.ContextAttachments)
 	if err := e.commitTurnParts(turnID, parts, true); err != nil {
@@ -72,6 +78,7 @@ func (e *Engine) completeToolCall(sessionID, turnID string, allowed []provider.T
 		SessionID: sessionID, Kind: event.TurnTool, TurnID: turnID,
 		CallID: result.CallID, Name: result.Name, Phase: phase, Ok: &result.Ok,
 		Content: result.Content, SummaryKind: result.SummaryKind, SummaryCount: result.SummaryCount,
+		Approval:    result.Approval,
 		Attachments: eventAttachmentsFromStore(result.Attachments),
 	})
 	return nil

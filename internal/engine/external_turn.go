@@ -97,6 +97,11 @@ func (e *Engine) BeginExternalTurn(ctx context.Context, credentialHash, task str
 func (e *Engine) runExternalTurn(ctx context.Context, sess *store.Session, a *activeTurn) {
 	defer e.wg.Done()
 	defer a.cancel()
+	// The binding can request reviews, but never inherits a desktop turn's
+	// authority to run local agents or choose a model for delegated work.
+	if reviewer := e.externalToolReviewer(ctx, sess); reviewer != nil {
+		ctx = context.WithValue(ctx, externalReviewerKey{}, reviewer)
+	}
 	timer := time.NewTimer(externalTurnIdle)
 	defer timer.Stop()
 	var parts turnPartAccumulator
@@ -188,9 +193,12 @@ func (e *Engine) executeSessionTool(ctx context.Context, sid string, active *act
 	e.mu.Lock()
 	mode = state.effectiveMode(current.ActiveMode)
 	e.mu.Unlock()
-	defs, err := e.toolDefinitions(ctx, sid, mode)
+	defs, err := e.ToolDefinitions(ctx, sid, mode)
 	if err != nil {
 		return reply, mode, err
+	}
+	if currentOrchestration(ctx) != nil && !tool.HasDefinition(defs, req.name) {
+		return reply, mode, errors.New("tool unavailable for the current orchestration role")
 	}
 	if state.skillRefs == nil {
 		state.skillRefs, err = e.externalSkillRefs(ctx, sid)
@@ -244,6 +252,10 @@ func (e *Engine) executeSessionTool(ctx context.Context, sid string, active *act
 	case tool.FileSlice, tool.FileSearch, tool.CommandRun, tool.CommandSession:
 		reply.Result.Content = tool.ModelResultContent(reply.Result.Name, reply.Result.Ok, reply.Result.Content,
 			active.turnID, call.CallID, tool.HasDefinition(defs, tool.HistoryGetMessage))
+	}
+	if activeExecution(ctx) != nil {
+		// The planner receives pending instructions after execution has stopped.
+		return reply, mode, nil
 	}
 	if steers := active.consumeSteers(); len(steers) > 0 {
 		if err = e.commitTurnParts(active.turnID, parts, true); err != nil {

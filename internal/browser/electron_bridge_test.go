@@ -399,19 +399,29 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 		case "/browser/tabs/list":
 			writeElectronBridgeTestJSON(w, electronBridgeTabsResponse{Tabs: []electronBridgeSnapshot{tab}})
 		case "/browser/tabs/observe":
-			if req["maxTextChars"] != float64(123) || req["maxElements"] != float64(4) || req["offset"] != float64(100) {
+			if req["include"] != "both" || req["query"] != "Record" {
+				t.Fatalf("lost observe filters: %+v", req)
+			}
+			if req["maxTextChars"] != float64(123) || req["maxElements"] != float64(4) || req["offset"] != float64(100) || req["textMode"] != "viewport" || req["textOffset"] != float64(300) || req["optionOffset"] != float64(0) {
 				t.Fatalf("unexpected observe request: %+v", req)
 			}
-			first, next := 100, 104
+			first, next, nextText := 100, 104, 305
+			start, nextOption := 0, 50
 			writeElectronBridgeTestJSON(w, electronBridgeObserveResponse{
 				Tab:               tab,
+				Include:           "both",
+				Query:             "Record",
 				Title:             "Example",
 				URL:               "https://example.com",
 				ReadyState:        "complete",
 				Viewport:          Viewport{Width: 800, Height: 600, DevicePixelRatio: 2, ScrollY: 120},
 				Text:              "hello",
-				TextChars:         5,
-				Elements:          []ObservedElement{{Index: first, Ref: "pudding-ref:test:1", Tag: "a", Text: "link", Bounds: Bounds{X: 30, Y: 40, Width: 100, Height: 25}}},
+				TextChars:         400,
+				TextMode:          "viewport",
+				TextOffset:        300,
+				NextTextOffset:    &nextText,
+				Truncated:         true,
+				Elements:          []ObservedElement{{Index: first, Ref: "pudding-ref:test:1", Tag: "select", Text: "Region", OptionOffset: &start, NextOptionOffset: &nextOption, Bounds: Bounds{X: 30, Y: 40, Width: 100, Height: 25}}},
 				ControlTree:       []ControlTreeNode{{Role: "listitem", Name: "Record"}, {Depth: 1, ElementIndex: &first}},
 				UnavailableFrames: []string{"https://frame.example.com"},
 				TotalElements:     125,
@@ -467,8 +477,16 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := service.Observe(context.Background(), "sess_a", "tab_a", ObserveOptions{MaxTextChars: 123, MaxElements: 4, Offset: 100}); err != nil || got.Text != "hello" || len(got.UnavailableFrames) != 1 || got.UnavailableFrames[0] != "https://frame.example.com" || len(got.Elements) != 1 || got.Viewport.ScrollY != 120 || got.Viewport.DevicePixelRatio != 2 || got.Elements[0].Ref != "pudding-ref:test:1" || got.Elements[0].Bounds.X != 30 || got.TotalElements != 125 || got.NextOffset == nil || *got.NextOffset != 104 {
+	start := 0
+	opts := ObserveOptions{Include: "both", Query: "Record", MaxTextChars: 123, MaxElements: 4, Offset: 100, TextMode: "viewport", TextOffset: 300, OptionOffset: &start}
+	if got, err := service.Observe(context.Background(), "sess_a", "tab_a", opts); err != nil || got.Text != "hello" || len(got.UnavailableFrames) != 1 || got.UnavailableFrames[0] != "https://frame.example.com" || len(got.Elements) != 1 || got.Viewport.ScrollY != 120 || got.Viewport.DevicePixelRatio != 2 || got.Elements[0].Ref != "pudding-ref:test:1" || got.Elements[0].Bounds.X != 30 || got.TotalElements != 125 || got.NextOffset == nil || *got.NextOffset != 104 {
 		t.Fatalf("unexpected observe result: got=%+v err=%v", got, err)
+	} else if got.Include != "both" || got.Query != "Record" {
+		t.Fatalf("lost observation filters: %+v", got)
+	} else if got.TextMode != "viewport" || got.TextOffset != 300 || got.NextTextOffset == nil || *got.NextTextOffset != 305 || got.TextChars != 400 || !got.Truncated {
+		t.Fatalf("lost text pagination: %+v", got)
+	} else if got.Elements[0].OptionOffset == nil || *got.Elements[0].OptionOffset != 0 || got.Elements[0].NextOptionOffset == nil || *got.Elements[0].NextOptionOffset != 50 {
+		t.Fatalf("lost option pagination: %+v", got.Elements[0])
 	} else if len(got.ControlTree) != 2 || got.ControlTree[0].Name != "Record" || got.ControlTree[1].ElementIndex == nil || *got.ControlTree[1].ElementIndex != got.Elements[0].Index {
 		t.Fatalf("lost the observed control's context: %+v", got.ControlTree)
 	}

@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 75
+	currentSchemaVersion       = 76
 )
 
 var (
@@ -35,6 +35,9 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 var schemaMigrations = map[int]schemaMigration{
+	76: func(tx *sql.Tx) error {
+		return addTableColumnIfMissing(tx, "sessions", "execution_model", "TEXT NOT NULL DEFAULT 'null'")
+	},
 	75: func(tx *sql.Tx) error {
 		return addTableColumnIfMissing(tx, "assistant_task_dispatches", "collect_result", "INTEGER NOT NULL DEFAULT 1")
 	},
@@ -726,6 +729,11 @@ func prepareSchemaWithHome(db *sql.DB, path, sourceHome string) error {
 					return err
 				}
 				version = currentSchemaVersion
+			} else if err := validateUnifiedSessionSchema(db, schemaV75Contract); err == nil {
+				if err := setSchemaVersion(db, 75); err != nil {
+					return err
+				}
+				version = 75
 			} else if err := validateUnifiedSessionSchema(db, schemaV74Contract); err == nil {
 				if err := setSchemaVersion(db, 74); err != nil {
 					return err
@@ -1195,11 +1203,18 @@ var schemaV74Contract = func() schemaContract {
 	return out
 }()
 
-var currentSchemaContract = func() schemaContract {
+var schemaV75Contract = func() schemaContract {
 	out := extendSchemaContract(schemaV74Contract, map[string][]string{
 		"assistant_task_dispatches": {"id", "task_id", "source_turn_id", "call_id", "client_message_id", "created_at", "collect_result"},
 	})
 	out.forbiddenTables = schemaV74Contract.forbiddenTables
+	return out
+}()
+
+var currentSchemaContract = func() schemaContract {
+	out := extendSchemaContract(schemaV75Contract, nil)
+	out.tables["sessions"] = append(out.tables["sessions"], "execution_model")
+	out.forbiddenTables = schemaV75Contract.forbiddenTables
 	return out
 }()
 

@@ -66,6 +66,10 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 			return fail(err)
 		}
 	}
+	source, err := e.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return fail(err)
+	}
 	if !createdBySource {
 		var project *store.Project
 		if target.ProjectID != "" {
@@ -76,14 +80,11 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 		}
 		risk := tool.ToolRisk{Class: tool.RiskClassWrite, Operation: "assistant_task_dispatch", Scope: "session", Summary: "Send this task to an existing conversation not created by this source conversation, without changing its permissions."}
 		details := map[string]any{"targetSessionID": target.ID, "targetSessionTitle": target.Title, "taskPrompt": in.Prompt, "delivery": in.Delivery}
-		result, approved := e.requestToolCallApproval(ctx, sessionID, turnID, call, risk, project, details, "", nil, nil)
+		policy := sessionToolPolicy{mode: source.ApprovalMode, project: project}
+		result, approved := e.requestToolCallApproval(ctx, sessionID, turnID, call, risk, policy, details, "", nil, nil)
 		if !approved {
 			return result
 		}
-	}
-	source, err := e.store.GetSession(ctx, sessionID)
-	if err != nil {
-		return fail(err)
 	}
 	// Keep attribution in the canonical input, including when it is steered into
 	// an existing turn. JSON prevents titles or prompt text becoming metadata.

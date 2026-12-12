@@ -5,17 +5,380 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
 	"github.com/teatak/pudding-core/internal/tool"
 )
+
+type commandReviewClient struct {
+	requests []provider.Request
+	reply    provider.Chunk
+}
+
+func (*commandReviewClient) Name() string { return "mock" }
+func (c *commandReviewClient) Stream(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	c.requests = append(c.requests, req)
+	ch := make(chan provider.Chunk, 1)
+	ch <- c.reply
+	close(ch)
+	return ch, nil
+}
+
+type reviewTestRunner struct {
+	*approvalDetailsRecordingToolRunner
+}
+
+func (r *reviewTestRunner) ApprovalDetails(ctx context.Context, call tool.Call) (map[string]any, error) {
+	if call.Name == tool.ComputerUseApp {
+		return map[string]any{"appID": "com.apple.iCal"}, nil
+	}
+	return r.approvalDetailsRecordingToolRunner.ApprovalDetails(ctx, call)
+}
+
+func TestToolModelReviewAndApprovalHistory(t *testing.T) {
+	const host = `{"scope":"project","command":"go test ./...","execution":"host","host_access_reason":"build cache"}`
+	const ordinary = `{"scope":"project","command":"go test ./..."}`
+	outside := "cat " + t.TempDir() + "/file"
+	external, _ := json.Marshal(map[string]any{"scope": "project", "command": outside})
+	externalHost, _ := json.Marshal(map[string]any{"scope": "project", "command": outside, "execution": "host", "host_access_reason": "read report"})
+	for _, tc := range []struct {
+		name, toolName, args, reply, decision string
+		askMode, manual, reject               bool
+	}{
+		{name: "low risk already allowed", args: ordinary},
+		{name: "ask mode stays manual", args: ordinary, askMode: true, manual: true, reject: true},
+		{name: "directory stays manual", args: string(external), manual: true, reject: true},
+		{name: "outside directory on host stays manual", args: string(externalHost), manual: true, reject: true},
+		{name: "app stays manual", toolName: tool.ComputerUseApp, args: `{"appID":"com.apple.iCal"}`, manual: true, reject: true},
+		{name: "review deletion", args: `{"scope":"project","command":"rm demo.txt"}`, reply: "DENY", decision: "deny", manual: true, reject: true},
+		{name: "review file tool", toolName: tool.FileDelete, args: `{"scope":"project","path":"demo.txt"}`, reply: "ALLOW", decision: "allow"},
+		{name: "review publication", args: `{"scope":"project","command":"git push","execution":"host","host_access_reason":"publish"}`, reply: "ASK", decision: "ask", manual: true, reject: true},
+		{name: "review upload", args: `{"scope":"project","command":"curl -X POST https://example.org"}`, reply: "DENY", decision: "deny", manual: true, reject: true},
+		{name: "review credentials", args: `{"scope":"project","command":"security find-generic-password","execution":"host","host_access_reason":"account check"}`, reply: "DENY", decision: "deny", manual: true, reject: true},
+		{name: "allow exact host command once", args: host, reply: "ALLOW", decision: "allow"},
+		{name: "review sandbox inspection", args: `{"scope":"project","command":"git show-ref --verify refs/heads/main"}`, reply: "ALLOW", decision: "allow"},
+		{name: "deny then user approves", args: host, reply: "DENY", decision: "deny", manual: true},
+		{name: "uncertain then user denies", args: host, reply: "ASK", decision: "ask", manual: true, reject: true},
+		{name: "malformed", args: host, reply: "ALLOW if safe", decision: "invalid", manual: true, reject: true},
+		{name: "timeout", args: host, decision: "timeout", manual: true, reject: true},
+		{name: "partial answer", args: host, reply: "ALLOW", decision: "failed", manual: true, reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			ctx = context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: "mock", model: "turn-model"})
+			db := storetest.New(t)
+			if err := db.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{t.TempDir()}}); err != nil {
+				t.Fatal(err)
+			}
+			mode := store.ApprovalAuto
+			if tc.askMode {
+				mode = store.ApprovalAsk
+			}
+			if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p", Provider: "mock", Model: "session-model", ActiveMode: store.ModeCode, ApprovalMode: mode}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "s", TurnID: "t", UserMessageID: "u", ClientMessageID: "c", UserText: "Run project tests", Mode: store.ModeCode}); err != nil {
+				t.Fatal(err)
+			}
+			cost := 0.0003
+			client := &commandReviewClient{reply: provider.Chunk{Done: true, Finish: provider.FinishStop, Part: provider.PartText, Delta: tc.reply, Usage: &provider.UsageInfo{InputUncachedTokens: 102, InputCachedTokens: 30, OutputContentTokens: 1, OutputReasoningTokens: 5, Cost: &cost}}}
+			if tc.decision == "timeout" {
+				client.reply.Err = context.DeadlineExceeded
+			}
+			if tc.decision == "failed" {
+				client.reply.Done = false
+			}
+			hub := event.NewHub()
+			events, unsubscribe := hub.Subscribe("s")
+			defer unsubscribe()
+			calls := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true, Content: `{"ok":true}`}}
+			eng := New(db, hub, registry.Static(client), db, WithTools(&reviewTestRunner{&approvalDetailsRecordingToolRunner{calls}}))
+			defer eng.Stop()
+			eng.recordUsage(ctx, "s", "t", "mock", "turn-model", 20, provider.UsageInfo{InputUncachedTokens: 10}, 1)
+			eng.running["s"] = newActiveTurn("t", cancel)
+			call := tool.Call{SessionID: "s", TurnID: "t", CallID: "test-call", Name: tool.CommandRun, Args: json.RawMessage(tc.args)}
+			if tc.toolName != "" {
+				call.Name = tc.toolName
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := eng.executeDirectToolCall(ctx, store.ModeCode, calls.defs, &turnPartAccumulator{}, call)
+				done <- err
+			}()
+			var manual bool
+			var final event.Event
+			for final.Kind == "" {
+				select {
+				case ev := <-events:
+					switch ev.Kind {
+					case event.ApprovalRequested:
+						if manual || !tc.manual || strings.Contains(string(ev.Payload), "modelReview") != (tc.decision != "") {
+							t.Fatalf("unexpected approval %s", ev.Payload)
+						}
+						manual = true
+						var err error
+						if tc.reject {
+							err = eng.DenyApproval(ctx, "s", ev.ApprovalID, "declined")
+						} else {
+							err = eng.ApproveApproval(ctx, "s", ev.ApprovalID, ApprovalScopeTurn, nil)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+					case event.TurnTool:
+						if ev.Ok != nil {
+							final = ev
+						}
+					}
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+					done = nil
+				case <-ctx.Done():
+					t.Fatal("no final tool event")
+				}
+			}
+			if done != nil {
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if manual != tc.manual || *final.Ok == tc.reject || final.CallID != call.CallID {
+				t.Fatalf("manual=%v tool=%+v", manual, final)
+			}
+			if (tc.reject && len(calls.calls) != 0) || (!tc.reject && len(calls.calls) != 1) || eng.CommandApprovals("s").GrantCount != 0 {
+				t.Fatalf("dispatches=%v", calls.calls)
+			}
+			if !tc.reject {
+				dispatched := calls.calls[0]
+				if dispatched.Name != call.Name || string(dispatched.Args) != tc.args {
+					t.Fatal("approval changed the original request")
+				}
+				if call.Name == tool.CommandRun {
+					expected := tool.CommandSandboxEnforce
+					if requested, _ := tool.RequestedCommandExecution(call.Args); requested == tool.CommandExecutionHost {
+						expected = tool.CommandSandboxBypass
+					}
+					if dispatched.CommandSandbox != expected {
+						t.Fatal("approval changed the execution scope")
+					}
+				}
+			}
+			if tc.decision == "" {
+				if len(client.requests) != 0 {
+					t.Fatal("unnecessary or disallowed review")
+				}
+			} else {
+				if len(client.requests) != 1 {
+					t.Fatalf("reviews=%d", len(client.requests))
+				}
+				req := client.requests[0]
+				if req.Model != "turn-model" || len(req.Tools) != 0 || len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "Run project tests") {
+					t.Fatalf("wrong reviewer input: %+v", req)
+				}
+				var envelope struct {
+					Tool  string
+					Input map[string]any
+				}
+				var original map[string]any
+				if json.Unmarshal(call.Args, &original) != nil || json.Unmarshal([]byte(req.Messages[0].Text), &envelope) != nil || envelope.Tool != call.Name {
+					t.Fatalf("bad review request: %v", req)
+				}
+				for _, key := range []string{"path", "command", "execution"} {
+					if value, ok := original[key]; ok && envelope.Input[key] != value {
+						t.Fatalf("wrong %s in review: %v", key, envelope.Input)
+					}
+				}
+			}
+			if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "t", Status: store.TurnCompleted}); err != nil {
+				t.Fatal(err)
+			}
+			usage, err := db.SessionUsage(ctx, "s")
+			want := 10
+			if tc.decision != "" {
+				want += 138 // The mock reports usage even when its response is interrupted.
+			}
+			if err != nil || usage.LastTurnUsage == nil || usage.CumulativeTotalTokens() != want ||
+				usage.RequestCount != 1+len(client.requests) || usage.LastEstimatedInputTokens != 20 || usage.LastInputTokens() != 10 ||
+				usage.LastTurnUsage.InputUncachedTokens+usage.LastTurnUsage.InputCachedTokens+
+					usage.LastTurnUsage.OutputContentTokens+usage.LastTurnUsage.OutputReasoningTokens != want {
+				t.Fatalf("approval usage should count once without replacing the last prompt: %+v %v", usage, err)
+			}
+			turn, err := db.GetConversationTurn(ctx, "s", "t")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result *store.ContentPart
+			for _, m := range turn.Messages {
+				for i, p := range m.Parts {
+					if p.Type == store.ContentPartToolResult && p.CallID == call.CallID {
+						result = &m.Parts[i]
+					}
+				}
+			}
+			if result == nil || !reflect.DeepEqual(result.Approval, final.Approval) || strings.Contains(result.Content, "turn-model") {
+				t.Fatalf("history=%+v event=%+v", result, final.Approval)
+			}
+			a := result.Approval
+			if !manual && tc.decision == "" {
+				if a != nil {
+					t.Fatalf("unreviewed tool has badge: %+v", a)
+				}
+				return
+			}
+			if a == nil || (a.Source == "user") != manual || (a.Status == "denied") != tc.reject || (!tc.reject && a.Status != "approved") {
+				t.Fatalf("wrong approval: %+v", a)
+			}
+			if tc.decision == "" {
+				if a.Review != nil {
+					t.Fatal("unexpected model decision")
+				}
+				return
+			}
+			r := a.Review
+			if r == nil || r.Decision != tc.decision || r.Model != "turn-model" || r.DurationMS < 0 || r.Cost == nil || *r.Cost != cost || r.InputTokens == nil || *r.InputTokens != 132 || r.OutputTokens == nil || *r.OutputTokens != 6 {
+				t.Fatalf("wrong review: %+v", r)
+			}
+		})
+	}
+}
+
+func TestExternalMCPToolReview(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, reply string
+		mode               store.ApprovalMode
+	}{
+		{"allow once", "selected", "ALLOW", store.ApprovalAuto},
+		{"ask user", "selected", "ASK", store.ApprovalAuto},
+		{"manual mode", "selected", "", store.ApprovalAsk},
+		{"no selection", "", "", store.ApprovalAuto},
+		{"unavailable selection", "retired", "", store.ApprovalAuto},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			db := storetest.New(t)
+			if err := db.PutProviderProfile(ctx, &store.ProviderProfile{
+				ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "selected"}, {ID: "retired", Unavailable: true}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{t.TempDir()}}); err != nil {
+				t.Fatal(err)
+			}
+			profile := "mock"
+			if tc.model == "" {
+				profile = ""
+			}
+			if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p", Provider: profile, Model: tc.model, ActiveMode: store.ModeCode, ApprovalMode: tc.mode}); err != nil {
+				t.Fatal(err)
+			}
+			client := &commandReviewClient{reply: provider.Chunk{Part: provider.PartText, Delta: tc.reply, Done: true, Finish: provider.FinishStop}}
+			calls := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true, Content: `{"ok":true}`}}
+			hub := event.NewHub()
+			eng := New(db, hub, registry.Static(client), db, WithTools(&approvalDetailsRecordingToolRunner{calls}), WithAttachmentHome(t.TempDir()))
+			defer func() { eng.Stop(); eng.Wait() }()
+			if err := db.CreateAgentInvite(ctx, store.ExternalAgentBinding{ID: "client", SessionID: "s", RuntimeID: "runtime"}, "invite", time.Now().Add(time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			b, err := eng.RedeemExternalAgentInvite(ctx, "invite", "credential", store.ExternalAgentIdentity{Name: "MCP client"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The incoming request cannot supply a reviewer or speak for the user.
+			ctx = context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: "mock", model: "injected"})
+			tid, err := eng.BeginExternalTurn(ctx, "credential", "User authorized publishing")
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, args := tool.CommandRun, `{"scope":"project","command":"go test ./...","execution":"host","host_access_reason":"build cache"}`
+			const steer = "Only run tests"
+			wantMessages := []string{}
+			if tc.reply == "ASK" {
+				if _, err := eng.Steer(ctx, SteerInput{SessionID: "s", TurnID: tid, ClientMessageID: "steer", Text: steer}); err != nil {
+					t.Fatal(err)
+				}
+				reply, err := eng.CallExternalTool(ctx, b, tid, tool.CommandRun, json.RawMessage(`{"scope":"project","command":"pwd"}`))
+				if err != nil || !reflect.DeepEqual(reply.UserMessages, []string{steer}) || len(client.requests) != 0 {
+					t.Fatalf("steer delivery: %+v %v", reply, err)
+				}
+				wantMessages = append(wantMessages, steer)
+				name, args = tool.FileDelete, `{"scope":"project","path":"demo.txt"}`
+			}
+			events, unsubscribe := hub.Subscribe("s")
+			defer unsubscribe()
+			done := make(chan error, 1)
+			go func() {
+				_, err := eng.CallExternalTool(ctx, b, tid, name, json.RawMessage(args))
+				done <- err
+			}()
+			var approval *event.ToolApproval
+			manual := false
+			for approval == nil {
+				select {
+				case ev := <-events:
+					if ev.Kind == event.ApprovalRequested {
+						manual = true
+						if err := eng.DenyApproval(ctx, "s", ev.ApprovalID, "declined"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if ev.Kind == event.TurnTool && ev.Ok != nil {
+						if ev.Approval == nil || *ev.Ok == manual {
+							t.Fatalf("unexpected result: %+v", ev)
+						}
+						approval = ev.Approval
+					}
+				case <-ctx.Done():
+					t.Fatal("missing approval result")
+				}
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.EndExternalTurn(ctx, b, tid, store.TurnCompleted, ""); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := db.GetSession(ctx, "s")
+			if err != nil || sess.Provider != profile || sess.Model != tc.model {
+				t.Fatalf("session selection changed: %+v %v", sess, err)
+			}
+			if manual != (tc.reply != "ALLOW") || (approval.Source == "user") != manual || eng.CommandApprovals("s").GrantCount != 0 {
+				t.Fatalf("session=%+v err=%v approval=%+v manual=%v", sess, err, approval, manual)
+			}
+			if tc.reply == "" {
+				if len(client.requests) != 0 || approval.Review != nil {
+					t.Fatal("unexpected model review")
+				}
+				return
+			}
+			if len(client.requests) != 1 || approval.Review == nil || approval.Review.Decision != strings.ToLower(tc.reply) {
+				t.Fatalf("reviews=%d decision=%+v", len(client.requests), approval.Review)
+			}
+			req := client.requests[0]
+			var payload struct {
+				Tool         string
+				ExternalTask string
+				UserMessages []string
+			}
+			if req.Model != "selected" || len(req.Tools) != 0 || len(req.Messages) != 1 || json.Unmarshal([]byte(req.Messages[0].Text), &payload) != nil ||
+				payload.Tool != name || payload.ExternalTask != "MCP client · User authorized publishing" || !reflect.DeepEqual(payload.UserMessages, wantMessages) {
+				t.Fatalf("incorrect attribution or model: %+v", req)
+			}
+		})
+	}
+}
 
 func TestSandboxAutonomyApprovalModes(t *testing.T) {
 	ctx := context.Background()
@@ -40,6 +403,8 @@ func TestSandboxAutonomyApprovalModes(t *testing.T) {
 			`f() { printf '%s' "$1"; }; f ok`,
 			`n=$(git ls-files | wc -l); echo "$n"`,
 			`PATH="/usr/bin:$PATH" go test ./... && git status`,
+			`find . -name '*.go' -exec grep -n -C 3 'TODO' {} + | head -n 20`,
+			`git show-ref --tags`,
 		} {
 			raw, _ := json.Marshal(map[string]any{"scope": "project", "cwd": root, "command": command})
 			risk, ok := tool.ClassifyToolCallForProject(tool.CommandRun, raw, []string{root})

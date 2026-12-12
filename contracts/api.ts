@@ -48,8 +48,16 @@ const createSessionFields = z.object({
   title: z.string().optional(),
   projectID: z.string().optional(),
 });
+export const executionModel = z.union([
+  z.object({ disabled: z.literal(true) }).strict(),
+  z.object({
+    provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().optional(),
+    disabled: z.literal(true).optional(),
+  }).strict(),
+]);
+export type ExecutionModel = z.infer<typeof executionModel>;
 export const createSessionRequest = z.discriminatedUnion("externalAgent", [
-  createSessionFields.extend({ externalAgent: z.literal(false).optional(), provider: z.string().min(1), model: z.string().min(1) }),
+  createSessionFields.extend({ externalAgent: z.literal(false).optional(), provider: z.string().min(1), model: z.string().min(1), executionModel: executionModel.optional() }),
   createSessionFields.extend({ externalAgent: z.literal(true), provider: z.never().optional(), model: z.never().optional() }),
 ]);
 
@@ -88,6 +96,7 @@ export const createScheduledTaskRequest = z.object({
 export const patchScheduledTaskRequest = z.object({ revision: z.number(), name: z.string().optional(), prompt: z.string().optional(), schedule: taskSchedule.optional(), enabled: z.boolean().optional() });
 
 export const session = z.object({
+  executionModel: executionModel.optional(),
   approvalMode,
   assistantTaskActive: z.boolean().optional(),
   assistantSessionID: z.string().optional(),
@@ -523,6 +532,7 @@ export const providerProtocol = z.enum(["openai-compatible", "openai-responses",
 
 export const localAgentModel = z.object({
   id: z.string(), displayName: z.string(),
+  canPlan: z.boolean().optional(), canExecute: z.boolean().optional(),
   reasoningOptions: z.array(z.object({ value: z.string(), name: z.string() })),
   defaultReasoning: z.string(),
 });
@@ -673,6 +683,20 @@ export const modelOutput = z.object({
 });
 export type ModelOutputSpec = z.infer<typeof modelOutput>;
 
+export const toolApproval = z.object({
+  source: z.enum(["user", "model"]),
+  status: z.enum(["approved", "denied", "cancelled"]),
+  review: z.object({
+    model: z.string(),
+    decision: z.enum(["allow", "deny", "ask", "failed", "invalid", "timeout"]),
+    durationMs: z.number(),
+    inputTokens: z.number().optional(),
+    outputTokens: z.number().optional(),
+    cost: z.number().optional(),
+  }).optional(),
+});
+export type ToolApproval = z.infer<typeof toolApproval>;
+
 export const contentPart = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), text: z.string() }),
   z.object({ type: z.literal("thought"), text: z.string() }),
@@ -704,6 +728,7 @@ export const contentPart = z.discriminatedUnion("type", [
     mcpResult: z.unknown().optional(),
     summaryKind: z.string().optional(),
     summaryCount: z.number().optional(),
+    approval: toolApproval.optional(),
     attachments: z.array(attachment).optional(),
   }),
   z.object({
@@ -1150,11 +1175,23 @@ export const observedBrowserElement = z.object({
   selected: z.boolean().optional(),
   value: z.string().optional(),
   optionCount: z.number().int().nonnegative().optional(),
+  optionOffset: z.number().int().nonnegative().optional(),
+  nextOptionOffset: z.number().int().nonnegative().optional(),
   options: z.array(z.object({label:z.string(), value:z.string(), selected:z.boolean(), disabled:z.boolean()})).optional(),
   bounds: browserBounds,
 });
 
+const browserObservationFilter = {
+  include: z.enum(["both", "text", "controls", "table"]).optional(),
+  query: z.string().trim().min(1).optional(),
+};
 export const browserObservation = z.object({
+  ...browserObservationFilter,
+  table: z.object({
+    index: z.number().int().nonnegative(), count: z.number().int().nonnegative(),
+    name: z.string().optional(), headers: z.array(z.string()), rows: z.array(z.array(z.string())),
+    offset: z.number().int().nonnegative(), totalRows: z.number().int().nonnegative(),
+  }).optional(),
   observationID: z.string(),
   coordinateSpace: z.literal("viewport_css_pixels"),
   tab: browserTab,
@@ -1164,6 +1201,9 @@ export const browserObservation = z.object({
   viewport: z.object({ width: z.number(), height: z.number(), devicePixelRatio: z.number(), scrollX: z.number(), scrollY: z.number() }),
   text: z.string(),
   textChars: z.number(),
+  textMode: z.enum(["document", "viewport"]).optional(),
+  textOffset: z.number().int().nonnegative(),
+  nextTextOffset: z.number().int().nonnegative().nullable(),
   truncated: z.boolean(),
   elements: z.array(observedBrowserElement),
   controlTree: z.array(z.object({
@@ -1262,11 +1302,23 @@ export const browserSyncRequest = z.object({
   historyVisit: z.boolean().optional(),
 });
 export const browserObserveRequest = z.object({
+  ...browserObservationFilter,
+  tableIndex: z.number().int().nonnegative().optional(),
+  textMode: z.enum(["document", "viewport"]).optional(),
+  textOffset: z.number().int().nonnegative().optional(),
+  optionOffset: z.number().int().nonnegative().optional(),
   maxTextChars: z.number().optional(),
   maxElements: z.number().optional(),
   offset: z.number().int().nonnegative().optional(),
+}).refine(req => req.tableIndex === undefined || req.include === "table", {
+  path: ["tableIndex"], message: "tableIndex requires include=table",
 });
-export const browserScreenshotRequest = z.object({}).strict();
+export const browserScreenshotRequest = z.object({
+  clip: z.object({
+    x: z.number().nonnegative(), y: z.number().nonnegative(),
+    width: z.number().positive(), height: z.number().positive(),
+  }).optional(),
+}).strict();
 export const browserClickRequest = z.object({
   observationID: z.string().optional(),
   selector: z.string().optional(),
@@ -1652,7 +1704,7 @@ export const remotePairingRequest = remoteScope.extend({ code: z.string(), devic
 export const remotePairingClaim = z.object({ token: z.string(), device: remoteDevice });
 export const remoteAuthorizeInput = remoteScope.extend({ token: z.string() });
 export const remoteAuthorization = z.object({ desktopID: z.string(), device: remoteDevice });
-export const remoteModels = z.object({models: z.array(z.object({
+export const remoteModels = z.object({ models: z.array(z.object({
   provider: z.string(), model: z.string(), label: z.string().optional(),
   providerLabel: z.string(), providerBrand: z.string().optional(), providerProtocol,
   configuration: providerModel,

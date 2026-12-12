@@ -2,8 +2,12 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"strings"
+	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/tool"
 )
@@ -86,4 +90,76 @@ func (e *Engine) recordCommandReuseMissLocked(sessionID, reason string) {
 	e.commandReuseDiagnosticLocked(sessionID).misses[reason]++
 	// Opt-in only. Never include command text, paths, or environment values.
 	slog.Info("command approval diagnostic", "sessionID", sessionID, "reuseMissReason", reason)
+}
+
+// Only fixed policy codes go into logs. Tool names, option IDs, trigger
+// subjects, approval text and denial reasons may all contain user data.
+type approvalDiagnostic struct {
+	source  string
+	kind    string
+	reasons string
+}
+
+func toolApprovalDiagnostic(name string, risk tool.ToolRisk) approvalDiagnostic {
+	if name == tool.CommandRun {
+		return approvalDiagnostic{"pudding", "command", strings.Join(commandApprovalReasons(risk), ",")}
+	}
+	reason := "tool_permission"
+	switch {
+	case risk.Scope == "computer":
+		reason = "computer_app"
+	case risk.Class == tool.RiskClassDestructive:
+		reason = "destructive_operation"
+	case name == tool.FileCopy && !risk.LowRisk:
+		reason = "external_copy"
+	case risk.Operation == "assistant_project_create", risk.Operation == "assistant_task_dispatch":
+		reason = risk.Operation
+	case risk.LowRisk:
+		reason = "ask_mode"
+	}
+	return approvalDiagnostic{"pudding", ApprovalKindToolCall, reason}
+}
+
+func agentApprovalDiagnostic(source string, call acp.Update) approvalDiagnostic {
+	d := approvalDiagnostic{"agy", ApprovalKindAgentPermission, "agent_request"}
+	if source == "Codex" {
+		d.source = "codex"
+	}
+	switch call.Name {
+	case "run_command", "commandExecution":
+		d.reasons = "command_execution"
+		// Codex also uses commandExecution for network access requests.
+		if d.source == "codex" {
+			var input struct{ NetworkApprovalContext *json.RawMessage }
+			if json.Unmarshal(call.RawInput, &input) == nil && input.NetworkApprovalContext != nil {
+				d.reasons = "network_access"
+			}
+		}
+	case "fileChange", "write_to_file", "replace_file_content", "multi_replace_file_content":
+		d.reasons = "file_change"
+	case "call_mcp_tool":
+		d.reasons = "mcp_tool"
+	}
+	return d
+}
+
+func (e *Engine) recordApprovalDecision(sessionID string, d approvalDiagnostic, decision string, start time.Time) {
+	if d.source == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.commandDiagnosticsEnabled {
+		return
+	}
+	var wait int64
+	if !start.IsZero() {
+		wait = time.Since(start).Milliseconds()
+	}
+	slog.Info("approval decision", "sessionID", sessionID, "source", d.source, "kind", d.kind,
+		"reasons", d.reasons, "decision", decision, "waitMs", wait)
+}
+
+func (e *Engine) recordAutoApproval(sessionID, source, kind, reason string) {
+	e.recordApprovalDecision(sessionID, approvalDiagnostic{source, kind, reason}, "auto_allowed", time.Time{})
 }

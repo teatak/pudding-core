@@ -41,17 +41,13 @@ type electronBridgeRequest struct {
 }
 
 type electronBridgeObserveRequest struct {
-	FrameID      string `json:"frameID,omitempty"`
-	WindowID     string `json:"windowID,omitempty"`
-	SessionID    string `json:"sessionID"`
-	TabID        string `json:"tabID,omitempty"`
-	MaxTextChars int    `json:"maxTextChars,omitempty"`
-	MaxElements  int    `json:"maxElements,omitempty"`
-	Offset       int    `json:"offset,omitempty"`
+	ObserveOptions
+	SessionID string `json:"sessionID"`
+	TabID     string `json:"tabID,omitempty"`
 }
 
 type electronBridgeScreenshotRequest struct {
-	WindowID  string `json:"windowID,omitempty"`
+	ScreenshotOptions
 	SessionID string `json:"sessionID"`
 	TabID     string `json:"tabID,omitempty"`
 }
@@ -117,20 +113,31 @@ type electronBridgeSnapshot struct {
 }
 
 type electronBridgeError struct {
-	Error     string `json:"error"`
-	Code      string `json:"code"`
-	Retryable bool   `json:"retryable"`
+	Error        string   `json:"error"`
+	Code         string   `json:"code"`
+	Retryable    bool     `json:"retryable"`
+	ClosedTabIDs []string `json:"closedTabIDs"`
 }
 
 type bridgeOperationError struct {
-	code      string
-	message   string
-	retryable bool
-	cause     error
+	code         string
+	message      string
+	retryable    bool
+	cause        error
+	closedTabIDs []string
 }
 
 func (e *bridgeOperationError) Error() string { return e.message }
 func (e *bridgeOperationError) Unwrap() error { return e.cause }
+
+// ClosedTabIDs reports the part of a batch close that completed before a veto.
+func ClosedTabIDs(err error) []string {
+	var operationErr *bridgeOperationError
+	if errors.As(err, &operationErr) {
+		return operationErr.closedTabIDs
+	}
+	return nil
+}
 
 // ErrorCode returns a stable browser operation error code when the active
 // browser implementation provides one.
@@ -156,6 +163,9 @@ func ErrorRetryable(err error) bool {
 }
 
 type electronBridgeObserveResponse struct {
+	Include           string                 `json:"include,omitempty"`
+	Table             *ObservedTable         `json:"table,omitempty"`
+	Query             string                 `json:"query,omitempty"`
 	FrameID           string                 `json:"frameID,omitempty"`
 	WindowID          string                 `json:"windowID,omitempty"`
 	Frames            []FrameInfo            `json:"frames"`
@@ -169,6 +179,9 @@ type electronBridgeObserveResponse struct {
 	Viewport          Viewport               `json:"viewport"`
 	Text              string                 `json:"text"`
 	TextChars         int                    `json:"textChars"`
+	TextMode          string                 `json:"textMode"`
+	TextOffset        int                    `json:"textOffset"`
+	NextTextOffset    *int                   `json:"nextTextOffset"`
 	Truncated         bool                   `json:"truncated"`
 	Elements          []ObservedElement      `json:"elements"`
 	ControlTree       []ControlTreeNode      `json:"controlTree,omitempty"`
@@ -410,12 +423,9 @@ func (s *ElectronBridgeService) Observe(ctx context.Context, sessionID, tabID st
 	}
 	var out electronBridgeObserveResponse
 	if err := s.post(ctx, "/browser/tabs/observe", electronBridgeObserveRequest{
-		FrameID: opts.FrameID, WindowID: opts.WindowID,
-		SessionID:    sessionID,
-		TabID:        tabID,
-		MaxTextChars: opts.MaxTextChars,
-		MaxElements:  opts.MaxElements,
-		Offset:       opts.Offset,
+		ObserveOptions: opts,
+		SessionID:      sessionID,
+		TabID:          tabID,
 	}, &out); err != nil {
 		return ObserveResult{}, err
 	}
@@ -429,9 +439,9 @@ func (s *ElectronBridgeService) Screenshot(ctx context.Context, sessionID, tabID
 	}
 	var out electronBridgeScreenshotResponse
 	if err := s.post(ctx, "/browser/tabs/screenshot", electronBridgeScreenshotRequest{
-		WindowID:  opts.WindowID,
-		SessionID: sessionID,
-		TabID:     tabID,
+		ScreenshotOptions: opts,
+		SessionID:         sessionID,
+		TabID:             tabID,
 	}, &out); err != nil {
 		return ScreenshotResult{}, err
 	}
@@ -694,7 +704,7 @@ func (s *ElectronBridgeService) post(ctx context.Context, path string, in any, o
 	req.Header.Set("Authorization", "Bearer "+s.token)
 	req.Header.Set("Content-Type", "application/json")
 	client := s.client
-	if path == "/browser/tabs/close" {
+	if path == "/browser/tabs/close" || path == "/browser/session/close" {
 		// A user may leave the native confirmation open longer than the normal
 		// operation deadline. Request cancellation still follows ctx.
 		copy := *client
@@ -745,10 +755,11 @@ func bridgeHTTPError(resp *http.Response) error {
 		cause = ErrTabRequired
 	}
 	return &bridgeOperationError{
-		code:      code,
-		message:   payload.Error,
-		retryable: payload.Retryable,
-		cause:     cause,
+		code:         code,
+		message:      payload.Error,
+		retryable:    payload.Retryable,
+		cause:        cause,
+		closedTabIDs: payload.ClosedTabIDs,
 	}
 }
 
@@ -791,6 +802,7 @@ func parseElectronBridgeTime(value string, fallback time.Time) time.Time {
 
 func (out electronBridgeObserveResponse) result() ObserveResult {
 	return ObserveResult{
+		Include: out.Include, Query: out.Query, Table: out.Table,
 		FrameID: out.FrameID, WindowID: out.WindowID, Frames: out.Frames, Windows: out.Windows,
 		ObservationID:     out.ObservationID,
 		CoordinateSpace:   out.CoordinateSpace,
@@ -801,6 +813,9 @@ func (out electronBridgeObserveResponse) result() ObserveResult {
 		Viewport:          out.Viewport,
 		Text:              out.Text,
 		TextChars:         out.TextChars,
+		TextMode:          out.TextMode,
+		TextOffset:        out.TextOffset,
+		NextTextOffset:    out.NextTextOffset,
 		Truncated:         out.Truncated,
 		Elements:          out.Elements,
 		ControlTree:       out.ControlTree,

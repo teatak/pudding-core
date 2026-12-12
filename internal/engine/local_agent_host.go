@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
 
 	"github.com/teatak/pudding-core/internal/acp"
@@ -83,7 +84,29 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	}
 	codeToolGuidance := ""
 	if antigravity && sess.ActiveMode == store.ModeCode {
-		codeToolGuidance = " In Code mode, prefer Pudding's builtin_file_search, builtin_file_list, and builtin_code_* (LSP definition, references, symbols, diagnostics) over shell grep/find, and prefer builtin_file_patch (single-file shortcut path+old_text/new_text, or files[] to batch same-root edits atomically) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo; fetch their schemas once in a single discover_tools(queries:[...]) batch and reuse them via run_tool."
+		codeToolGuidance = " In Code mode, find filenames with builtin_file_list, search content with builtin_file_search, and read matches with builtin_file_slice. Use builtin_code_* for LSP queries. Prefer builtin_file_patch (path+old_text/new_text or atomic same-root files[]) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo. Fetch schemas once in a discover_tools(queries:[...]) batch and reuse them via run_tool."
+	}
+	if sess.ActiveMode == store.ModeCode && runtime.GOOS == "darwin" {
+		codeToolGuidance += " Reuse authorized directories. Start builds and tests in the project sandbox. Use builtin_temp_workspace for shared scratch files and the Browser plugin for page screenshots when available. For public JSON metadata use a standalone curl -q -fsSL -- 'URL' without an interpreter pipeline."
+	}
+	// Keep the active role next to the task, after the generic tool catalog guidance.
+	var roleGuidance string
+	if currentOrchestration(ctx) != nil {
+		const hostTools = `
+Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). Native tools are read-only. Use these supplied forms directly without discovery: builtin_file_list or builtin_file_read with {"scope":"project","path":"..."} (list "." for roots).`
+		const editTools = ` For builtin_file_patch pass {"path":"...","old_text":"...","new_text":"..."} with exact whole lines, or {"files":[...]} for a batch of such edits. Encode newlines once. Batch missing schemas in one discover_tools call with queries.`
+		if activeExecution(ctx) != nil {
+			toolGuidance = ""
+			codeToolGuidance = hostTools + editTools + " Cite verification IDs in tool replies."
+			roleGuidance = executionInstruction
+		} else {
+			codeToolGuidance = hostTools
+			if !reviewing(ctx) {
+				codeToolGuidance += " Only use the following for small direct edits." + editTools
+			}
+			roleGuidance = leadInstruction(ctx) + `
+To hand off call run_tool({"tool":"builtin_exit_plan_mode","arguments":{"plan":"...Markdown..."}}) directly, never native exit_plan_mode. Once accepted, end this prompt immediately. Pudding returns the receipt here.`
+		}
 	}
 	current, err := json.Marshal(contextPayload)
 	if err != nil {
@@ -94,7 +117,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 		"Current projectInstructions and userInstructions (from <home>/pudding.md, lower priority than system/tool rules) are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
 		"%s%s Use discover_tools when needed: keywords return short summaries; query the selected exact tool names for complete inputSchemas before run_tool. If results are truncated, narrow the query before concluding a tool is unavailable. Set includeInstructions:false to skip unchanged instructions; call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
 		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call run_tool directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
-		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server. "+prompt.SessionLinkInstruction+"\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, codeToolGuidance, current), nil
+		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server. "+prompt.SessionLinkInstruction+"%s\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, codeToolGuidance, roleGuidance, current), nil
 }
 
 // IncludeGuide compares the selected document, not the load operation's status or account metadata.
@@ -265,6 +288,9 @@ func (e *Engine) LocalHostMode(turn *LocalHostTurn, sessionMode store.AgentMode)
 	defer e.mu.Unlock()
 	return turn.state.effectiveMode(sessionMode)
 }
+
+func (turn *LocalHostTurn) IsExecutor() bool { return activeExecution(turn.Context) != nil }
+
 func (e *Engine) CallLocalHost(ctx context.Context, turn *LocalHostTurn, name string, args json.RawMessage) (ExternalToolReply, error) {
 	// pin the turn context before waiting for another call; cancelled calls cannot
 	// acquire the next turn merely because a queued user message has started.
@@ -276,6 +302,18 @@ func (e *Engine) CallLocalHost(ctx context.Context, turn *LocalHostTurn, name st
 	defer turn.mu.Unlock()
 	if err := callCtx.Err(); err != nil {
 		return ExternalToolReply{}, err
+	}
+	if flow := currentOrchestration(callCtx); flow != nil {
+		if !turn.IsExecutor() {
+			if flow.plan != "" {
+				return ExternalToolReply{}, errors.New("plan already accepted, end the prompt now")
+			}
+			if name == exitPlanTool {
+				return e.submitLocalPlan(flow, turn, args)
+			}
+		} else if reason := flow.stopReason(); reason != "" {
+			return ExternalToolReply{}, errors.New(reason)
+		}
 	}
 	if name == tool.CommandRun {
 		callCtx = tool.WithCommandTurnContext(callCtx, turn.Context)

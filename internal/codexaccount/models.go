@@ -206,7 +206,7 @@ func (s *Service) Models(ctx context.Context, id string) ([]acp.CatalogModel, er
 		if m.Visibility != "list" || m.Slug == "" {
 			continue
 		}
-		entry := acp.CatalogModel{ID: m.Slug, DisplayName: m.Name, ReasoningOptions: []acp.Choice{}}
+		entry := acp.CatalogModel{CanPlan: true, CanExecute: true, ID: m.Slug, DisplayName: m.Name, ReasoningOptions: []acp.Choice{}}
 		for _, l := range m.Levels {
 			if l.Effort != "" {
 				entry.ReasoningOptions = append(entry.ReasoningOptions, acp.Choice{Value: l.Effort, Name: l.Effort})

@@ -1722,6 +1722,42 @@ func TestLocalAgentRestoreClassification(t *testing.T) {
 			t.Errorf("%v: recreate=%v", tc.err, got)
 		}
 	}
+	if !acp.SupportsReadOnlyProjects() {
+		return
+	}
+	t.Run("expired executor cannot start a revision with only incremental input", func(t *testing.T) {
+		root, home := t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "restore-fails"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		log := filepath.Join(home, "rpc.log")
+		t.Setenv("PUDDING_TEST_ACP_RPC_LOG", log)
+		db := storetest.New(t)
+		flow := &orchestration{userCount: 1}
+		ctx := context.WithValue(context.Background(), orchestrationKey{}, flow)
+		ctx = context.WithValue(ctx, executionKey{}, flow)
+		if err := db.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{root}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p"}); err != nil {
+			t.Fatal(err)
+		}
+		e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(home))
+		defer e.Stop()
+		e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+		e.SetLocalHostEndpoint("http://localhost/local-agent-mcp")
+		r := &localAgentRuntime{state: &store.LocalAgentState{AgentSessionID: "old-session", CWD: root}}
+		defer r.closeExecutor(e)
+		model := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{
+			LocalAgent: &provider.LocalAgentConfig{Source: "desktop", CWD: root},
+		}}
+		err := e.prepareLocal(ctx, "s", "turn", model, r)
+		data, readErr := os.ReadFile(log)
+		if !acp.IsSessionNotRestorable(err) || readErr != nil || !strings.Contains(string(data), "session/resume") ||
+			strings.Contains(string(data), "session/new") || r.state.AgentSessionID != "old-session" {
+			t.Fatalf("expected the missing executor to stop the revision: %v, log: %v", err, readErr)
+		}
+	})
 }
 
 func TestLocalAgentPendingHistoryBounds(t *testing.T) {

@@ -96,7 +96,7 @@ func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID,
 	genCtx, cancel := context.WithTimeout(ctx, commitMessageTimeout)
 	defer cancel()
 
-	cfg := commitMessageConfig(modelConfigFromEntry(entry))
+	cfg := isolatedTextConfig(modelConfigFromEntry(entry))
 	req := provider.Request{
 		Model:  modelID,
 		System: system,
@@ -129,7 +129,7 @@ func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID,
 	return cleanCommitMessage(buf.String()), nil
 }
 
-func commitMessageConfig(base provider.ModelConfig) provider.ModelConfig {
+func isolatedTextConfig(base provider.ModelConfig) provider.ModelConfig {
 	cfg := provider.ModelConfig{
 		ContextWindow: base.ContextWindow,
 	}

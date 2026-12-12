@@ -23,8 +23,14 @@ import (
 
 func browserToolFixture(t *testing.T) (*httptest.Server, store.Store, *fakeBrowserService, *tool.BuiltinRunner) {
 	t.Helper()
-	st := storetest.New(t)
 	service := &fakeBrowserService{tabs: map[string]browser.TabSnapshot{}}
+	srv, st, runner := browserToolFixtureWithService(t, service)
+	return srv, st, service, runner
+}
+
+func browserToolFixtureWithService(t *testing.T, service browser.Service) (*httptest.Server, store.Store, *tool.BuiltinRunner) {
+	t.Helper()
+	st := storetest.New(t)
 	runner := tool.NewBuiltinRunner(tool.WithBrowser(service), tool.WithBrowserState(st))
 	hub := event.NewHub()
 	eng := engine.New(st, hub, registry.Static(mock.New()), st, engine.WithTools(runner))
@@ -35,11 +41,66 @@ func browserToolFixture(t *testing.T) (*httptest.Server, store.Store, *fakeBrows
 	if err := st.CreateSession(context.Background(), &store.Session{ID: "lifecycle", Provider: "mock", Model: "mock"}); err != nil {
 		t.Fatal(err)
 	}
-	return srv, st, service, runner
+	return srv, st, runner
 }
 
 func browserToolCall(runner *tool.BuiltinRunner, name, args string) tool.Result {
 	return runner.Call(context.Background(), tool.Call{SessionID: "lifecycle", Name: name, Args: json.RawMessage(args)})
+}
+
+func TestBrowserBatchCloseStopsAtDraft(t *testing.T) {
+	for _, entry := range []string{"tool", "http"} {
+		t.Run(entry, func(t *testing.T) {
+			bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/browser/tabs/list":
+					w.Write([]byte(`{"tabs":[{"sessionID":"lifecycle","tabID":"first"},{"sessionID":"lifecycle","tabID":"draft"},{"sessionID":"lifecycle","tabID":"last"}]}`))
+				case "/browser/session/close":
+					w.WriteHeader(http.StatusConflict)
+					w.Write([]byte(`{"error":"browser tab close cancelled","code":"browser_close_cancelled","closedTabIDs":["first"]}`))
+				default:
+					t.Errorf("unexpected browser operation %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer bridge.Close()
+			service, err := browser.NewElectronBridgeService(browser.ElectronBridgeConfig{URL: bridge.URL, Token: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv, st, runner := browserToolFixtureWithService(t, service)
+			ctx := context.Background()
+			for _, id := range []string{"first", "draft", "last", "saved"} {
+				if _, err := st.PutBrowserState(ctx, store.BrowserStateInput{SessionID: "lifecycle", TabID: id, URL: "https://example.org/" + id}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if entry == "tool" {
+				result := browserToolCall(runner, tool.BrowserClose, `{}`)
+				if result.Ok || !strings.Contains(result.Content, `"reason":"browser_close_cancelled"`) {
+					t.Fatal(result)
+				}
+			} else {
+				resp := req(t, http.MethodPost, srv.URL+"/sessions/lifecycle/browser/close", nil)
+				payload := decodeJSON[map[string]string](t, resp)
+				if resp.StatusCode != http.StatusConflict || payload["error"] != "browser_close_cancelled" {
+					t.Fatalf("close: %d %+v", resp.StatusCode, payload)
+				}
+			}
+			if _, err := st.GetBrowserTabState(ctx, "lifecycle", "first"); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("closed tab still recoverable: %v", err)
+			}
+			for _, id := range []string{"draft", "last", "saved"} {
+				if state, err := st.GetBrowserTabState(ctx, "lifecycle", id); err != nil || state.URL != "https://example.org/"+id {
+					t.Fatalf("lost %s: %+v %v", id, state, err)
+				}
+			}
+			status := browserToolCall(runner, tool.BrowserStatus, `{}`)
+			if !status.Ok || !strings.Contains(status.Content, `"tab_count":3`) || strings.Contains(status.Content, `"id":"first"`) {
+				t.Fatalf("wrong tabs after cancellation: %s", status.Content)
+			}
+		})
+	}
 }
 
 func TestBrowserToolOpenPublishesGateBeforeEarlySingleTabRequests(t *testing.T) {

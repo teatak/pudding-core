@@ -537,6 +537,8 @@ func TestExternalMCPAgentHandoff(t *testing.T) {
 	post("/agent-mcp/begin", old, map[string]string{"task": "Stale chat"}, 404)
 	nextTurn := post("/agent-mcp/begin", newCredential, map[string]string{"task": "New work"}, 200)["turnID"]
 	post("/agent-mcp/end", newCredential, map[string]any{"turnID": nextTurn}, 200)
+	// The end response precedes the external turn's final queue and task queries.
+	fixture.engine.Wait()
 	bindings, err := fixture.store.ListAgentBindings(ctx, sid)
 	if err != nil || len(bindings) != 1 {
 		t.Fatalf("bindings=%v err=%v", bindings, err)

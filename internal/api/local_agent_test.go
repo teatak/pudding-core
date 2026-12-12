@@ -24,15 +24,18 @@ import (
 	"github.com/teatak/pudding-core/internal/credentialstore"
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
 	"github.com/teatak/pudding-core/internal/engine"
+	fixturehost "github.com/teatak/pudding-core/internal/engine/testdata/host"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/prompt"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/skill"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
 	"github.com/teatak/pudding-core/internal/tool"
+	"github.com/teatak/pudding-core/internal/turnfiles"
 )
 
 func TestLocalAgentRemoteBoundary(t *testing.T) {
@@ -53,6 +56,7 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 		{"POST", "/desktop/codex/account/login", "{}"},
 		{"POST", "/desktop/codex/account/logout", "{}"},
 		{"PATCH", "/sessions/" + assistant.Assistant.SessionID, `{"provider":"local_agent:antigravity","model":"flash"}`},
+		{"PATCH", "/sessions/" + assistant.Assistant.SessionID, `{"executionModel":{"provider":"local_agent:codex","model":"worker"}}`},
 	} {
 		t.Run(test.path+test.method, func(t *testing.T) {
 			request, err := http.NewRequest(test.method, srv.URL+test.path, bytes.NewBufferString(test.body))
@@ -74,7 +78,7 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 			}
 		})
 	}
-	if session, err := st.GetSession(ctx, assistant.Assistant.SessionID); err != nil || session.Provider != "mock" {
+	if session, err := st.GetSession(ctx, assistant.Assistant.SessionID); err != nil || session.Provider != "mock" || session.ExecutionModel != nil {
 		t.Fatalf("remote model selection changed the assistant: %v, %v", session, err)
 	}
 	// Existing history remains readable remotely.
@@ -91,8 +95,99 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 	}
 }
 
+// Exercise the native API tool loop against the same project and assertions as
+// the hosted transports. Decide from the actual request, never from its peer.
+type orchestrationClient struct{}
+
+func (orchestrationClient) Name() string { return "fixture" }
+func (orchestrationClient) Stream(ctx context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+	call := func(name, id, args string) []provider.Chunk {
+		return []provider.Chunk{{Tool: &provider.ToolCallChunk{CallID: id, Name: name, ArgsDelta: args}}, {Done: true, Finish: provider.FinishToolCalls}}
+	}
+	var last provider.Part
+	var input strings.Builder
+	for _, message := range req.Messages {
+		input.WriteString(message.Text)
+		for _, p := range message.Parts {
+			if p.Type == provider.PartToolResult {
+				last = p
+			}
+		}
+	}
+	var chunks []provider.Chunk
+	lead := tool.HasDefinition(req.Tools, "builtin_exit_plan_mode")
+	direct := lead && strings.Contains(input.String(), "handoff fixture direct")
+	if lead && !direct {
+		if tool.HasDefinition(req.Tools, tool.FilePatch) != (last.CallID == "") {
+			return nil, fmt.Errorf("unexpected edit permission after %q", last.CallID)
+		}
+		if last.CallID == "" {
+			plan, _ := json.Marshal(map[string]string{"plan": fixturehost.Plan})
+			chunks = call("builtin_exit_plan_mode", "handoff", string(plan))
+		} else if last.CallID == "handoff" && !last.Ok && strings.Contains(last.Content, `"status":"blocked"`) {
+			if strings.Contains(input.String(), "Only inspect now") {
+				plan, _ := json.Marshal(map[string]string{"plan": fixturehost.InspectPlan})
+				chunks = call("builtin_exit_plan_mode", "revision", string(plan))
+			} else {
+				chunks = []provider.Chunk{{Delta: "reviewed blocker"}}
+			}
+		} else if (last.CallID == "handoff" || last.CallID == "revision") && last.Ok && strings.Contains(last.Content, "fixture verified") {
+			chunks = []provider.Chunk{{Delta: "reviewed verified result"}}
+		} else {
+			return nil, fmt.Errorf("unexpected planner result %q", last.Content)
+		}
+	} else {
+		if !direct && (strings.Contains(input.String(), "private lead history") || !strings.Contains(input.String(), "handoff fixture") || !strings.Contains(input.String(), fixturehost.Plan) || !tool.HasDefinition(req.Tools, tool.FilePatch)) {
+			return nil, fmt.Errorf("incorrect API executor context")
+		}
+		switch last.Name {
+		case "":
+			// Independent providers can both call their first operation "handoff".
+			chunks = call(tool.FilePatch, "handoff", `{"scope":"project","path":"notes.txt","old_text":"original","new_text":"verified"}`)
+		case tool.FilePatch:
+			if last.CallID != "handoff" {
+				return nil, fmt.Errorf("provider lost its native patch id: %s", last.CallID)
+			}
+			if direct && !last.Ok && strings.Contains(input.String(), "handoff fixture direct-deny") {
+				plan, _ := json.Marshal(map[string]string{"plan": fixturehost.Plan})
+				chunks = call("builtin_exit_plan_mode", "denied-plan", string(plan))
+				break
+			}
+			if !last.Ok {
+				return nil, fmt.Errorf("patch failed %s", last.Content)
+			}
+			chunks = call(tool.FileRead, "verify", `{"scope":"project","path":"notes.txt"}`)
+		case tool.FileRead:
+			if !last.Ok || !strings.Contains(last.Content, "verified") {
+				return nil, fmt.Errorf("readback failed")
+			}
+			if direct {
+				chunks = []provider.Chunk{{Delta: "direct verified result"}}
+			} else {
+				_, tail, ok := strings.Cut(last.Content, "[verification ID: ")
+				id, _, closed := strings.Cut(tail, "]")
+				if last.CallID != "verify" || !ok || !closed {
+					return nil, fmt.Errorf("readback lost its native or verification id")
+				}
+				chunks = []provider.Chunk{{Delta: fmt.Sprintf(`{"status":"completed","summary":"fixture verified","verification":[%q]}`, id)}}
+			}
+		case "builtin_exit_plan_mode":
+			if !direct || last.Ok || !strings.Contains(last.Content, "declined approval") {
+				return nil, fmt.Errorf("denial bypassed via handoff: %s", last.Content)
+			}
+			chunks = []provider.Chunk{{Delta: "direct blocked"}}
+		default:
+			return nil, fmt.Errorf("unexpected executor tool %q", last.Name)
+		}
+	}
+	return mock.New(mock.WithChunks(chunks), mock.WithDelay(0)).Stream(ctx, req)
+}
+
 func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	home, bin := t.TempDir(), t.TempDir()
+	// Isolate the parent CLI profile before any launcher can read its paths.
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(home, ".codex"))
 	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}} {
 		name := cli.name
 		if runtime.GOOS == "windows" {
@@ -234,6 +329,282 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		sess, err := ms.GetSession(ctx, "draft-session")
 		if err != nil || sess.Model != "mock" || sess.Provider != "mock" {
 			t.Fatalf("draft changed session model: %+v %v", sess, err)
+		}
+	})
+	t.Run("orchestration", func(t *testing.T) {
+		if runtime.GOOS != "darwin" && acp.SupportsReadOnlyProjects() {
+			t.Fatal("read-only planner advertised without a host policy")
+		}
+		t.Setenv("PUDDING_TEST_ACP_RPC_LOG", filepath.Join(home, "planner.log"))
+		db, events := storetest.New(t), event.NewHub()
+		runner := tool.NewBuiltinRunner(tool.WithHomeDir(home))
+		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "fixture", DisplayName: "fixture", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "api"}}}); err != nil {
+			t.Fatal(err)
+		}
+		host := engine.New(db, events, registry.Static(orchestrationClient{}), db, engine.WithTools(runner), engine.WithAttachmentHome(home), engine.WithCodexAccounts(codex))
+		server := httptest.NewServer(New(host, db, db, events).WithCodexAccounts(codex).WithHome(home).Handler(testToken, nil))
+		defer server.Close()
+		defer func() { host.Stop(); host.Wait() }()
+		host.SetLocalHostEndpoint(server.URL + "/local-agent-mcp")
+		type source struct{ name, provider, model, effort string }
+		api, agy, cli := source{"api", "fixture", "api", ""}, source{"agy", acp.Provider, "flash", "low"}, source{"codex", codexaccount.Provider, "fixture-model", "low"}
+		sources := []source{api, cli}
+		if runtime.GOOS == "darwin" {
+			sources = append(sources, agy)
+		}
+		type scenario struct {
+			lead, worker source
+			action       string
+		}
+		var cases []scenario
+		for _, lead := range sources {
+			for _, worker := range sources {
+				cases = append(cases, scenario{lead, worker, "apply"}, scenario{lead, worker, "direct"})
+			}
+		}
+		cases = append(cases, scenario{api, cli, "direct-deny"}, scenario{api, cli, "deny"}, scenario{api, cli, "revise"}, scenario{cli, api, "steer"})
+		if runtime.GOOS == "darwin" {
+			cases = append(cases, scenario{cli, agy, "steer"})
+			for _, action := range []string{"deny", "cancel", "steer", "unfinished", "queue", "retry"} {
+				cases = append(cases, scenario{agy, cli, action})
+			}
+		}
+		for _, test := range cases {
+			lead, worker, action := test.lead, test.worker, test.action
+			name := lead.name + "-to-" + worker.name + "-" + action
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(engine.WithRequestSource(context.Background(), "desktop"), 12*time.Second)
+				defer cancel()
+				dir, sid := t.TempDir(), "pair-"+name
+				file := filepath.Join(dir, "notes.txt")
+				if err := os.WriteFile(file, []byte("original\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.CreateProject(ctx, &store.Project{ID: sid, Name: sid, RootDirs: []string{dir}}); err != nil {
+					t.Fatal(err)
+				}
+				sess := &store.Session{ID: sid, ProjectID: sid, Provider: lead.provider, Model: lead.model, ApprovalMode: store.ApprovalAsk,
+					ExecutionModel: &store.ExecutionModel{Provider: worker.provider, Model: worker.model, ReasoningEffort: worker.effort}}
+				if action == "unfinished" {
+					sess.ApprovalMode = store.ApprovalFull
+				}
+				if err := db.CreateSession(ctx, sess); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "prior-" + sid, ClientMessageID: "intro", UserMessageID: "intro-" + sid, UserText: "private lead history"}); err != nil {
+					t.Fatal(err)
+				}
+				finishPrior := func() {
+					t.Helper()
+					if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "prior-" + sid, Status: store.TurnCompleted}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if action != "queue" {
+					finishPrior()
+				}
+				sub, unsubscribe := events.Subscribe(sid)
+				defer unsubscribe()
+				var livePlan, livePatch string
+				res, err := host.Submit(ctx, engine.SubmitInput{SessionID: sid, ClientMessageID: "run", Text: "handoff fixture " + action})
+				if err != nil || res.Queued != (action == "queue") {
+					t.Fatalf("submit %v %v", res, err)
+				}
+				if action == "queue" {
+					if err := codex.Select(ctx, "work-registration"); err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						if err := codex.Select(context.Background(), accountID); err != nil {
+							t.Error(err)
+						}
+					}()
+					if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ExecutionModel: &store.ExecutionModel{Disabled: true}}); err != nil {
+						t.Fatal(err)
+					}
+					finishPrior()
+					host.TryDrainQueued(sid)
+				} else if action != "unfinished" {
+				wait:
+					for {
+						select {
+						case ev := <-sub:
+							if ev.Kind == event.TurnTool && ev.Phase == "running" {
+								switch ev.Name {
+								case "builtin_exit_plan_mode":
+									livePlan = ev.CallID
+								case tool.FilePatch:
+									livePatch = ev.CallID
+								}
+							}
+							if ev.Kind == event.ApprovalRequested {
+								if lead == api && worker == api && action == "apply" &&
+									(livePlan == "" || livePatch == "" || livePatch == livePlan || ev.CallID != livePatch) {
+									t.Errorf("live handoff=%q patch=%q approval=%q", livePlan, livePatch, ev.CallID)
+								}
+								if ev.TurnID != res.TurnID || ev.SessionID != sid {
+									t.Fatalf("wrong approval %+v", ev)
+								}
+								switch action {
+								case "deny", "direct-deny":
+									err = host.DenyApproval(ctx, sid, ev.ApprovalID, "declined")
+								case "cancel":
+									err = host.Cancel(sid)
+								case "steer", "revise":
+									_, err = host.Steer(ctx, engine.SteerInput{SessionID: sid, TurnID: res.TurnID, ClientMessageID: "new", Text: "Only inspect now"})
+								default:
+									err = host.ApproveApproval(ctx, sid, ev.ApprovalID, engine.ApprovalScopeTurn, nil)
+								}
+								if err != nil {
+									t.Fatal(err)
+								}
+								break wait
+							}
+							if ev.Kind == event.TurnFailed || ev.Kind == event.TurnCancelled || ev.Kind == event.TurnCompleted {
+								t.Fatalf("no tool approval: %+v", ev)
+							}
+						case <-ctx.Done():
+							t.Fatal("timed out before approval")
+						}
+					}
+				}
+				if err := host.WaitSession(ctx, sid); err != nil {
+					t.Fatalf("%v, pending approvals: %d", err, len(host.PendingApprovals(sid)))
+				}
+				page, err := db.ListTurnsPage(ctx, sid, "", 10)
+				if err != nil || len(page.Turns) != 2 {
+					t.Fatalf("turns %+v %v", page, err)
+				}
+				turn := page.Turns[1]
+				status := store.TurnCompleted
+				if action == "cancel" {
+					status = store.TurnCancelled
+				}
+				if action == "unfinished" || action == "retry" {
+					status = store.TurnFailed
+				}
+				if turn.Status != status || turn.Provider != lead.provider {
+					t.Fatalf("turn %s %s: %s", turn.Status, turn.Provider, turn.Error)
+				}
+				want := map[string]string{"direct": "direct verified result", "direct-deny": "direct blocked", "apply": "reviewed verified result", "revise": "reviewed verified result", "deny": "reviewed blocker", "steer": "reviewed new instructions", "queue": "account changed"}[action]
+				applied := action == "apply" || action == "retry" || action == "direct"
+				var uses, results, patches int
+				var planID, final string
+				for _, msg := range turn.Messages {
+					if msg.Role == store.RoleAssistant && msg.Kind == store.MessageKindText && msg.Text != "" {
+						final = msg.Text
+					}
+					if strings.Contains(msg.Text, "private executor text") || strings.Contains(msg.Text, "irrelevant acknowledgement") {
+						t.Fatal("internal output leaked")
+					}
+					for _, p := range msg.Parts {
+						if lead == api && worker == api && action == "apply" &&
+							(p.Name == tool.FilePatch && p.CallID != livePatch || p.Name == "builtin_exit_plan_mode" && p.CallID != livePlan) {
+							t.Fatalf("history disagrees with live tool %s: %q", p.Name, p.CallID)
+						}
+						if p.Name == "builtin_exit_plan_mode" {
+							if p.Type == store.ContentPartToolUse {
+								uses++
+								planID = p.CallID
+							}
+							if p.Type == store.ContentPartToolResult && p.CallID == planID && p.Ok == (applied || action == "revise" && planID == "revision") {
+								results++
+							}
+						}
+						if p.Name == tool.FilePatch && p.Type == store.ContentPartToolUse {
+							patches++
+						}
+					}
+				}
+				wantPlans := 1
+				if action == "direct" {
+					wantPlans = 0
+				}
+				if strings.HasPrefix(action, "direct") && (patches != 1 || len(store.PlanningMessages(turn.Messages)) != len(turn.Messages)) {
+					t.Fatalf("direct work ran on the executor or repeated an edit")
+				}
+				if action == "revise" {
+					wantPlans = 2
+					if patches != 1 || len(host.PendingApprovals(sid)) != 0 {
+						t.Fatalf("revised read-only plan repeated an edit or left a stale approval")
+					}
+				}
+				if uses != wantPlans || results != wantPlans || final != want || (action == "unfinished" || action == "queue") && patches != 0 {
+					t.Fatalf("uses=%d results=%d edits=%d final=%q", uses, results, patches, final)
+				}
+				if action == "apply" && lead == worker && lead != api {
+					usage, err := db.SessionUsage(ctx, sid)
+					want := map[source]int{agy: 34, cli: 320}[lead]
+					if err != nil || usage == nil || usage.CumulativeTotalTokens() != want || usage.LastProvider != lead.provider {
+						t.Fatalf("same-provider usage %+v, %v", usage, err)
+					}
+				}
+				if action == "apply" && lead == agy && worker == cli {
+					usage, err := db.SessionUsage(ctx, sid)
+					if err != nil || usage == nil || usage.CumulativeTotalTokens() != 117 || usage.CumulativeInputCachedTokens != 23 ||
+						usage.LastProvider != acp.Provider || usage.LastInputTokens() != 10 ||
+						usage.LastOutputContentTokens != 2 || usage.LastOutputReasoningTokens != 5 {
+						t.Fatalf("combined usage and planner context: %+v, %v", usage, err)
+					}
+				}
+				contents, err := os.ReadFile(file)
+				if err != nil || (applied && (string(contents) != "verified\n" || len(turn.FileChanges) != 1 || patches != 1)) || (!applied && (string(contents) != "original\n" || len(turn.FileChanges) != 0)) {
+					t.Fatalf("file %q changes %v err %v", contents, turn.FileChanges, err)
+				}
+				if action == "apply" || action == "direct" {
+					replayer := turnfiles.NewReplayer(db)
+					revision := turn.FileChangeRevision
+					for _, step := range []struct {
+						direction turnfiles.ReplayDirection
+						want      string
+					}{{turnfiles.ReplayUndo, "original\n"}, {turnfiles.ReplayRedo, "verified\n"}} {
+						replay, err := replayer.Apply(ctx, sid, turn.ID, step.direction, []string{dir}, revision)
+						if err != nil {
+							t.Fatal(err)
+						}
+						revision = replay.Revision
+						if data, err := os.ReadFile(file); err != nil || string(data) != step.want {
+							t.Fatalf("%s: %q, %v", step.direction, data, err)
+						}
+					}
+				}
+				if action == "retry" {
+					if !strings.Contains(turn.Error, "lost review") {
+						t.Fatalf("unexpected review error: %s", turn.Error)
+					}
+					retry, err := host.Retry(ctx, sid, turn.ID, "review")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := host.WaitSession(ctx, sid); err != nil {
+						t.Fatal(err)
+					}
+					review, err := db.GetConversationTurn(ctx, sid, retry.TurnID)
+					if err != nil || review.Status != store.TurnCompleted || len(review.FileChanges) != 0 ||
+						!slices.ContainsFunc(review.Messages, func(m *store.Message) bool { return m.Text == "reviewed saved receipt" }) {
+						t.Fatalf("retry did not resume review: %+v %v", review, err)
+					}
+				}
+				if _, err := os.Stat(filepath.Join(dir, "forbidden.txt")); !os.IsNotExist(err) {
+					t.Fatal("planner wrote a project file")
+				}
+				if children, err := db.ListChildSessions(ctx, sid); err != nil || len(children) != 0 {
+					t.Fatalf("child sessions %v %v", children, err)
+				}
+				for _, local := range []source{agy, cli} {
+					account := ""
+					if local == cli {
+						account = accountID
+					}
+					state, err := db.GetLocalAgentState(ctx, sid, local.provider, account)
+					if local != lead && err != store.ErrNotFound {
+						t.Fatalf("executor replaced ordinary %s state %v %v", local.name, state, err)
+					}
+					if local == lead && (err != nil || state.AgentSessionID == "") {
+						t.Fatalf("missing planner state %v %v", state, err)
+					}
+				}
+			})
 		}
 	})
 	t.Run("agy delegates to Codex and follows up", func(t *testing.T) {

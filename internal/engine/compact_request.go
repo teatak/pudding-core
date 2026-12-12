@@ -273,14 +273,18 @@ func rollingBatchHistory(rolling string, chunk, effective []*store.Message, sour
 }
 
 func compactSummaryRequest(resolved *resolvedModel, history, hint string, target int) (provider.Request, error) {
+	return budgetSummaryRequest(resolved, compactSystemPrompt, compactUserPrompt(history, hint), target)
+}
+
+func budgetSummaryRequest(resolved *resolvedModel, system, body string, target int) (provider.Request, error) {
 	outputLimit := compactMaxOutputTokens
 	if configured := configuredOutputLimit(resolved.config, resolved.protocol); configured > 0 {
 		outputLimit = min(outputLimit, configured)
 	}
 	target = max(1, min(target, compactSummaryMaxTokens, outputLimit/2))
 	for {
-		user := fmt.Sprintf("Keep the summary within approximately %d visible-text tokens. Be concise and preserve unresolved tasks and source references.\n", target) + compactUserPrompt(history, hint)
-		req := provider.Request{Model: resolved.model, System: compactSystemPrompt, Config: resolved.config,
+		user := fmt.Sprintf("Keep the summary within approximately %d visible-text tokens. Be concise and preserve unresolved tasks and source references.\n", target) + body
+		req := provider.Request{Model: resolved.model, System: system, Config: resolved.config,
 			Messages: []provider.Message{{Role: provider.RoleUser, Text: user, Parts: []provider.Part{{Type: provider.PartText, Text: user}}}}}
 		estimate, err := contextbuilder.EstimateRequest(req, resolved.protocol)
 		if err != nil {

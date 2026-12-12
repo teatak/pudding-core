@@ -10,14 +10,42 @@ import (
 	"github.com/teatak/pudding-core/internal/modeloutput"
 )
 
+func TestBrowserModelViewOmitsOnlyTabIconsBeforeBudgeting(t *testing.T) {
+	icon := "data:image/png;base64," + strings.Repeat("A", modelResultMaxChars)
+	tab := `{"id":"target","url":"https://example.org","faviconURL":"` + icon + `"}`
+	for _, tc := range []struct{ name, raw, keep string }{
+		{BrowserOpen, `{"tab":` + tab + `}`, `"url":"https://example.org"`},
+		{BrowserStatus, `{"tabs":[` + tab + `,{"id":"next","faviconURL":"https://example.org/icon"}]}`, `"id":"next"`},
+		{BrowserClose, `{"tabs":[` + tab + `],"closed":1}`, `"closed":1`},
+		{BrowserObserve, `{"observation":{"tab":` + tab + `,"text":"old page"}}`, `"text":"old page"`},
+		{BrowserScreenshot, `{"tab":` + tab + `,"width":480,"height":320,"attachmentKey":"original"}`, `"attachmentKey":"original"`},
+		{BrowserClick, `{"action":{"tab":` + tab + `,"result":{"faviconURL":"page value","n":9007199254740993}}}`, `"result":{"faviconURL":"page value","n":9007199254740993}`},
+	} {
+		for _, canRead := range []bool{true, false} {
+			view := ModelResultContent(tc.name, true, tc.raw, "turn", "call", canRead)
+			if strings.Contains(view, "data:image") || strings.Contains(view, "https://example.org/icon") || strings.Contains(view, "preview_only") ||
+				!strings.Contains(view, `"id":"target"`) || !strings.Contains(view, tc.keep) {
+				t.Fatalf("%s canRead=%v unexpected view: %.200s", tc.name, canRead, view)
+			}
+		}
+	}
+	raw := `{"tab":` + tab + `}`
+	if ModelResultContent(HistoryGetMessage, true, raw, "turn", "call", true) != raw || ModelResultContent(WebFetch, true, raw, "", "", false) != raw {
+		t.Fatal("readback or unrelated tool data changed")
+	}
+}
+
 func TestBrowserObservationModelTree(t *testing.T) {
-	const raw = `{"ok":true,"observation":{"tab":{"id":"tab"},"frameID":"frame","windowID":"popup","observationID":"view","nextOffset":24,"text":"Employee records","controlTree":[
+	const raw = `{"ok":true,"observation":{"tab":{"id":"tab","faviconURL":"data:image/png;base64,AAAA"},"frameID":"frame","windowID":"popup","observationID":"view","nextOffset":24,"text":"Employee records","controlTree":[
 		{"depth":0,"role":"table","name":"Employees"},
 		{"depth":1,"role":"row","name":"E-2047 Lin"},{"depth":2,"elementIndex":22},
 		{"depth":1,"role":"row","name":"E-2173 Lin"},{"depth":2,"elementIndex":23}],
 		"elements":[{"index":22,"tag":"button","text":"Edit","ref":"pudding-ref:first"},
 		{"index":23,"tag":"button","text":"Edit","accessibleName":"Edit","ref":"pudding-ref:second","focused":true,"disabled":true,"bounds":{"x":7}}]}}`
 	full := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+	if strings.Contains(full, "faviconURL") {
+		t.Fatal("tab icon leaked into control tree")
+	}
 	want := "  row \"E-2173 Lin\"\n    #23 button \"Edit\"\t"
 	for _, s := range []string{want, `"ref":"pudding-ref:second"`, `"disabled":true`, `"focused":true`, `"observationID":"view"`, `"frameID":"frame"`, `"windowID":"popup"`, `"nextOffset":24`, "Page text:\nEmployee records"} {
 		if !strings.Contains(full, s) {
@@ -39,6 +67,209 @@ func TestBrowserObservationModelTree(t *testing.T) {
 	const legacy = `{"ok":true,"observation":{"text":"old page","elements":[{"index":0,"tag":"button","ref":"old-ref"}]}}`
 	if got := ModelResultContent(BrowserObserve, true, legacy, "turn", "call", true); got != legacy {
 		t.Fatal("historical flat observations must stay readable")
+	}
+}
+
+func TestBrowserObservationModelFilters(t *testing.T) {
+	text := `{"ok":true,"observation":{"include":"text","query":"order","text":"[42] Order 12","textOffset":0,"nextTextOffset":13,"totalElements":0,"nextOffset":null,"observationID":"","elements":[]}}`
+	view := ModelResultContent(BrowserObserve, true, text, "turn", "call", true)
+	if !strings.Contains(view, "Excerpts [source offset]:\n[42] Order 12") || !strings.Contains(view, `"nextTextOffset":13`) || strings.Contains(view, "totalElements") || strings.Contains(view, "observationID") || strings.Contains(view, "nextOffset") {
+		t.Fatalf("unexpected text result: %s", view)
+	}
+	controls := `{"ok":true,"observation":{"include":"controls","query":"order","text":"","textOffset":0,"nextTextOffset":null,"totalElements":2,"nextOffset":1,"elements":[{"index":0,"tag":"button","ref":"btn","selector":"#order"}],"controlTree":[{"depth":0,"elementIndex":0}]}}`
+	view = ModelResultContent(BrowserObserve, true, controls, "turn", "call", true)
+	if !strings.Contains(view, `"nextOffset":1`) || !strings.Contains(view, `"ref":"btn"`) || !strings.Contains(view, `"selector":"#order"`) || strings.Contains(view, "nextTextOffset") || strings.Contains(view, "Excerpts") || strings.Contains(view, "Page text") {
+		t.Fatalf("unexpected controls result: %s", view)
+	}
+	view = ModelResultContent(BrowserObserve, true, strings.Replace(controls, "#order", "btn", 1), "turn", "call", true)
+	if strings.Count(view, `"btn"`) != 1 || !strings.Contains(view, `"ref":"btn"`) {
+		t.Fatalf("expected one usable ref: %s", view)
+	}
+}
+
+func TestBrowserObservationModelTableCursor(t *testing.T) {
+	rows := make([][]string, 30)
+	for i := range rows {
+		rows[i] = []string{fmt.Sprint(i + 40), strings.Repeat("账单🚲", 200)}
+	}
+	raw := jsonString(map[string]any{"ok": true, "observation": map[string]any{
+		"include": "table", "query": "账单", "elements": []any{}, "text": "", "textOffset": 0, "nextTextOffset": nil, "nextOffset": nil,
+		"table": map[string]any{"index": 1, "count": 2, "headers": []string{"ID", "内容"}, "offset": 40, "totalRows": 70, "rows": rows},
+	}})
+	view := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+	var got struct {
+		Observation struct {
+			Table struct {
+				Rows    [][]string
+				Headers []string
+			}
+			NextOffset int
+		}
+	}
+	if err := json.Unmarshal([]byte(view), &got); err != nil {
+		t.Fatal(err)
+	}
+	table := got.Observation.Table
+	n := len(table.Rows)
+	if n == 0 || n >= len(rows) || got.Observation.NextOffset != 40+n || len(table.Headers) != 2 || table.Headers[1] != "内容" || table.Rows[n-1][1] != rows[n-1][1] {
+		t.Fatalf("table preview split a row or lost its cursor: rows=%d next=%d", n, got.Observation.NextOffset)
+	}
+	if utf8.RuneCountInString(view) > modelResultMaxChars || !strings.Contains(view, `"result_ref"`) || strings.Contains(view, "nextTextOffset") {
+		t.Fatal("incorrect table preview or readback")
+	}
+	full := ModelResultContent(BrowserObserve, true, raw, "", "", false)
+	if !strings.Contains(full, jsonString(rows)) || !strings.Contains(full, `"nextOffset":null`) {
+		t.Fatal("truncated rows without a history reader")
+	}
+}
+
+func TestBrowserObservationModelControlCursor(t *testing.T) {
+	// The desktop groups descendants under their ancestors. A scrolled-out
+	// descendant can therefore precede another visible control in tree order.
+	for _, grouped := range []bool{false, true} {
+		const total = 75
+		for start := 0; start < total; {
+			end := min(total, start+30)
+			var elements, tree []any
+			depth := 0
+			if grouped {
+				tree = append(tree, map[string]any{"depth": 0, "role": "list", "name": "Posts"})
+				depth = 1
+			}
+			for i := start; i < end; i++ {
+				elements = append(elements, map[string]any{
+					"index": i, "tag": "a", "text": fmt.Sprintf("Post %d", i),
+					"ref": fmt.Sprintf("ref-%d", i), "href": "https://example.test/" + strings.Repeat("z", 410),
+				})
+				tree = append(tree, map[string]any{"depth": depth, "elementIndex": i})
+			}
+			if grouped && end-start > 2 {
+				tree[2], tree[len(tree)-1] = tree[len(tree)-1], tree[2]
+			}
+			var next any
+			if end < total {
+				next = end
+			}
+			raw := jsonString(map[string]any{"ok": true, "observation": map[string]any{
+				"elements": elements, "controlTree": tree, "nextOffset": next, "totalElements": total,
+				"text": strings.Repeat("文", 6000), "textOffset": 0, "nextTextOffset": nil,
+			}})
+			view := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+			var header struct {
+				Observation struct{ NextOffset *int }
+			}
+			line, _, _ := strings.Cut(view, "\n")
+			if err := json.Unmarshal([]byte(line), &header); err != nil {
+				t.Fatal(err)
+			}
+			resume := total
+			if header.Observation.NextOffset != nil {
+				resume = *header.Observation.NextOffset
+			}
+			if resume <= start || resume > end || utf8.RuneCountInString(view) > modelResultMaxChars {
+				t.Fatalf("bad control page [%d,%d), next=%d", start, end, resume)
+			}
+			for i := start; i < end; i++ {
+				if strings.Contains(view, fmt.Sprintf(`"ref":"ref-%d"`, i)) != (i < resume) {
+					t.Fatalf("grouped=%t: ref %d not consistent with visible page [%d,%d)", grouped, i, start, resume)
+				}
+			}
+			if grouped && !strings.Contains(view, `list "Posts"`) {
+				t.Fatal("missing group for previewed controls")
+			}
+			full := ModelResultContent(BrowserObserve, true, raw, "", "", false)
+			if !strings.Contains(full, `"nextOffset":`+jsonString(next)) || strings.Count(full, `"ref":"ref-`) != end-start {
+				t.Fatal("original observation page changed without a history reader")
+			}
+			start = resume
+		}
+	}
+}
+
+func TestBrowserObservationPreviewRetainsSelectedOptions(t *testing.T) {
+	const form = `{"observation":{"elements":[{"index":0,"tag":"select","ref":"cities","multiple":true,"optionCount":90,"value":"c4","options":[
+		{"value":"c4","label":"First","selected":true},{"value":"c5","label":"Unused","selected":false},
+		{"value":"c67","label":"Second","selected":true},{"value":"c88","label":"Third","selected":true}]}],
+		"controlTree":[{"depth":0,"elementIndex":0}],"text":"article","nextOffset":null}}`
+	raw := strings.Replace(form, "article", strings.Repeat("x", modelResultMaxChars), 1)
+	view := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+	for _, want := range []string{`"multiple":true`, `"value":"c67"`, `"label":"Third"`, `"nextOffset":null`, `"result_ref"`} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %s in compressed selection", want)
+		}
+	}
+	if strings.Contains(view, "Unused") || utf8.RuneCountInString(view) > modelResultMaxChars {
+		t.Fatal("selection preview should omit unselected options and fit the model budget")
+	}
+	requested := strings.Replace(raw, `"optionCount":90`, `"optionCount":90,"optionOffset":0,"nextOptionOffset":50`, 1)
+	page := ModelResultContent(BrowserObserve, true, requested, "turn", "call", true)
+	for _, want := range []string{`"label":"Unused"`, `"optionOffset":0`, `"nextOptionOffset":50`} {
+		if !strings.Contains(page, want) || utf8.RuneCountInString(page) > modelResultMaxChars {
+			t.Fatalf("requested choices lost or over budget: %s", want)
+		}
+	}
+	huge := strings.Replace(raw, "Second", strings.Repeat("市", modelResultMaxChars), 1)
+	compact := ModelResultContent(BrowserObserve, true, huge, "turn", "call", true)
+	if !strings.Contains(compact, `"ref":"cities"`) || !strings.Contains(compact, `"selectedCount":3`) ||
+		!strings.Contains(compact, `"nextOffset":null`) || utf8.RuneCountInString(compact) > modelResultMaxChars {
+		t.Fatal("an oversized first control must keep its reference, selection count and a usable cursor")
+	}
+	oversized := strings.Replace(requested, "Unused", strings.Repeat("市", modelResultMaxChars), 1)
+	page = ModelResultContent(BrowserObserve, true, oversized, "turn", "call", true)
+	if strings.Contains(page, "selectedCount") || !strings.Contains(page, `"nextOptionOffset":50`) || !strings.Contains(page, `"result_ref"`) {
+		t.Fatal("oversized option pages must keep their cursor and readback without counting page entries as selections")
+	}
+}
+
+func TestBrowserObservationModelTextCursor(t *testing.T) {
+	const start = 9876
+	text := strings.Repeat("中🚲\n", 6000) + "footer"
+	for _, fixture := range []string{"article", "button", "large-frames"} {
+		observation := map[string]any{
+			"textMode": "document", "textOffset": start, "text": text,
+			"textChars": start + utf8.RuneCountInString(text), "nextTextOffset": nil,
+			"truncated": false, "elements": []any{},
+			"tab": map[string]any{"id": "target"}, "frameID": "child",
+		}
+		switch fixture {
+		case "button":
+			observation["elements"] = []any{map[string]any{"index": 3, "tag": "button", "ref": "keep"}}
+			observation["controlTree"] = []any{map[string]any{"depth": 0, "elementIndex": 3}}
+			observation["nextOffset"] = 4
+		case "large-frames":
+			observation["frames"] = []any{map[string]any{"url": "https://example.org/?q=" + strings.Repeat("x", modelResultMaxChars)}}
+		}
+		raw := jsonString(map[string]any{"ok": true, "observation": observation})
+		view := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+		header, _, _ := strings.Cut(view, "\n")
+		_, body, ok := strings.Cut(view, "\nPage text:\n")
+		shown, _, notice := strings.Cut(body, "\nPreview:")
+		if !ok || !notice || shown == "" || !strings.HasPrefix(text, shown) || utf8.RuneCountInString(view) > modelResultMaxChars {
+			t.Fatalf("expected a bounded, contiguous preview for %s", fixture)
+		}
+		var result struct {
+			Observation struct {
+				TextOffset, NextTextOffset, NextOffset int
+				Truncated                              bool
+			}
+		}
+		if err := json.Unmarshal([]byte(header), &result); err != nil {
+			t.Fatal(err)
+		}
+		got := result.Observation
+		if got.TextOffset != start || got.NextTextOffset != start+utf8.RuneCountInString(shown) || !got.Truncated {
+			t.Fatalf("preview skips part of the page: %+v", got)
+		}
+		if !strings.Contains(header, `"id":"target"`) || !strings.Contains(header, `"frameID":"child"`) || !strings.Contains(header, `"result_ref"`) {
+			t.Fatalf("lost target or readback for %s", fixture)
+		}
+		if fixture == "button" && (got.NextOffset != 4 || !strings.Contains(view, `"ref":"keep"`)) {
+			t.Fatal("text preview changed the control page")
+		}
+		full := ModelResultContent(BrowserObserve, true, raw, "", "", false)
+		if !strings.HasSuffix(full, text) || !strings.Contains(full, `"nextTextOffset":null`) {
+			t.Fatal("unbounded read lost the original final page")
+		}
 	}
 }
 

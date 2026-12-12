@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +16,70 @@ import (
 	"github.com/teatak/pudding-core/internal/store/storetest"
 	"github.com/teatak/pudding-core/internal/tool"
 )
+
+func TestHostProcessQueryApprovalModes(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS system ps")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ms := storetest.New(t)
+	if err := ms.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{t.TempDir()}}); err != nil {
+		t.Fatal(err)
+	}
+	hub := event.NewHub()
+	calls := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true}}
+	eng := New(ms, hub, registry.Static(mock.New()), ms, WithTools(&approvalDetailsRecordingToolRunner{recordingToolRunner: calls}))
+	defer eng.Stop()
+	for _, mode := range []store.ApprovalMode{store.ApprovalAuto, store.ApprovalAsk, store.ApprovalFull} {
+		id := string(mode)
+		if err := ms.CreateSession(ctx, &store.Session{ID: id, ProjectID: "p", ActiveMode: store.ModeCode, ApprovalMode: mode, Provider: "mock", Model: "mock"}); err != nil {
+			t.Fatal(err)
+		}
+		sub, stop := hub.Subscribe(id)
+		defer stop()
+		for _, field := range []string{"ucomm=", "command="} {
+			raw, _ := json.Marshal(map[string]string{"scope": "project", "command": "ps -p 42 -o pid=," + field, "execution": "host", "host_access_reason": "check process"})
+			before := len(calls.calls)
+			done := make(chan tool.Result, 1)
+			go func() {
+				done <- eng.executeAllowedTool(ctx, id, "turn", store.ModeCode, tool.Call{SessionID: id, CallID: field, Name: tool.CommandRun, Args: raw})
+			}()
+			wantApproval := mode == store.ApprovalAsk || mode == store.ApprovalAuto && field == "command="
+		wait:
+			for {
+				select {
+				case ev := <-sub:
+					if ev.Kind == event.ApprovalRequested {
+						if !wantApproval {
+							t.Fatalf("unexpected approval %s %s", mode, field)
+						}
+						if err := eng.DenyApproval(ctx, id, ev.ApprovalID, "deny"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case res := <-done:
+					if wantApproval {
+						if res.Ok || len(calls.calls) != before || !strings.Contains(res.Content, "denied") {
+							t.Fatalf("expected denial: %+v", res)
+						}
+					} else {
+						want := tool.CommandSandboxHostQuery
+						if mode == store.ApprovalFull {
+							want = tool.CommandSandboxBypass
+						}
+						if !res.Ok || len(calls.calls) != before+1 || calls.calls[before].CommandSandbox != want || calls.calls[before].CommandGrant != nil {
+							t.Fatalf("unexpected authority: %+v", calls.calls)
+						}
+					}
+					break wait
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+		}
+	}
+}
 
 func TestHostCommandsRequireFreshApproval(t *testing.T) {
 	for _, mode := range []store.ApprovalMode{store.ApprovalAsk, store.ApprovalAuto, store.ApprovalFull} {

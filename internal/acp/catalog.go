@@ -12,6 +12,8 @@ type Choice struct {
 }
 
 type CatalogModel struct {
+	CanPlan          bool     `json:"canPlan,omitempty"`
+	CanExecute       bool     `json:"canExecute,omitempty"`
 	ID               string   `json:"id"`
 	DisplayName      string   `json:"displayName"`
 	ReasoningOptions []Choice `json:"reasoningOptions"`

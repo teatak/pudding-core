@@ -1,4 +1,5 @@
-// This fixture speaks Codex App Server JSON-RPC and never executes tools.
+// This fixture speaks Codex App Server JSON-RPC. Orchestration exercises
+// the test server's real Pudding tools over its private host endpoint.
 package main
 
 import (
@@ -6,12 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/teatak/pudding-core/internal/codexruntime"
+	"github.com/teatak/pudding-core/internal/engine/testdata/host"
 )
 
 func main() {
+	// The app-server must not inherit the parent CLI's history database.
+	if !filepath.IsAbs(os.Getenv("CODEX_HOME")) || os.Getenv("CODEX_SQLITE_HOME") != "" {
+		os.Exit(18)
+	}
 	checkToken := func() {
 		var access strings.Builder
 		if os.Getenv("ACCESS_TOKEN") != "" || codexruntime.WriteAccessToken(&access) != nil || access.String() != "fixture-active-account" {
@@ -45,14 +52,21 @@ func main() {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	resumed := false
+	var hostURL string
+	var ephemeral, planned bool
 	pendingCommand := ""
 	for scanner.Scan() {
 		var msg struct {
 			ID     any
 			Method string
 			Params struct {
-				ThreadID string `json:"threadId"`
-				Input    []struct{ Text string }
+				ThreadID                               string `json:"threadId"`
+				Model, Effort, Sandbox, ApprovalPolicy string
+				Ephemeral                              bool
+				Config                                 struct {
+					Servers map[string]struct{ URL string } `json:"mcp_servers"`
+				}
+				Input []struct{ Text string }
 			}
 			Result struct{ Decision string }
 		}
@@ -64,10 +78,20 @@ func main() {
 			reply(msg.ID, map[string]any{})
 		case "thread/start", "thread/resume":
 			resumed = msg.Method == "thread/resume"
+			result := map[string]any{"thread": map[string]string{"id": thread}}
+			ephemeral = msg.Params.Ephemeral
+			if ephemeral || msg.Params.Sandbox == "read-only" && msg.Params.ApprovalPolicy == "never" {
+				if ephemeral && resumed || msg.Params.Sandbox != "read-only" || msg.Params.ApprovalPolicy != "never" {
+					os.Exit(9)
+				}
+				hostURL = msg.Params.Config.Servers["pudding"].URL
+				result["sandbox"] = map[string]any{"type": "readOnly", "networkAccess": false}
+				result["approvalPolicy"] = "never"
+			}
 			if resumed && msg.Params.ThreadID != thread {
 				os.Exit(3)
 			}
-			reply(msg.ID, map[string]any{"thread": map[string]string{"id": thread}})
+			reply(msg.ID, result)
 		case "turn/start":
 			checkToken()
 			turns++
@@ -88,6 +112,95 @@ func main() {
 			}
 			reply(msg.ID, map[string]any{"turn": map[string]string{"id": turn, "status": "inProgress"}})
 			switch {
+			case strings.HasPrefix(input, "Review a single proposed operation"):
+				if !ephemeral || continued || hostURL != "" || len(msg.Params.Input) != 1 {
+					os.Exit(17)
+				}
+				text("ASK")
+				usage(20, 20)
+				complete("completed")
+			case strings.HasSuffix(input, host.InspectPlan):
+				// The interrupt left the first request on this thread. The
+				// revision adds only the new guidance and replacement plan.
+				var guidance int
+				for _, part := range msg.Params.Input {
+					if strings.Contains(part.Text, "handoff fixture") {
+						os.Exit(16)
+					}
+					if part.Text == "Only inspect now" {
+						guidance++
+					}
+				}
+				if !ephemeral || !continued || guidance != 1 {
+					os.Exit(16)
+				}
+				receipt, err := host.VerifyNotes(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), "original")
+				if err != nil {
+					panic(err)
+				}
+				text(receipt)
+				complete("completed")
+			case strings.HasPrefix(input, "Implementation plan from the planner"):
+				var all string
+				for _, part := range msg.Params.Input {
+					all += part.Text
+				}
+				if !ephemeral || hostURL == "" || continued || msg.Params.Model != "fixture-model" || msg.Params.Effort != "low" || !strings.HasSuffix(input, host.Plan) {
+					os.Exit(10)
+				}
+				usage(100, 100)
+				text("private executor text")
+				receipt, err := host.Execute(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), all)
+				if err != nil {
+					panic(err)
+				}
+				if strings.Contains(all, "handoff fixture steer") || strings.Contains(all, "handoff fixture revise") || strings.Contains(all, "handoff fixture cancel") {
+					continue // only turn/interrupt may finish these cases
+				}
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]string{"type": "agentMessage", "id": "final", "text": receipt}})
+				complete("completed")
+			case strings.HasPrefix(input, "handoff fixture "):
+				// The API test uses a temporary HOME with a separate .codex profile.
+				rel, err := filepath.Rel(os.Getenv("HOME"), os.Getenv("CODEX_HOME"))
+				if err != nil || !filepath.IsLocal(rel) || rel == "." || rel == ".codex" {
+					os.Exit(19)
+				}
+				if ephemeral || hostURL == "" || continued || msg.Params.Model != "fixture-model" {
+					os.Exit(13)
+				}
+				if strings.HasPrefix(input, "handoff fixture direct") {
+					if err := host.Direct(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN")); err != nil {
+						panic(err)
+					}
+					usage(100, 100)
+					text("direct verified result")
+					complete("completed")
+					continue
+				}
+				if err := host.SubmitPlan(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN")); err != nil {
+					panic(err)
+				}
+				planned = true
+				usage(100, 100)
+				text("irrelevant acknowledgement")
+				complete("completed")
+			case input == "Only inspect now" && planned && continued:
+				receipt := msg.Params.Input[len(msg.Params.Input)-2].Text
+				if !strings.Contains(receipt, "Pudding execution receipt.") || !strings.Contains(receipt, `"status":"blocked"`) {
+					os.Exit(15)
+				}
+				text("reviewed new instructions")
+				complete("completed")
+			case strings.HasPrefix(input, "Pudding execution receipt."):
+				if err := host.CheckReadOnly(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN")); err != nil {
+					panic(err)
+				}
+				if !planned || !continued || !strings.Contains(input, `"status":"completed"`) || !strings.Contains(input, "fixture verified") || strings.Contains(input, "private executor text") {
+					os.Exit(14)
+				}
+				usage(120, 220)
+				text("reviewed verified result")
+				complete("completed")
 			case input == "subsession fresh question":
 				clean := !continued
 				for _, part := range msg.Params.Input {

@@ -283,6 +283,25 @@ func (c *Client) reject(m message) error {
 	return c.send(message{ID: m.ID, Error: &rpcError{-32601, "This Pudding integration does not support this server request"}})
 }
 func (c *Client) Thread(ctx context.Context, prior, cwd, model, hostURL string, mode store.ApprovalMode) (string, error) {
+	return c.openThread(ctx, prior, cwd, model, hostURL, mode, false, false)
+}
+
+// ReviewThread shares the verified read-only policy, without a host gateway,
+// project context, shell tools or a resumable conversation.
+func (c *Client) ReviewThread(ctx context.Context, cwd, model string) (string, error) {
+	return c.openThread(ctx, "", cwd, model, "", store.ApprovalAsk, true, true)
+}
+
+// Both orchestration roles use Pudding's approved tools for writes. Only a
+// planner may start or resume a persistent conversation.
+func (c *Client) HostedThread(ctx context.Context, prior, cwd, model, hostURL string, ephemeral bool) (string, error) {
+	if hostURL == "" || (ephemeral && prior != "") {
+		return "", errors.New("Codex orchestration requires a host and an isolated executor")
+	}
+	return c.openThread(ctx, prior, cwd, model, hostURL, store.ApprovalAsk, true, ephemeral)
+}
+
+func (c *Client) openThread(ctx context.Context, prior, cwd, model, hostURL string, mode store.ApprovalMode, hosted, ephemeral bool) (string, error) {
 	var sandbox, approval string
 	switch mode {
 	case store.ApprovalAsk:
@@ -296,6 +315,17 @@ func (c *Client) Thread(ctx context.Context, prior, cwd, model, hostURL string, 
 	}
 	method := "thread/start"
 	req := map[string]any{"cwd": cwd, "model": model, "sandbox": sandbox, "approvalPolicy": approval, "approvalsReviewer": "user"}
+	if hosted {
+		req["approvalPolicy"] = "never"
+		if ephemeral {
+			req["ephemeral"] = true
+		}
+		if hostURL == "" {
+			req["config"] = map[string]any{"features": map[string]bool{
+				"shell_tool": false, "unified_exec": false, "multi_agent": false, "multi_agent_v2": false,
+			}}
+		}
+	}
 	if hostURL != "" {
 		req["config"] = map[string]any{"mcp_servers": map[string]any{HostName: map[string]any{
 			"url": hostURL, "bearer_token_env_var": "PUDDING_MCP_HOST_TOKEN",
@@ -308,12 +338,25 @@ func (c *Client) Thread(ctx context.Context, prior, cwd, model, hostURL string, 
 		req["threadId"] = prior
 		req["excludeTurns"] = true
 	}
-	var result struct{ Thread struct{ ID string } }
+	var result struct {
+		Thread                  struct{ ID string }
+		Sandbox, ApprovalPolicy json.RawMessage
+	}
 	if err := c.call(ctx, method, req, &result); err != nil {
 		return "", err
 	}
 	if result.Thread.ID == "" || (prior != "" && prior != result.Thread.ID) {
 		return "", errors.New("unexpected Codex thread identity")
+	}
+	if hosted {
+		var sandbox struct {
+			Type          string
+			NetworkAccess *bool
+		}
+		if json.Unmarshal(result.Sandbox, &sandbox) != nil || sandbox.Type != "readOnly" ||
+			sandbox.NetworkAccess == nil || *sandbox.NetworkAccess || string(result.ApprovalPolicy) != `"never"` {
+			return "", errors.New("Codex did not confirm the read-only orchestration policy")
+		}
 	}
 	return result.Thread.ID, nil
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/modeloutput"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
@@ -41,10 +42,13 @@ const (
 	// The zero value requests the project sandbox so production runners fail closed.
 	CommandSandboxEnforce CommandSandboxMode = ""
 	CommandSandboxBypass  CommandSandboxMode = "bypass"
+	// Only commandRun may translate this to a pinned, shell-free invocation.
+	CommandSandboxHostQuery CommandSandboxMode = "host_query"
 )
 
 type Result struct {
-	MCPResult   json.RawMessage `json:"mcpResult,omitempty"`
+	Approval    *event.ToolApproval `json:"-"`
+	MCPResult   json.RawMessage     `json:"mcpResult,omitempty"`
 	ModelOutput *modeloutput.Spec
 	CallID      string
 	Name        string

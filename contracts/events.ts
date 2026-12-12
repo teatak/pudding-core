@@ -3,7 +3,7 @@
 // 本目录在轨道 E 脚手架落地后由前端直接 import。
 import { z } from "zod";
 
-import { attachment, backgroundProcess, contentPart, localAgentContext } from "./api";
+import { attachment, backgroundProcess, contentPart, localAgentContext, toolApproval } from "./api";
 
 export const widgetNoticeEvent = z.object({
   kind: z.literal("widget.notice"),
@@ -58,6 +58,7 @@ export const turnToolEvent = z.object({
   content: z.string().optional(),
   summaryKind: z.string().optional(),
   summaryCount: z.number().optional(),
+  approval: toolApproval.optional(),
   attachments: z.array(attachment).optional(),
 });
 

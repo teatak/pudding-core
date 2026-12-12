@@ -61,6 +61,8 @@ type ProjectAccessGrant struct {
 }
 
 type pendingApproval struct {
+	review          *event.ToolReview
+	diagnostic      approvalDiagnostic
 	agentOptions    []acp.PermissionOption
 	projectAccess   *projectAccessState
 	req             ApprovalRequest
@@ -71,6 +73,38 @@ type pendingApproval struct {
 	commandGrantKey string // Server-computed; never accepted from approval payloads.
 	commandState    *commandApprovalState
 	commandAccess   *tool.CommandProjectAccess
+}
+
+// Record one outcome per prompt, even when a turn ends without an answer.
+func (e *Engine) awaitApproval(ctx context.Context, p *pendingApproval) (approvalDecision, bool) {
+	// An executor waiting for approval must yield to a changed request.
+	// Leave the actual guidance in the turn for the planner to consume.
+	flow := activeExecution(ctx)
+	var steering <-chan struct{}
+	if flow != nil {
+		steering = flow.active.steerNotify
+	}
+	for {
+		select {
+		case decision := <-p.ch:
+			status := "denied"
+			if decision.approved {
+				status = "approved"
+			}
+			e.recordApprovalDecision(p.req.SessionID, p.diagnostic, status, p.req.CreatedAt)
+			e.rememberToolApproval(p.req, &event.ToolApproval{Source: "user", Status: status, Review: p.review})
+			return decision, true
+		case <-steering:
+			if flow.stopReason() == "" {
+				continue // The planner already consumed this notification.
+			}
+		case <-ctx.Done():
+		}
+		e.abandonPendingApproval(p.req.ID, p)
+		e.recordApprovalDecision(p.req.SessionID, p.diagnostic, "cancelled", p.req.CreatedAt)
+		e.rememberToolApproval(p.req, &event.ToolApproval{Source: "user", Status: "cancelled", Review: p.review})
+		return approvalDecision{}, false
+	}
 }
 
 func (e *Engine) PendingApprovals(sessionID string) []ApprovalRequest {
@@ -328,6 +362,7 @@ func (e *Engine) requestCapabilityApproval(ctx context.Context, sessionID, turnI
 	}
 	req.ProjectDirs = store.NormalizeProjectDirs(req.ProjectDirs)
 	if currentMode == store.ModeCode && req.TargetMode == store.ModeWork {
+		e.recordAutoApproval(sessionID, "pudding", ApprovalKindCapability, "already_available")
 		return capabilityToolResult(call, true, map[string]any{
 			"ok":          true,
 			"status":      "already_available",
@@ -354,6 +389,7 @@ func (e *Engine) requestCapabilityApproval(ctx context.Context, sessionID, turnI
 		}
 	}
 	if currentMode == store.ModeCode && req.TargetMode == store.ModeCode && len(req.ProjectDirs) == 0 && !req.NeedsProjectDir {
+		e.recordAutoApproval(sessionID, "pudding", ApprovalKindCapability, "already_available")
 		return capabilityToolResult(call, true, map[string]any{
 			"ok":     true,
 			"status": "already_available",
@@ -383,6 +419,12 @@ func (e *Engine) requestCapabilityApproval(ctx context.Context, sessionID, turnI
 	}
 	pending := &pendingApproval{req: approval, ch: make(chan approvalDecision, 1), projectAccess: e.projectAccessState(sessionID, sess.ProjectID)}
 	e.mu.Lock()
+	if e.commandDiagnosticsEnabled {
+		pending.diagnostic = approvalDiagnostic{"pudding", ApprovalKindCapability, "mode_change"}
+		if req.NeedsProjectDir || len(req.ProjectDirs) > 0 {
+			pending.diagnostic.reasons = "additional_directory"
+		}
+	}
 	e.approvals[approval.ID] = pending
 	e.mu.Unlock()
 	e.hub.Publish(event.Event{
@@ -398,16 +440,14 @@ func (e *Engine) requestCapabilityApproval(ctx context.Context, sessionID, turnI
 		Payload:      approval.Payload,
 	})
 
-	select {
-	case <-ctx.Done():
-		e.abandonPendingApproval(approval.ID, pending)
+	decision, answered := e.awaitApproval(ctx, pending)
+	if !answered {
 		return capabilityToolResult(call, false, map[string]any{"ok": false, "reason": "cancelled"}), currentMode, false
-	case decision := <-pending.ch:
-		if !decision.approved {
-			return capabilityToolResult(call, false, map[string]any{"ok": false, "status": "denied", "reason": decision.reason}), currentMode, false
-		}
-		return capabilityToolResult(call, true, map[string]any{"ok": true, "status": "approved", "scope": decision.scope, "mode": publicTargetMode, "projectDirs": decision.projectDirs}), req.TargetMode, true
 	}
+	if !decision.approved {
+		return capabilityToolResult(call, false, map[string]any{"ok": false, "status": "denied", "reason": decision.reason}), currentMode, false
+	}
+	return capabilityToolResult(call, true, map[string]any{"ok": true, "status": "approved", "scope": decision.scope, "mode": publicTargetMode, "projectDirs": decision.projectDirs}), req.TargetMode, true
 }
 
 func normalizeCapabilityTargetMode(mode store.AgentMode) (store.AgentMode, string) {
@@ -432,7 +472,19 @@ func capabilityApprovalPayload(req tool.CapabilityRequest, publicTargetMode stri
 	})
 }
 
-func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID string, call tool.Call, risk tool.ToolRisk, project *store.Project, details map[string]any, commandGrantKey string, commandState *commandApprovalState, commandAccess *tool.CommandProjectAccess) (tool.Result, bool) {
+func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID string, call tool.Call, risk tool.ToolRisk, policy sessionToolPolicy, details map[string]any, commandGrantKey string, commandState *commandApprovalState, commandAccess *tool.CommandProjectAccess) (tool.Result, bool) {
+	var review *event.ToolReview
+	if policy.mode == store.ApprovalAuto && commandAccess == nil {
+		review = e.reviewToolCall(ctx, call, risk, details)
+		if ctx.Err() != nil {
+			return approvalToolResult(call, false, map[string]any{"ok": false, "status": "not_started", "reason": "cancelled"}), false
+		}
+		if review != nil && review.Decision == "allow" {
+			e.recordModelApproval(call, risk, review)
+			return tool.Result{}, true
+		}
+	}
+
 	payload := map[string]any{
 		"toolName":  call.Name,
 		"riskClass": string(risk.Class),
@@ -443,6 +495,9 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 	}
 	for key, value := range details {
 		payload[key] = value
+	}
+	if review != nil {
+		payload["modelReview"] = review
 	}
 	if call.Name == tool.CommandRun && len(risk.ApprovalTriggers) > 0 {
 		payload["commandApprovalTriggers"] = risk.ApprovalTriggers
@@ -457,7 +512,7 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 		delete(payload, "approvalReasons")
 		delete(payload, "sessionGrantMissReason")
 	}
-	if project != nil {
+	if project := policy.project; project != nil {
 		payload["projectID"] = project.ID
 		payload["projectName"] = project.Name
 	}
@@ -473,7 +528,10 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 		Payload:   mustJSON(payload),
 		CreatedAt: time.Now(),
 	}
-	pending := &pendingApproval{req: approval, ch: make(chan approvalDecision, 1), commandGrantKey: commandGrantKey, commandGrant: call.CommandGrant, commandState: commandState, commandAccess: commandAccess}
+	pending := &pendingApproval{req: approval, review: review, ch: make(chan approvalDecision, 1), commandGrantKey: commandGrantKey, commandGrant: call.CommandGrant, commandState: commandState, commandAccess: commandAccess}
+	if e.commandDiagnosticsEnabled {
+		pending.diagnostic = toolApprovalDiagnostic(call.Name, risk)
+	}
 	e.approvals[approval.ID] = pending
 	if commandState != nil && e.commandDiagnosticsEnabled {
 		for _, reason := range commandApprovalReasons(risk) {
@@ -494,20 +552,21 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 		Payload:      approval.Payload,
 	})
 
-	select {
-	case <-ctx.Done():
-		e.abandonPendingApproval(approval.ID, pending)
+	decision, answered := e.awaitApproval(ctx, pending)
+	if !answered {
 		payload := map[string]any{"ok": false, "reason": "cancelled"}
 		if call.Name == tool.CommandRun {
 			payload["status"] = "not_started"
 		}
 		return approvalToolResult(call, false, payload), false
-	case decision := <-pending.ch:
-		if !decision.approved {
-			return approvalToolResult(call, false, map[string]any{"ok": false, "status": "denied", "reason": decision.reason}), false
-		}
-		return tool.Result{}, true
 	}
+	if !decision.approved {
+		if flow := currentOrchestration(ctx); flow != nil {
+			flow.denied = true
+		}
+		return approvalToolResult(call, false, map[string]any{"ok": false, "status": "denied", "reason": decision.reason}), false
+	}
+	return tool.Result{}, true
 }
 
 func (e *Engine) toolCallApprovalRequired(ctx context.Context, sessionID string, mode store.ApprovalMode, risk tool.ToolRisk, details map[string]any) (bool, error) {

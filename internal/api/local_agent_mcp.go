@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/prompt"
 )
 
@@ -212,6 +213,9 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 	}
 	if err = json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if turn.IsExecutor() && engine.CanVerifyExecution(reply.Result.Name, reply.Result.Ok) {
+		out.Content = append(out.Content, map[string]any{"type": "text", "text": "[verification ID: " + reply.Result.CallID + "]"})
 	}
 	if err := turn.FilterGuides(out.Instructions, false); err != nil {
 		return nil, err

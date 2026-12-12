@@ -245,7 +245,7 @@ func sandboxSessionGrantForCall(call Call, args commandRunArgs, argv, env []stri
 		return nil
 	}
 	resolvedArgv := append([]string{executable}, argv[1:]...)
-	if commandRequiresApproval(resolvedArgv) || commandNeedsHostAccess(resolvedArgv) {
+	if commandRequiresApproval(resolvedArgv, nil) || commandNeedsHostAccess(resolvedArgv) {
 		return nil
 	}
 	info, err := os.Stat(executable)

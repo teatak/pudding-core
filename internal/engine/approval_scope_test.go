@@ -28,7 +28,7 @@ func TestUnsupportedSessionApprovalRemainsPending(t *testing.T) {
 	defer unsubscribe()
 	done := make(chan bool, 1)
 	go func() {
-		_, approved := eng.requestToolCallApproval(ctx, "session", "turn", tool.Call{Name: tool.CommandRun, CallID: "call"}, tool.ToolRisk{}, nil, map[string]any{"execution": "host", "command": "echo one; echo two"}, "", nil, nil)
+		_, approved := eng.requestToolCallApproval(ctx, "session", "turn", tool.Call{Name: tool.CommandRun, CallID: "call"}, tool.ToolRisk{}, sessionToolPolicy{mode: store.ApprovalAuto}, map[string]any{"execution": "host", "command": "echo one; echo two"}, "", nil, nil)
 		done <- approved
 	}()
 	var approvalID string

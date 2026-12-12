@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at INTEGER NOT NULL,
     last_activity_at INTEGER NOT NULL,
     archived_at INTEGER NOT NULL DEFAULT 0,
-    pending_title_turn_id TEXT NOT NULL DEFAULT ''
+    pending_title_turn_id TEXT NOT NULL DEFAULT '',
+    execution_model TEXT NOT NULL DEFAULT 'null'
 );
 
 CREATE INDEX IF NOT EXISTS sessions_archived_at

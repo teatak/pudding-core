@@ -210,7 +210,7 @@ func TestReadSSEUsageChunk(t *testing.T) {
 	out := make(chan provider.Chunk, 4)
 	err := readSSE(context.Background(), strings.NewReader(
 		`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"+
-			`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":7}}}`+"\n\n"+
+			`data: {"choices":[],"usage":{"cost":0.0002,"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":7}}}`+"\n\n"+
 			"data: [DONE]\n\n",
 	), out)
 	close(out)
@@ -232,6 +232,9 @@ func TestReadSSEUsageChunk(t *testing.T) {
 	}
 	if usage.InputUncachedTokens != 70 || usage.InputCachedTokens != 30 || usage.OutputContentTokens != 13 || usage.OutputReasoningTokens != 7 {
 		t.Fatalf("usage wrong: %+v", usage)
+	}
+	if usage.Cost == nil || *usage.Cost != 0.0002 {
+		t.Fatalf("missing provider cost: %+v", usage)
 	}
 }
 

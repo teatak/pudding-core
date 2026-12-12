@@ -163,6 +163,7 @@ type PromptResult struct {
 	Requests   int    `json:"-"`
 	StopReason string `json:"stopReason"`
 	Usage      *struct {
+		Total       int `json:"totalTokens"`
 		Input       int `json:"inputTokens"`
 		Output      int `json:"outputTokens"`
 		CachedRead  int `json:"cachedReadTokens"`
@@ -204,8 +205,41 @@ type promptHandlers struct {
 }
 
 type ClientOptions struct {
-	Flags           []string
-	FormElicitation bool
+	Flags            []string
+	FormElicitation  bool
+	ReadOnlyProjects []string
+}
+
+func SupportsReadOnlyProjects() bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	_, err := exec.LookPath("/usr/bin/sandbox-exec")
+	return err == nil
+}
+
+// Plan mode controls the agent's behavior. Enforce the project boundary on
+// the ACP process and its descendants even when a native tool needs no prompt.
+func plannerCommand(executable string, args, roots []string) (*exec.Cmd, error) {
+	if !SupportsReadOnlyProjects() {
+		return nil, errors.New("read-only Antigravity projects are unavailable on this host")
+	}
+	var options []string
+	profile := "(version 1) (allow default)"
+	for i, root := range roots {
+		path, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return nil, err
+		}
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("invalid project root %q", root)
+		}
+		key := fmt.Sprintf("PROJECT%d", i)
+		options = append(options, "-D", key+"="+path)
+		profile += fmt.Sprintf(` (deny file-write* (subpath (param "%s")))`, key)
+	}
+	options = append(options, "-p", profile, executable)
+	return exec.Command("/usr/bin/sandbox-exec", append(options, args...)...), nil
 }
 
 type FormRequest struct {
@@ -241,7 +275,15 @@ func Open(ctx context.Context, paths []string, cwd string, options ClientOptions
 	return nil, errors.Join(failures...)
 }
 func start(ctx context.Context, executable, cwd string, options ClientOptions) (*Client, error) {
-	cmd := exec.Command(executable, append([]string{"acp"}, options.Flags...)...)
+	args := append([]string{"acp"}, options.Flags...)
+	cmd := exec.Command(executable, args...)
+	if len(options.ReadOnlyProjects) > 0 {
+		var err error
+		cmd, err = plannerCommand(executable, args, options.ReadOnlyProjects)
+		if err != nil {
+			return nil, err
+		}
+	}
 	cmd.Dir = cwd
 	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
 	configureProcess(cmd)
@@ -686,10 +728,17 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 				result.StopReason, lastSequence = reply.result.StopReason, reply.sequence
 			}
 			if u := reply.result.Usage; u != nil {
+				// AGY can report cache and reasoning as subsets of the input
+				// and output totals. Split each RPC before combining steers.
+				if u.Total > 0 && u.Total == u.Input+u.Output {
+					u.Input = max(0, u.Input-u.CachedRead-u.CachedWrite)
+					u.Output = max(0, u.Output-u.Thought)
+				}
 				result.Requests++
 				if result.Usage == nil {
 					result.Usage = u
 				} else {
+					result.Usage.Total += u.Total
 					result.Usage.Input += u.Input
 					result.Usage.Output += u.Output
 					result.Usage.CachedRead += u.CachedRead

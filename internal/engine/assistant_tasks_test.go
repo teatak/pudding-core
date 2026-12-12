@@ -204,9 +204,11 @@ func TestAssistantTaskReturnsAfterSwitchingFromAPIToAntigravity(t *testing.T) {
 	}
 }
 
-func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
-	ctx := WithRequestSource(context.Background(), "desktop")
+func newCodexFixtureEngine(t *testing.T) (*Engine, *storetest.Store, func(string)) {
+	t.Helper()
 	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(home, ".codex"))
 	exe := "codex"
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -236,6 +238,12 @@ func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
 	db := storetest.New(t)
 	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(codexaccount.New(home, cipher)))
 	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	return eng, db, setAccount
+}
+
+func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	eng, db, setAccount := newCodexFixtureEngine(t)
 	assistant, err := db.OpenAssistant(ctx, "Puddy", codexaccount.Provider, "fixture-model", store.AssistantAppearance{"version": 1})
 	if err != nil {
 		t.Fatal(err)
@@ -342,33 +350,7 @@ func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
 
 func TestCodexSessionKeepAliveRemembersAcceptForSessionUntilRevoked(t *testing.T) {
 	ctx := WithRequestSource(context.Background(), "desktop")
-	home, bin := t.TempDir(), t.TempDir()
-	exe := "codex"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	if output, err := exec.Command("go", "build", "-o", filepath.Join(bin, exe), "./testdata/codex").CombinedOutput(); err != nil {
-		t.Fatalf("fixture: %s %v", output, err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	cipher := credentialtest.Cipher{}
-	creds := credentialstore.NewScoped(home, "codex", cipher)
-	payload, _ := json.Marshal(map[string]any{"access_token": "fixture-active-account", "deadline": time.Now().Add(time.Hour)})
-	ref, err := creds.Write("original", payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	data, _ := json.Marshal(map[string]any{"active": "original", "accounts": []any{map[string]any{"id": "original", "ref": ref, "planEnabled": true}}})
-	if err := os.WriteFile(filepath.Join(home, "config", "codex-accounts.json"), data, 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	db := storetest.New(t)
-	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(codexaccount.New(home, cipher)))
-	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	eng, db, _ := newCodexFixtureEngine(t)
 	const sid = "codex-session-keepalive"
 	if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: codexaccount.Provider, Model: "fixture-model", ApprovalMode: store.ApprovalAsk}); err != nil {
 		t.Fatal(err)

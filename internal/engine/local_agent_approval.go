@@ -18,6 +18,7 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 		return acp.Outcome{Outcome: "cancelled"}
 	}
 	if outcome, ok := e.localHostPermission(sid, tid, hostSecret, permission); ok {
+		e.recordAutoApproval(sid, "agy", ApprovalKindAgentPermission, "owned_mcp_gateway")
 		return outcome
 	}
 	return e.requestAgentPermission(ctx, sid, tid, "Antigravity", "acp:"+permission.ToolCall.ToolCallID, permission)
@@ -27,28 +28,29 @@ func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, c
 	req := ApprovalRequest{ID: store.NewID("appr"), SessionID: sid, TurnID: tid, CallID: callID, Kind: ApprovalKindAgentPermission, Title: source, Reason: permission.ToolCall.Title, CreatedAt: time.Now(), Payload: mustJSON(map[string]any{"source": source, "toolCall": permission.ToolCall, "options": permission.Options})}
 	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options}
 	e.mu.Lock()
+	if e.commandDiagnosticsEnabled {
+		pending.diagnostic = agentApprovalDiagnostic(source, permission.ToolCall)
+	}
 	e.approvals[req.ID] = pending
 	e.mu.Unlock()
-	defer e.abandonPendingApproval(req.ID, pending)
 	e.hub.Publish(event.Event{SessionID: sid, TurnID: tid, CallID: req.CallID, Kind: event.ApprovalRequested, ApprovalID: req.ID, ApprovalKind: req.Kind, Title: req.Title, Reason: req.Reason, Payload: req.Payload})
-	select {
-	case <-ctx.Done():
+	decision, answered := e.awaitApproval(ctx, pending)
+	if !answered {
 		e.hub.Publish(event.Event{SessionID: sid, TurnID: tid, CallID: req.CallID, Kind: event.ApprovalResolved, ApprovalID: req.ID, ApprovalKind: req.Kind, Status: "cancelled"})
 		return acp.Outcome{Outcome: "cancelled"}
-	case decision := <-pending.ch:
-		if ctx.Err() != nil {
-			return acp.Outcome{Outcome: "cancelled"}
-		}
-		if decision.optionID != "" {
-			return acp.Outcome{Outcome: "selected", OptionID: decision.optionID}
-		}
-		for _, option := range permission.Options {
-			if option.Kind == "reject_once" {
-				return acp.Outcome{Outcome: "selected", OptionID: option.ID}
-			}
-		}
+	}
+	if ctx.Err() != nil {
 		return acp.Outcome{Outcome: "cancelled"}
 	}
+	if decision.optionID != "" {
+		return acp.Outcome{Outcome: "selected", OptionID: decision.optionID}
+	}
+	for _, option := range permission.Options {
+		if option.Kind == "reject_once" {
+			return acp.Outcome{Outcome: "selected", OptionID: option.ID}
+		}
+	}
+	return acp.Outcome{Outcome: "cancelled"}
 }
 
 // Antigravity names eagerly registered MCP tools mcp_<server>_<tool>, and lazy
@@ -133,6 +135,6 @@ func (e *Engine) ResolveLocalPermission(ctx context.Context, sid, id, optionID s
 		status = "approved"
 	}
 	e.hub.Publish(event.Event{SessionID: sid, TurnID: pending.req.TurnID, CallID: pending.req.CallID, Kind: event.ApprovalResolved, ApprovalID: id, ApprovalKind: pending.req.Kind, Status: status})
-	pending.ch <- approvalDecision{optionID: optionID}
+	pending.ch <- approvalDecision{optionID: optionID, approved: status == "approved"}
 	return sess, nil
 }

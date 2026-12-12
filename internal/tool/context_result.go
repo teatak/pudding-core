@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/teatak/pudding-core/internal/plugin"
 )
 
 const (
@@ -27,6 +29,9 @@ type ResultReference struct {
 // and UI results remain unchanged. Only shorten results when a reader is in the
 // request's tool set; skill instructions and explicit readback pages stay intact.
 func modelResultJSON(name string, ok bool, content, turnID, callID string, canRead bool) string {
+	if id, _ := BuiltinPluginIDForTool(name); id == plugin.BuiltinBrowserID {
+		content = modelBrowserTabMetadata(content)
+	}
 	if name == BrowserScreenshot && ok {
 		content = modelBrowserScreenshotResult(content)
 	}

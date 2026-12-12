@@ -19,16 +19,7 @@ func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cw
 		return err
 	}
 	id := session.SessionID
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = c.CloseSession(closeCtx, id)
-		cancel()
-		c.Close()
-		if err := e.store.QueueAgyCleanup(context.Background(), id, time.Now()); err != nil {
-			slog.Warn("queue temporary Antigravity conversation cleanup", "sessionID", id, "err", err)
-		}
-		e.NotifyAgyCleanup()
-	}()
+	defer e.closeTemporaryAgySession(c, id)
 	// The caller bounds the entire operation. A crash leaves a durable
 	// cleanup record that becomes eligible once the operation has expired.
 	deadline, _ := ctx.Deadline()
@@ -36,6 +27,19 @@ func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cw
 		return err
 	}
 	return use(c, session)
+}
+
+func (e *Engine) closeTemporaryAgySession(c *acp.Client, id string) {
+	if c != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = c.CloseSession(closeCtx, id)
+		cancel()
+		c.Close()
+	}
+	if err := e.store.QueueAgyCleanup(context.Background(), id, time.Now()); err != nil {
+		slog.Warn("queue temporary Antigravity conversation cleanup", "sessionID", id, "err", err)
+	}
+	e.NotifyAgyCleanup()
 }
 
 func (e *Engine) NotifyAgyCleanup() {

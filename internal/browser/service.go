@@ -82,11 +82,42 @@ type RecoverHint struct {
 }
 
 type ObserveOptions struct {
+	Include      string `json:"include,omitempty"`
+	TableIndex   *int   `json:"tableIndex,omitempty"`
+	Query        string `json:"query,omitempty"`
 	FrameID      string `json:"frameID,omitempty"`
 	WindowID     string `json:"windowID,omitempty"`
-	MaxTextChars int
-	MaxElements  int
-	Offset       int
+	TextMode     string `json:"textMode,omitempty"`
+	TextOffset   int    `json:"textOffset,omitempty"`
+	OptionOffset *int   `json:"optionOffset,omitempty"` // nil reads selection, 0 starts the option list.
+	MaxTextChars int    `json:"maxTextChars,omitempty"`
+	MaxElements  int    `json:"maxElements,omitempty"`
+	Offset       int    `json:"offset,omitempty"`
+}
+
+func (opts ObserveOptions) Validate() error {
+	if opts.Include != "" && opts.Include != "both" && opts.Include != "text" && opts.Include != "controls" && opts.Include != "table" {
+		return errors.New("include must be both, text, controls or table")
+	}
+	if opts.TableIndex != nil && (opts.Include != "table" || *opts.TableIndex < 0) {
+		return errors.New("tableIndex must be non-negative and requires include=table")
+	}
+	if opts.Query != "" && strings.TrimSpace(opts.Query) == "" {
+		return errors.New("query must contain a keyword")
+	}
+	if opts.Offset < 0 {
+		return errors.New("offset must be non-negative")
+	}
+	if opts.TextOffset < 0 {
+		return errors.New("textOffset must be non-negative")
+	}
+	if opts.OptionOffset != nil && *opts.OptionOffset < 0 {
+		return errors.New("optionOffset must be non-negative")
+	}
+	if opts.TextMode != "" && opts.TextMode != "document" && opts.TextMode != "viewport" {
+		return errors.New("textMode must be document or viewport")
+	}
+	return nil
 }
 
 type FrameInfo struct {
@@ -106,10 +137,31 @@ type WindowInfo struct {
 }
 
 type ScreenshotOptions struct {
-	WindowID string `json:"windowID,omitempty"`
+	WindowID string  `json:"windowID,omitempty"`
+	Clip     *Bounds `json:"clip,omitempty"`
+}
+
+func (opts ScreenshotOptions) Validate() error {
+	if b := opts.Clip; b != nil && (b.X < 0 || b.Y < 0 || b.Width <= 0 || b.Height <= 0) {
+		return errors.New("clip requires non-negative x/y and positive width/height in viewport CSS pixels")
+	}
+	return nil
+}
+
+type ObservedTable struct {
+	Index     int        `json:"index"`
+	Count     int        `json:"count"`
+	Name      string     `json:"name,omitempty"`
+	Headers   []string   `json:"headers"`
+	Rows      [][]string `json:"rows"`
+	Offset    int        `json:"offset"`
+	TotalRows int        `json:"totalRows"`
 }
 
 type ObserveResult struct {
+	Include           string            `json:"include,omitempty"`
+	Table             *ObservedTable    `json:"table,omitempty"`
+	Query             string            `json:"query,omitempty"`
 	FrameID           string            `json:"frameID,omitempty"`
 	WindowID          string            `json:"windowID,omitempty"`
 	Frames            []FrameInfo       `json:"frames"`
@@ -123,6 +175,9 @@ type ObserveResult struct {
 	Viewport          Viewport          `json:"viewport"`
 	Text              string            `json:"text"`
 	TextChars         int               `json:"textChars"`
+	TextMode          string            `json:"textMode,omitempty"`
+	TextOffset        int               `json:"textOffset"`
+	NextTextOffset    *int              `json:"nextTextOffset"`
 	Truncated         bool              `json:"truncated"`
 	Elements          []ObservedElement `json:"elements"`
 	ControlTree       []ControlTreeNode `json:"controlTree,omitempty"`
@@ -175,34 +230,36 @@ type SelectOption struct {
 }
 
 type ObservedElement struct {
-	Focused        bool           `json:"focused,omitempty"`
-	Multiple       *bool          `json:"multiple,omitempty"`
-	Hidden         bool           `json:"hidden,omitempty"`
-	Accept         string         `json:"accept,omitempty"`
-	Directory      bool           `json:"directory,omitempty"`
-	Files          []UploadedFile `json:"files,omitempty"`
-	AccessibleName string         `json:"accessibleName,omitempty"`
-	Placeholder    string         `json:"placeholder,omitempty"`
-	Checked        *bool          `json:"checked,omitempty"`
-	Indeterminate  bool           `json:"indeterminate,omitempty"`
-	Expanded       *bool          `json:"expanded,omitempty"`
-	ReadOnly       *bool          `json:"readOnly,omitempty"`
-	ValueTruncated bool           `json:"valueTruncated,omitempty"`
-	Selected       *bool          `json:"selected,omitempty"`
-	Value          *string        `json:"value,omitempty"`
-	Options        []SelectOption `json:"options,omitempty"`
-	OptionCount    *int           `json:"optionCount,omitempty"`
-	Ref            string         `json:"ref,omitempty"`
-	Index          int            `json:"index"`
-	Tag            string         `json:"tag"`
-	Text           string         `json:"text,omitempty"`
-	Href           string         `json:"href,omitempty"`
-	Role           string         `json:"role,omitempty"`
-	AriaLabel      string         `json:"ariaLabel,omitempty"`
-	Selector       string         `json:"selector,omitempty"`
-	InputType      string         `json:"inputType,omitempty"`
-	Disabled       bool           `json:"disabled,omitempty"`
-	Bounds         Bounds         `json:"bounds"`
+	Focused          bool           `json:"focused,omitempty"`
+	Multiple         *bool          `json:"multiple,omitempty"`
+	Hidden           bool           `json:"hidden,omitempty"`
+	Accept           string         `json:"accept,omitempty"`
+	Directory        bool           `json:"directory,omitempty"`
+	Files            []UploadedFile `json:"files,omitempty"`
+	AccessibleName   string         `json:"accessibleName,omitempty"`
+	Placeholder      string         `json:"placeholder,omitempty"`
+	Checked          *bool          `json:"checked,omitempty"`
+	Indeterminate    bool           `json:"indeterminate,omitempty"`
+	Expanded         *bool          `json:"expanded,omitempty"`
+	ReadOnly         *bool          `json:"readOnly,omitempty"`
+	ValueTruncated   bool           `json:"valueTruncated,omitempty"`
+	Selected         *bool          `json:"selected,omitempty"`
+	Value            *string        `json:"value,omitempty"`
+	Options          []SelectOption `json:"options,omitempty"`
+	OptionCount      *int           `json:"optionCount,omitempty"`
+	OptionOffset     *int           `json:"optionOffset,omitempty"`
+	NextOptionOffset *int           `json:"nextOptionOffset,omitempty"`
+	Ref              string         `json:"ref,omitempty"`
+	Index            int            `json:"index"`
+	Tag              string         `json:"tag"`
+	Text             string         `json:"text,omitempty"`
+	Href             string         `json:"href,omitempty"`
+	Role             string         `json:"role,omitempty"`
+	AriaLabel        string         `json:"ariaLabel,omitempty"`
+	Selector         string         `json:"selector,omitempty"`
+	InputType        string         `json:"inputType,omitempty"`
+	Disabled         bool           `json:"disabled,omitempty"`
+	Bounds           Bounds         `json:"bounds"`
 }
 
 type UploadedFile struct {

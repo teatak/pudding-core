@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -117,6 +119,83 @@ func (r *recordingCommandRunner) Prepare(spec commandSpec) (*commandExecution, e
 		execution.SandboxKind = r.sandboxKind
 	}
 	return execution, err
+}
+
+func TestHostProcessQueryOnlyAllowsSingleProcessMetadata(t *testing.T) {
+	const query = "ps -p 42 -o pid=,ppid=,lstart=,etime=,stat=,ucomm="
+	for _, tc := range []struct {
+		cmd  string
+		want bool
+	}{
+		{query, true},
+		{"/bin/ps -p 42 -o pid,etime", true},
+		{"./ps -p 42 -o pid", false},
+		{"ps -p 42 -o pid=,ppid=,lstart=,etime=,stat=,command=", false},
+		{"ps -p 42 -o args", false},
+		{"ps -p 42 -o env", false},
+		{"ps -p 42 -o pid=label", false},
+		{"ps -p 0 -o pid", false},
+		{"ps -p 42,43 -o pid", false},
+		{"ps -p $PID -o pid", false},
+		{"ps -p $(id) -o pid", false},
+		{"ps aux", false},
+		{"env " + query, false},
+		{"LANG=C " + query, false},
+		{query + " && lsof -a -p 42 -d txt -Fni", false},
+		{query + " | sh", false},
+		{query + " > temp", false},
+		{query + "\nkill 42", false},
+		{"python3 -c 'print(1)'", false},
+		{"swift test", false},
+	} {
+		raw, _ := json.Marshal(commandRunArgs{Scope: "project", Execution: CommandExecutionHost, HostAccessReason: "check process", Command: tc.cmd})
+		risk, ok := ClassifyToolCall(CommandRun, raw)
+		if !ok || risk.LowRisk || risk.AutoHostQuery != (runtime.GOOS == "darwin" && tc.want) {
+			t.Errorf("%q: classified=%v, lowRisk=%v, eligible=%v", tc.cmd, ok, risk.LowRisk, risk.AutoHostQuery)
+		}
+	}
+	for _, modify := range []func(*commandRunArgs){
+		func(a *commandRunArgs) { a.Env = map[string]string{"PATH": "."} },
+		func(a *commandRunArgs) { a.MutationPaths = []string{"file"} },
+		func(a *commandRunArgs) { a.Background = true },
+		func(a *commandRunArgs) { a.Execution = CommandExecutionSandbox; a.HostAccessReason = "" },
+	} {
+		args := commandRunArgs{Scope: "project", Execution: CommandExecutionHost, HostAccessReason: "check process", Command: query}
+		modify(&args)
+		raw, _ := json.Marshal(args)
+		if risk, _ := ClassifyToolCall(CommandRun, raw); risk.AutoHostQuery {
+			t.Errorf("unexpected auto approval for %s", raw)
+		}
+	}
+}
+
+func TestHostProcessQueryLaunchesPinnedBinary(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS system ps")
+	}
+	runner := NewBuiltinRunner()
+	defer runner.Close()
+	recording := &recordingCommandRunner{}
+	runner.setCommandRunner(recording)
+	pid := strconv.Itoa(os.Getpid())
+	raw, _ := json.Marshal(commandRunArgs{Scope: "project", Command: "ps -p " + pid + " -o pid=,ppid=,lstart=,etime=,stat=,ucomm=", Execution: CommandExecutionHost, HostAccessReason: "check process"})
+	call := Call{Name: CommandRun, Args: raw, CommandSandbox: CommandSandboxHostQuery, ProjectDirs: []string{t.TempDir()}}
+	result := runner.Call(context.Background(), call)
+	var reply struct {
+		Stdout, Shell string
+		ExitCode      int
+	}
+	if !result.Ok || json.Unmarshal([]byte(result.Content), &reply) != nil || reply.ExitCode != 0 || reply.Shell != "direct" || !strings.HasPrefix(strings.TrimSpace(reply.Stdout), pid+" ") {
+		t.Fatalf("unexpected direct query result: %s", result.Content)
+	}
+	specs := recording.snapshot()
+	if len(specs) != 1 || specs[0].Executable != "/bin/ps" || !slices.Equal(specs[0].Args, []string{"-p", pid, "-o", "pid=,ppid=,lstart=,etime=,stat=,ucomm="}) || !slices.Equal(specs[0].Env, []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}) {
+		t.Fatalf("unexpected host launch: %+v", specs)
+	}
+	call.Args = json.RawMessage(`{"scope":"project","command":"ps -p 42 -o args","execution":"host","host_access_reason":"check"}`)
+	if res := runner.Call(context.Background(), call); res.Ok || len(recording.snapshot()) != 1 {
+		t.Fatal("invalid host query reached the runner")
+	}
 }
 
 func TestCommandResultsExposeSandboxMetadata(t *testing.T) {

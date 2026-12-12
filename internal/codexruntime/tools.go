@@ -8,6 +8,7 @@ import (
 // Item is the subset of the official ThreadItem used for transcript presentation.
 // Keep the original item alongside it for the MCP details view.
 type Item struct {
+	Text                                         string
 	ID, Type, Server, Tool, Status, Command, Cwd string
 	Arguments, Changes                           json.RawMessage
 	ExitCode                                     *int

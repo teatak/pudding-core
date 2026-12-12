@@ -135,7 +135,7 @@ const messageSelectColumnsAliasM = `m.id,m.session_id,m.turn_id,m.role,m.kind,m.
 
 const projectSelectColumns = `id,name,root_dirs,created_at,updated_at,last_activity_at`
 
-const sessionSelectColumnsAliasS = `s.id,s.title,s.pending_title_turn_id,s.provider,s.model,s.reasoning_effort,s.reasoning_model_key,s.approval_mode,s.active_mode,s.mode_lease,s.project_id,s.loaded_plugin_ids,s.pinned,s.pinned_order,s.created_at,s.updated_at,s.last_activity_at,s.archived_at,EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running')`
+const sessionSelectColumnsAliasS = `s.id,s.title,s.pending_title_turn_id,s.provider,s.model,s.reasoning_effort,s.reasoning_model_key,s.execution_model,s.approval_mode,s.active_mode,s.mode_lease,s.project_id,s.loaded_plugin_ids,s.pinned,s.pinned_order,s.created_at,s.updated_at,s.last_activity_at,s.archived_at,EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running')`
 
 const sqlInBatchSize = 500
 
@@ -394,8 +394,8 @@ func createSessionTx(ctx context.Context, tx *sql.Tx, sess *store.Session) error
 	now := time.Now()
 	sess.CreatedAt, sess.UpdatedAt, sess.LastActivityAt = now, now, now
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		sess.ID, sess.Title, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(now), unixMS(now), unixMS(now),
+		`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,execution_model,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		sess.ID, sess.Title, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, encodeExecutionModel(sess.ExecutionModel), sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(now), unixMS(now), unixMS(now),
 	)
 	if err != nil {
 		return err
@@ -466,8 +466,8 @@ func (s *Store) CloneSession(ctx context.Context, in store.CloneSessionInput) (*
 		target.Running = false
 		target.BackgroundProcessCount = 0
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			target.ID, target.Title, target.Provider, target.Model, target.ReasoningEffort, target.ReasoningModelKey, target.ApprovalMode, target.ActiveMode, target.ModeLease, target.ProjectID, encodeStringList(target.LoadedPluginIDs), 0, 0, unixMS(now), unixMS(now), unixMS(now),
+			`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,execution_model,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			target.ID, target.Title, target.Provider, target.Model, target.ReasoningEffort, target.ReasoningModelKey, encodeExecutionModel(target.ExecutionModel), target.ApprovalMode, target.ActiveMode, target.ModeLease, target.ProjectID, encodeStringList(target.LoadedPluginIDs), 0, 0, unixMS(now), unixMS(now), unixMS(now),
 		); err != nil {
 			return err
 		}
@@ -621,6 +621,9 @@ func (s *Store) UpdateSession(ctx context.Context, id string, upd store.SessionU
 			sess.ReasoningEffort = ""
 			sess.ReasoningModelKey = ""
 		}
+		if upd.ExecutionModel != nil {
+			sess.ExecutionModel = upd.ExecutionModel
+		}
 		if upd.ReasoningEffort != nil {
 			sess.ReasoningEffort = *upd.ReasoningEffort
 			sess.ReasoningModelKey = ""
@@ -658,8 +661,8 @@ func (s *Store) UpdateSession(ctx context.Context, id string, upd store.SessionU
 		}
 		sess.UpdatedAt = time.Now()
 		_, err = tx.ExecContext(ctx,
-			`UPDATE sessions SET title=?, pending_title_turn_id=?, provider=?, model=?, reasoning_effort=?, reasoning_model_key=?, approval_mode=?, active_mode=?, mode_lease=?, project_id=?, loaded_plugin_ids=?, pinned=?, pinned_order=?, updated_at=? WHERE id=?`,
-			sess.Title, sess.PendingTitleTurnID, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(sess.UpdatedAt), id,
+			`UPDATE sessions SET title=?, pending_title_turn_id=?, provider=?, model=?, reasoning_effort=?, reasoning_model_key=?, execution_model=?, approval_mode=?, active_mode=?, mode_lease=?, project_id=?, loaded_plugin_ids=?, pinned=?, pinned_order=?, updated_at=? WHERE id=?`,
+			sess.Title, sess.PendingTitleTurnID, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, encodeExecutionModel(sess.ExecutionModel), sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(sess.UpdatedAt), id,
 		)
 		if err != nil {
 			return err
@@ -1511,7 +1514,7 @@ func (s *Store) FinishTurn(ctx context.Context, in store.FinishTurnInput) (*stor
 		if firstOutputID != "" && len(in.AssistantParts) == 0 {
 			segments = nil
 		}
-		messages, err := appendTurnOutputSegmentsTx(ctx, tx, turn, maxIndex, segments, in.Interrupted, now)
+		messages, err := appendTurnOutputSegmentsTx(ctx, tx, turn, maxIndex, segments, in.Interrupted, now, false)
 		if err != nil {
 			return err
 		}
@@ -1573,7 +1576,7 @@ func (s *Store) AppendTurnOutput(ctx context.Context, in store.AppendTurnOutputI
 		if err != nil {
 			return err
 		}
-		messages, err := appendTurnOutputSegmentsTx(ctx, tx, turn, maxIndex, segments, in.Interrupted, now)
+		messages, err := appendTurnOutputSegmentsTx(ctx, tx, turn, maxIndex, segments, in.Interrupted, now, in.Execution)
 		if err != nil {
 			return err
 		}
@@ -3069,7 +3072,16 @@ type messageScanner interface {
 	Scan(dest ...any) error
 }
 
+func encodeExecutionModel(value *store.ExecutionModel) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
+
 func scanSession(row messageScanner) (*store.Session, error) {
+	var execution string
 	var sess store.Session
 	var created, updated, lastActivity, archived int64
 	var loadedPluginIDs string
@@ -3081,6 +3093,7 @@ func scanSession(row messageScanner) (*store.Session, error) {
 		&sess.Model,
 		&sess.ReasoningEffort,
 		&sess.ReasoningModelKey,
+		&execution,
 		&sess.ApprovalMode,
 		&sess.ActiveMode,
 		&sess.ModeLease,
@@ -3094,6 +3107,9 @@ func scanSession(row messageScanner) (*store.Session, error) {
 		&archived,
 		&sess.Running,
 	); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(execution), &sess.ExecutionModel); err != nil {
 		return nil, err
 	}
 	if err := decodeStringList(loadedPluginIDs, &sess.LoadedPluginIDs); err != nil {
@@ -3320,7 +3336,7 @@ func turnOutputStatsTx(ctx context.Context, tx *sql.Tx, sessionID, turnID string
 	return maxIndex, firstID, err
 }
 
-func appendTurnOutputSegmentsTx(ctx context.Context, tx *sql.Tx, turn *store.Turn, maxIndex int, segments []store.AssistantOutputSegment, interrupted bool, now time.Time) ([]*store.Message, error) {
+func appendTurnOutputSegmentsTx(ctx context.Context, tx *sql.Tx, turn *store.Turn, maxIndex int, segments []store.AssistantOutputSegment, interrupted bool, now time.Time, execution bool) ([]*store.Message, error) {
 	out := make([]*store.Message, 0, len(segments))
 	for i, segment := range segments {
 		turnIndex := maxIndex + i + 1
@@ -3335,6 +3351,9 @@ func appendTurnOutputSegmentsTx(ctx context.Context, tx *sql.Tx, turn *store.Tur
 			TurnIndex:   turnIndex,
 			Interrupted: interrupted && i == len(segments)-1,
 			CreatedAt:   now,
+		}
+		if execution {
+			msg.Metadata = json.RawMessage(store.ExecutionMetadata)
 		}
 		if err := insertMessageTx(ctx, tx, msg); err != nil {
 			return nil, err

@@ -15,32 +15,14 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/codexruntime"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
-// Drafts have their own working directory, agent context and lifetime. They
-// receive only the selected diff and cannot call back through Pudding MCP.
 func (e *Engine) localCommitMessage(ctx context.Context, providerID, model, prompt string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	root, err := os.MkdirTemp("", "pudding-commit-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(root)
-	cwd := filepath.Join(root, "work")
-	if err := os.Mkdir(cwd, 0700); err != nil {
-		return "", err
-	}
-	var result string
-	switch providerID {
-	case acp.Provider:
-		result, err = e.agyCommitMessage(ctx, cwd, model, prompt)
-	case codexaccount.Provider:
-		result, err = e.codexCommitMessage(ctx, cwd, filepath.Join(root, "codex"), model, prompt)
-	default:
-		return "", ErrNoModel
-	}
+	result, err := e.isolatedText(ctx, providerID, model, prompt, nil)
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +33,34 @@ func (e *Engine) localCommitMessage(ctx context.Context, providerID, model, prom
 	return result, nil
 }
 
-func (e *Engine) agyCommitMessage(ctx context.Context, cwd, model, prompt string) (string, error) {
+type localReviewRequest struct {
+	accountID string
+	usage     *provider.UsageInfo
+}
+
+// Drafts and reviews have their own working directory, agent context and
+// lifetime. Neither can call back through the conversation's Pudding MCP.
+func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt string, review *localReviewRequest) (string, error) {
+	root, err := os.MkdirTemp("", "pudding-isolated-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(root)
+	cwd := filepath.Join(root, "work")
+	if err := os.Mkdir(cwd, 0700); err != nil {
+		return "", err
+	}
+	switch providerID {
+	case acp.Provider:
+		return e.agyIsolatedText(ctx, cwd, model, prompt, review)
+	case codexaccount.Provider:
+		return e.codexIsolatedText(ctx, cwd, filepath.Join(root, "codex"), model, prompt, review)
+	default:
+		return "", ErrNoModel
+	}
+}
+
+func (e *Engine) agyIsolatedText(ctx context.Context, cwd, model, prompt string, review *localReviewRequest) (string, error) {
 	paths := e.localAgentCandidates()
 	if len(paths) == 0 {
 		return "", ErrNoModel
@@ -76,15 +85,34 @@ func (e *Engine) agyCommitMessage(ctx context.Context, cwd, model, prompt string
 			return err
 		}
 		var text strings.Builder
-		result, err := c.Prompt(ctx, session.SessionID, []acp.Content{{Type: "text", Text: prompt}}, acp.Handlers{Update: func(u acp.Update) {
+		promptCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		handlers := acp.Handlers{Update: func(u acp.Update) {
+			if review != nil && (u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update") {
+				cancel()
+				return
+			}
 			if u.SessionUpdate == "agent_message_chunk" {
 				var part acp.Content
 				if json.Unmarshal(u.Content, &part) == nil && part.Type == "text" {
 					text.WriteString(part.Text)
 				}
 			}
-		}})
+		}}
+		if review != nil {
+			handlers.Permission = func(context.Context, acp.Permission) acp.Outcome {
+				cancel()
+				return acp.Outcome{Outcome: "cancelled"}
+			}
+		}
+		result, err := c.Prompt(promptCtx, session.SessionID, []acp.Content{{Type: "text", Text: prompt}}, handlers)
+		if u := result.Usage; u != nil && review != nil {
+			*review.usage = provider.UsageInfo{InputUncachedTokens: u.Input, InputCachedTokens: u.CachedRead, CacheCreationTokens: u.CachedWrite, OutputContentTokens: u.Output, OutputReasoningTokens: u.Thought}
+		}
 		if err != nil {
+			return err
+		}
+		if err := promptCtx.Err(); err != nil {
 			return err
 		}
 		if result.StopReason != "end_turn" {
@@ -112,7 +140,7 @@ func isAntigravityWarningText(text string) bool {
 		antigravityCreditsLowPattern.MatchString(trimmed)
 }
 
-func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, prompt string) (string, error) {
+func (e *Engine) codexIsolatedText(ctx context.Context, cwd, home, model, prompt string, review *localReviewRequest) (string, error) {
 	if e.codexAccounts == nil {
 		return "", ErrNoModel
 	}
@@ -123,15 +151,22 @@ func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, promp
 	if !state.Installed || state.Active == "" {
 		return "", ErrNoModel
 	}
-	models, err := e.codexAccounts.Models(ctx, state.Active)
-	if errors.Is(err, codexaccount.ErrSignedOut) || errors.Is(err, codexaccount.ErrNotInstalled) || errors.Is(err, codexaccount.ErrPlan) {
-		return "", ErrNoModel
-	}
-	if err != nil {
-		return "", err
-	}
-	if !slices.ContainsFunc(models, func(m acp.CatalogModel) bool { return m.ID == model }) {
-		return "", ErrNoModel
+	if review != nil {
+		// The active turn has already selected its model and account.
+		if state.Active != review.accountID {
+			return "", codexaccount.ErrAccountChanged
+		}
+	} else {
+		models, err := e.codexAccounts.Models(ctx, state.Active)
+		if errors.Is(err, codexaccount.ErrSignedOut) || errors.Is(err, codexaccount.ErrNotInstalled) || errors.Is(err, codexaccount.ErrPlan) {
+			return "", ErrNoModel
+		}
+		if err != nil {
+			return "", err
+		}
+		if !slices.ContainsFunc(models, func(m acp.CatalogModel) bool { return m.ID == model }) {
+			return "", ErrNoModel
+		}
 	}
 	ctx, credential, release, err := e.codexAccounts.BeginTurn(ctx, state.Active)
 	if err != nil {
@@ -143,12 +178,17 @@ func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, promp
 		return "", err
 	}
 	defer c.Close()
-	thread, err := c.Thread(ctx, "", cwd, model, "", store.ApprovalAsk)
+	var thread string
+	if review != nil {
+		thread, err = c.ReviewThread(ctx, cwd, model)
+	} else {
+		thread, err = c.Thread(ctx, "", cwd, model, "", store.ApprovalAsk)
+	}
 	if err != nil {
 		return "", err
 	}
 	var text strings.Builder
-	result, err := c.Run(ctx, thread, model, "", []codexruntime.Input{{Type: "text", Text: prompt}}, codexruntime.Handlers{
+	handlers := codexruntime.Handlers{
 		Ready: func() {}, TakeSteers: func(bool) ([]codexruntime.Input, error) { return nil, nil },
 		Delta: func(thought bool, delta string) error {
 			if !thought {
@@ -156,7 +196,20 @@ func (e *Engine) codexCommitMessage(ctx context.Context, cwd, home, model, promp
 			}
 			return nil
 		},
-	})
+	}
+	if review != nil {
+		handlers.Tool = func(item codexruntime.Item, _ json.RawMessage, _ bool) error {
+			switch item.Type {
+			case "userMessage", "agentMessage", "reasoning":
+				return nil
+			}
+			return errors.New("unexpected review tool")
+		}
+	}
+	result, err := c.Run(ctx, thread, model, "", []codexruntime.Input{{Type: "text", Text: prompt}}, handlers)
+	if review != nil && result.HasUsage {
+		*review.usage = codexUsageInfo(result.Usage.Total)
+	}
 	if err != nil {
 		return "", err
 	}

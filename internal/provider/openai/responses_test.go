@@ -66,7 +66,7 @@ func TestResponsesContext400IsReturnedWithoutRetry(t *testing.T) {
 func TestResponsesReadSSEUsage(t *testing.T) {
 	out := make(chan provider.Chunk, 3)
 	err := readResponsesSSE(context.Background(), strings.NewReader(
-		`data: {"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":25},"output_tokens_details":{"reasoning_tokens":5}}}}`+"\n\n",
+		`data: {"type":"response.completed","response":{"usage":{"cost":0,"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":25},"output_tokens_details":{"reasoning_tokens":5}}}}`+"\n\n",
 	), out)
 	close(out)
 	if err != nil {
@@ -87,6 +87,9 @@ func TestResponsesReadSSEUsage(t *testing.T) {
 	}
 	if usage.InputUncachedTokens != 75 || usage.InputCachedTokens != 25 || usage.OutputContentTokens != 15 || usage.OutputReasoningTokens != 5 {
 		t.Fatalf("usage wrong: %+v", usage)
+	}
+	if usage.Cost == nil || *usage.Cost != 0 || responsesUsageInfo(responsesUsage{}).Cost != nil {
+		t.Fatal("a reported zero cost must be distinct from a missing cost")
 	}
 }
 
