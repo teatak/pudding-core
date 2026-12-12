@@ -323,23 +323,84 @@ func TestComputerObservationModelTreeBoundsWholeBranches(t *testing.T) {
 		controls = append(controls, map[string]any{"parentIndex": 0, "role": "AXButton", "elementID": fmt.Sprintf("button-%d", i), "label": strings.Repeat("测", 100)})
 	}
 	controls = append(controls, map[string]any{"parentIndex": 0, "role": "AXGroup", "elementID": "editor-group"},
-		map[string]any{"parentIndex": 200, "role": "AXTextArea", "elementID": "focused-editor", "focused": true, "actions": []string{"set_value"}})
+		map[string]any{"parentIndex": 200, "role": "AXTextArea", "elementID": "focused-editor", "focused": true, "actions": []string{"set_value"}},
+		map[string]any{"parentIndex": 203, "role": "AXTextField", "elementID": "search", "actions": []string{"set_value"}},
+		map[string]any{"parentIndex": 0, "role": "AXGroup", "elementID": "form", "label": "Form"},
+		map[string]any{"parentIndex": 203, "role": "AXComboBox", "elementID": "choice", "actions": []string{"set_value"}})
 	raw := jsonString(map[string]any{"ok": true, "observation": map[string]any{"elements": controls}})
 	for _, canRead := range []bool{true, false} {
 		out := ModelResultContent(ComputerObserve, true, raw, "t", "c", canRead)
-		for _, want := range []string{"Focused: #201", "└─ #200 AXGroup", "   └─ #201 AXTextArea", `"elementID":"focused-editor"`} {
+		for _, want := range []string{"Focused: #201", "├─ #200 AXGroup", "│  └─ #201 AXTextArea", `"elementID":"focused-editor"`,
+			`└─ #203 AXGroup "Form"`, `"elementID":"form"`, "   ├─ #202 AXTextField", `"elementID":"search"`, "   └─ #204 AXComboBox", `"elementID":"choice"`} {
 			if !strings.Contains(out, want) {
-				t.Fatalf("missing focus path %q", want)
+				t.Fatalf("missing focus or editable path %q", want)
 			}
 		}
-		count := strings.Count(out, `"elementID":`)
+		// A compact structural row still counts, even without an action ID.
+		count := strings.Count(out, "\t{")
+		ids := strings.Count(out, `"elementID":`)
 		if canRead {
+			if !strings.Contains(out, "#200 AXGroup\t{}") || ids != count-1 {
+				t.Fatal("only the empty layout group may lose its metadata")
+			}
 			if count >= len(controls) || utf8.RuneCountInString(out) > modelResultMaxChars || !strings.Contains(out, fmt.Sprintf("\n%d controls omitted.", len(controls)-count)) || !strings.Contains(out, `"result_ref"`) {
 				t.Fatal("large observation lost its budget, omission count or readback")
 			}
-		} else if count != len(controls) || strings.Contains(out, "omitted") || strings.Contains(out, "result_ref") {
+		} else if count != len(controls) || ids != count || strings.Contains(out, "omitted") || strings.Contains(out, "result_ref") {
 			t.Fatal("controls omitted without a history reader")
 		}
+	}
+}
+
+func TestComputerObservationQueryKeepsMatchingRow(t *testing.T) {
+	const snapshot = `{"truncated":true,"elements":[
+		{"elementID":"table","role":"AXTable"},
+		{"elementID":"row-a","parentIndex":0,"role":"AXRow","label":"Sam"},
+		{"elementID":"code-a","parentIndex":1,"role":"AXCell","value":"E-101"},
+		{"elementID":"edit-a","parentIndex":1,"role":"AXButton","label":"Edit","actions":["press"]},
+		{"elementID":"code-b","parentIndex":5,"role":"AXCell","value":"E-102"},
+		{"elementID":"row-b","parentIndex":0,"role":"AXRow","label":"Sam"},
+		{"elementID":"edit-b","parentIndex":5,"role":"AXButton","label":"Edit","actions":["press"]},
+		{"elementID":"private","parentIndex":0,"role":"AXTextField","secure":true,"value":"E-103"}
+	]}`
+	view := func(query string, canRead bool) string {
+		return ModelResultContent(ComputerObserve, true, `{"ok":true,"query":"`+query+`","observation":`+snapshot+`}`, "turn", "call", canRead)
+	}
+	for _, canRead := range []bool{true, false} {
+		out := view("e-102", canRead)
+		for _, want := range []string{`"truncated":true`, "#0 AXTable", `└─ #5 AXRow "Sam"`, "   ├─ #4 AXCell", `"value":"E-102"`, `   └─ #6 AXButton "Edit"`, `"elementID":"edit-b"`, `"actions":["press"]`} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("missing %q in matching row: %s", want, out)
+			}
+		}
+		if strings.Count(out, `"match":true`) != 1 || strings.Count(out, "\t{") != 4 || strings.Contains(out, "edit-a") {
+			t.Fatalf("query mixed up repeated rows: %s", out)
+		}
+		if hidden := view("E-103", canRead); !strings.Contains(hidden, "0 matches") || strings.Contains(hidden, "\t{") {
+			t.Fatalf("secure value matched: %s", hidden)
+		}
+	}
+	for _, query := range []string{"AXBUTTON", "ediT"} {
+		out := view(query, true)
+		if strings.Count(out, `"match":true`) != 2 || !strings.Contains(out, "E-101") || !strings.Contains(out, "E-102") {
+			t.Fatalf("missing disambiguating cells for %q: %s", query, out)
+		}
+	}
+}
+
+func TestComputerObservationQueryKeepsOnlyMatchingListItem(t *testing.T) {
+	const raw = `{"ok":true,"query":"Support","observation":{"elements":[
+		{"elementID":"people","role":"AXList"},
+		{"elementID":"first","role":"AXGroup","parentIndex":0},
+		{"elementID":"name-a","role":"AXStaticText","parentIndex":1,"label":"Sam"},
+		{"elementID":"team-a","role":"AXStaticText","parentIndex":1,"description":"Customer support"},
+		{"elementID":"second","role":"AXGroup","parentIndex":0},
+		{"elementID":"name-b","role":"AXStaticText","parentIndex":4,"label":"Sam"}
+	]}}`
+	out := ModelResultContent(ComputerObserve, true, raw, "turn", "call", true)
+	if !strings.Contains(out, "└─ #1 AXGroup") || !strings.Contains(out, `"elementID":"name-a"`) ||
+		!strings.Contains(out, `"elementID":"team-a"`) || strings.Contains(out, "name-b") || strings.Contains(out, "second") {
+		t.Fatalf("wrong list item context: %s", out)
 	}
 }
 

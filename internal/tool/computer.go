@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/computer"
@@ -18,11 +19,12 @@ import (
 )
 
 type computerObserveArgs struct {
-	IncludeAccessibility *bool  `json:"includeAccessibility"`
-	AppID                string `json:"appID"`
-	WindowID             uint32 `json:"windowID"`
-	MaxElements          int    `json:"maxElements"`
-	IncludeScreenshot    bool   `json:"includeScreenshot"`
+	IncludeAccessibility *bool   `json:"includeAccessibility"`
+	Query                *string `json:"query"`
+	AppID                string  `json:"appID"`
+	WindowID             uint32  `json:"windowID"`
+	MaxElements          int     `json:"maxElements"`
+	IncludeScreenshot    bool    `json:"includeScreenshot"`
 }
 
 type computerUseAppArgs struct {
@@ -113,12 +115,19 @@ func (r *BuiltinRunner) computerObserve(ctx context.Context, call Call) Result {
 	if err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
+	// Search the model view only. Keep the original AX slots and parent links
+	// available to the transcript and history reader for both capture modes.
+	payload := map[string]any{}
+	if args.Query != nil {
+		payload["query"] = *args.Query
+	}
 	if !args.IncludeScreenshot {
 		observed, err := r.computer.Observe(ctx, call.SessionID, args.AppID, args.WindowID, args.MaxElements)
 		if err != nil {
 			return computerToolError(out, err)
 		}
-		payload := map[string]any{"ok": true, "observation": observed}
+		payload["ok"] = true
+		payload["observation"] = observed
 		out.Ok = true
 		out.Content = jsonString(payload)
 		out.SummaryKind = SummaryReturnedItems
@@ -136,7 +145,6 @@ func (r *BuiltinRunner) computerObserve(ctx context.Context, call Call) Result {
 	if err != nil {
 		return computerToolError(out, err)
 	}
-	payload := map[string]any{}
 	if combined.Observation != nil {
 		payload["observation"] = combined.Observation
 		out.SummaryCount = len(combined.Observation.Elements)
@@ -261,6 +269,16 @@ func decodeComputerObserveArgs(raw []byte) (computerObserveArgs, error) {
 	}
 	if args.IncludeAccessibility != nil && !*args.IncludeAccessibility && !args.IncludeScreenshot {
 		return args, fmt.Errorf("at least one observation channel is required")
+	}
+	if args.Query != nil {
+		if args.IncludeAccessibility != nil && !*args.IncludeAccessibility {
+			return args, fmt.Errorf("query requires accessibility observation")
+		}
+		query := strings.TrimSpace(*args.Query)
+		if query == "" || utf8.RuneCountInString(query) > 500 {
+			return args, fmt.Errorf("query must contain 1 to 500 characters")
+		}
+		args.Query = &query
 	}
 	if args.MaxElements < 0 || args.MaxElements > 1000 {
 		return args, fmt.Errorf("maxElements must be between 1 and 1000 when provided")

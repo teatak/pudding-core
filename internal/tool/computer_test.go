@@ -525,6 +525,29 @@ func TestComputerObserveRiskAndApprovalDetails(t *testing.T) {
 	}
 }
 
+func TestComputerObserveQuery(t *testing.T) {
+	runner := NewBuiltinRunner(WithComputer(&fakeComputerController{}), WithHomeDir(t.TempDir()))
+	for _, capture := range []bool{false, true} {
+		args, _ := json.Marshal(map[string]any{"appID": "com.example.App", "windowID": 42, "query": "  AXTextField  ", "includeScreenshot": capture})
+		result := runner.Call(context.Background(), Call{SessionID: "s", CallID: "observe", Name: ComputerObserve, Args: args})
+		var payload struct {
+			Query       string
+			Observation computer.Observation
+		}
+		if !result.Ok || json.Unmarshal([]byte(result.Content), &payload) != nil || payload.Query != "AXTextField" || (len(result.Attachments) > 0) != capture {
+			t.Fatalf("query or channel lost: %+v", result)
+		}
+		if !capture && (len(payload.Observation.Elements) != 1 || payload.Observation.Elements[0].ElementID != "button") {
+			t.Fatal("filtering the preview must not remove non-matching elements from history")
+		}
+	}
+	for _, fields := range []string{`"query":" "`, `"query":"` + strings.Repeat("查", 501) + `"`, `"query":"Edit","includeScreenshot":true,"includeAccessibility":false`} {
+		if _, err := decodeComputerObserveArgs([]byte(`{"appID":"com.example.App","windowID":42,` + fields + `}`)); err == nil {
+			t.Fatalf("accepted invalid query: %s", fields)
+		}
+	}
+}
+
 func TestComputerToolArgumentsEnforceSharedSizeLimits(t *testing.T) {
 	validValue := strings.Repeat("🙂", computer.MaxActionValueCharacters)
 	validRaw, err := json.Marshal(map[string]any{

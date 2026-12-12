@@ -942,6 +942,10 @@ func TestExternalMCPComputerObservationAndReadback(t *testing.T) {
 	if native := tool.ModelResultContent(tool.ComputerObserve, true, original.Content, turn, meta.Ref.CallID, true); native != tree {
 		t.Fatal("native and MCP model views disagree")
 	}
+	filtered := call(tool.ComputerObserve, map[string]any{"appID": appID, "windowID": windowID, "query": "textfield"})
+	if !strings.Contains(filtered, `"match":true`) || !strings.Contains(filtered, `"elementID":"field"`) || !strings.Contains(filtered, "#0 AXWindow") {
+		t.Fatalf("MCP query lost matching field or parent: %s", filtered)
+	}
 }
 
 func TestExternalMCPFilePreviews(t *testing.T) {
