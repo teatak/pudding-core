@@ -50,7 +50,7 @@ func TestAttachmentExportDraftUsesCurrentCanonicalReference(t *testing.T) {
 				t.Fatalf("export bytes changed: %q %v", copied, err)
 			}
 			readArgs, _ := json.Marshal(map[string]any{"scope": scope, "path": payload["path"]})
-			read := runner.Call(ctx, Call{SessionID: "session-a", TurnID: "another-turn", Name: FileRead, Mode: store.ModeCode, ProjectDirs: []string{project}, Args: readArgs})
+			read := runner.Call(ctx, Call{SessionID: "session-a", TurnID: "another-turn", Name: FileSlice, Mode: store.ModeCode, ProjectDirs: []string{project}, Args: readArgs})
 			if !read.Ok || decodeToolResult(t, read)["content"] != string(data) {
 				t.Fatalf("export not reusable across turns: %+v", read)
 			}

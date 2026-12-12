@@ -520,7 +520,7 @@ func TestCollaborationBackgroundProcessAllowsProjectWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	read := call
-	read.Name, read.CallID = tool.FileRead, "background_preview"
+	read.Name, read.CallID = tool.FileSlice, "background_preview"
 	read.Args, _ = json.Marshal(map[string]any{"scope": "temp", "path": filepath.Join(scratch.Path, "preview.txt")})
 	if result := collaborationResourceCall(t, eng, read); !result.Ok || !strings.Contains(result.Content, "preview ready") {
 		t.Fatalf("read preview while background process is running: %s", result.Content)

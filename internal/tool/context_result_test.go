@@ -137,7 +137,7 @@ func TestLargeModelFileSliceKeepsSourceCoordinates(t *testing.T) {
 	for _, order := range []string{"natural", "reverse"} {
 		result := NewBuiltinRunner().Call(context.Background(), Call{
 			SessionID: "slice_projection", Name: FileSlice, ProjectDirs: []string{root},
-			Args: resultJSON(map[string]any{"scope": "project", "path": path, "start": 10, "end": 99, "order": order}),
+			Args: resultJSON(map[string]any{"scope": "project", "path": path, "start": 10, "end": 99, "order": order, "include_hash": true}),
 		})
 		if !result.Ok {
 			t.Fatalf("large slice failed: %s", result.Content)
@@ -148,7 +148,7 @@ func TestLargeModelFileSliceKeepsSourceCoordinates(t *testing.T) {
 		if fields["preview_only"] != true || fields["truncated"] != true {
 			t.Fatalf("large producer-truncated slice did not retain both preview markers: %s", got)
 		}
-		for _, key := range []string{"scope", "path", "root", "relativePath", "start", "end", "lines", "origin", "order"} {
+		for _, key := range []string{"scope", "path", "root", "relativePath", "start", "end", "lines", "origin", "order", "contentHash", "hasMore", "nextStart", "nextEnd"} {
 			if fields[key] != canonical[key] {
 				t.Fatalf("%s preview lost source coordinate %s: got=%v want=%v", order, key, fields[key], canonical[key])
 			}
@@ -367,7 +367,7 @@ func TestModelPreviewPreservesToolResultMetadata(t *testing.T) {
 		name     string
 		metadata map[string]any
 	}{
-		{FileRead, map[string]any{"contentHash": patchContentHash([]byte("body"))}},
+		{FileSlice, map[string]any{"contentHash": patchContentHash([]byte("body"))}},
 		{CommandRun, map[string]any{"processID": "proc_1", "running": true, "yielded": true, "nextOffset": float64(10)}},
 		{CodeDiagnostics, map[string]any{"checkedPaths": []any{"View.tsx"}, "unsupportedPaths": []any{"styles.css"}}},
 	} {

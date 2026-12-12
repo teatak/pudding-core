@@ -119,8 +119,8 @@ func TestExternalMCPTurnsCoolToolResultsAndImagesByDefault(t *testing.T) {
 	if _, err := db.AppendTurnOutput(ctx, store.AppendTurnOutputInput{
 		TurnID: "ext1",
 		Parts: []store.ContentPart{
-			{Type: store.ContentPartToolUse, CallID: "c_big", Name: tool.FileRead, Args: json.RawMessage(`{}`)},
-			{Type: store.ContentPartToolResult, CallID: "c_big", Name: tool.FileRead, Ok: true, Content: extLarge},
+			{Type: store.ContentPartToolUse, CallID: "c_big", Name: tool.FileSlice, Args: json.RawMessage(`{}`)},
+			{Type: store.ContentPartToolResult, CallID: "c_big", Name: tool.FileSlice, Ok: true, Content: extLarge},
 			{Type: store.ContentPartToolUse, CallID: "c_small", Name: tool.TimeGetCurrent, Args: json.RawMessage(`{}`)},
 			{Type: store.ContentPartToolResult, CallID: "c_small", Name: tool.TimeGetCurrent, Ok: true, Content: `{"iso":"EXTERNAL_SMALL_OK"}`},
 			{Type: store.ContentPartToolUse, CallID: "c_skill", Name: tool.PluginLoad, Args: json.RawMessage(`{"plugin_id":"browser"}`)},
@@ -149,13 +149,13 @@ func TestExternalMCPTurnsCoolToolResultsAndImagesByDefault(t *testing.T) {
 		Provider: "mock",
 		Model:    "m",
 		Kind:     provider.ContinuationAnthropic,
-		Data:     json.RawMessage(`[{"type":"thinking","thinking":"KEEP_ANTHROPIC_THINKING","signature":"sig_keep"},{"type":"tool_use","id":"n_big","name":"builtin_file_read","input":{}},{"type":"tool_use","id":"n_shot","name":"builtin_browser_screenshot","input":{}}]`),
+		Data:     json.RawMessage(`[{"type":"thinking","thinking":"KEEP_ANTHROPIC_THINKING","signature":"sig_keep"},{"type":"tool_use","id":"n_big","name":"builtin_file_slice","input":{}},{"type":"tool_use","id":"n_shot","name":"builtin_browser_screenshot","input":{}}]`),
 	}
 	if _, err := db.AppendTurnOutput(ctx, store.AppendTurnOutputInput{
 		TurnID:        "norm1",
 		ProviderState: normState,
 		Parts: []store.ContentPart{
-			{Type: store.ContentPartToolUse, CallID: "n_big", Name: tool.FileRead, Args: json.RawMessage(`{}`)},
+			{Type: store.ContentPartToolUse, CallID: "n_big", Name: tool.FileSlice, Args: json.RawMessage(`{}`)},
 			{Type: store.ContentPartToolUse, CallID: "n_shot", Name: tool.BrowserScreenshot, Args: json.RawMessage(`{}`)},
 		},
 	}); err != nil {
@@ -164,7 +164,7 @@ func TestExternalMCPTurnsCoolToolResultsAndImagesByDefault(t *testing.T) {
 	if _, err := db.AppendTurnOutput(ctx, store.AppendTurnOutputInput{
 		TurnID: "norm1",
 		Parts: []store.ContentPart{
-			{Type: store.ContentPartToolResult, CallID: "n_big", Name: tool.FileRead, Ok: true, Content: normLarge},
+			{Type: store.ContentPartToolResult, CallID: "n_big", Name: tool.FileSlice, Ok: true, Content: normLarge},
 			{Type: store.ContentPartToolResult, CallID: "n_shot", Name: tool.BrowserScreenshot, Ok: true, Content: `{"ok":true}`},
 			store.AttachmentPart(normShot),
 		},
@@ -178,7 +178,7 @@ func TestExternalMCPTurnsCoolToolResultsAndImagesByDefault(t *testing.T) {
 	b := New(db, nil, WithAttachmentHome(home))
 	cfg := provider.ModelConfig{Capabilities: &provider.ModelCapabilities{Image: true, Tools: true}}
 	defs := []provider.ToolDef{
-		{Name: tool.FileRead, Capability: store.ModeCode},
+		{Name: tool.FileSlice, Capability: store.ModeCode},
 		{Name: tool.TimeGetCurrent, Capability: store.ModeChat},
 		{Name: tool.PluginLoad, Capability: store.ModeChat},
 		{Name: tool.BrowserScreenshot, Capability: store.ModeWork},

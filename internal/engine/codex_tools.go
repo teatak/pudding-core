@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
@@ -36,7 +37,7 @@ func (t *codexToolTurn) update(item codexruntime.Item, raw json.RawMessage, comp
 		name = "codex.fileChange"
 		args = mustJSON(map[string]any{"changes": item.Changes})
 	case "mcpToolCall":
-		if item.Server == codexruntime.HostName && (item.Tool == "run_tool" || item.Tool == "discover_tools") {
+		if agenthost.IsGateway(item.Server, item.Tool) {
 			name = "codex." + item.Tool
 		} else {
 			name = "codex.mcpToolCall"

@@ -1539,6 +1539,32 @@ func (s *Server) listMessages(c *cart.Context) error {
 	return nil
 }
 
+// Only clients requesting this representation reconstruct an omitted text
+// from the single tool result. Keep the default JSON and stored messages intact.
+const compactTurnsAccept = "application/json; format=compact-turns"
+
+type compactTurnMessage struct {
+	*store.Message
+	Text *string `json:"text,omitempty"`
+}
+
+type compactTurn struct {
+	*store.ConversationTurn
+	Messages []compactTurnMessage `json:"messages"`
+}
+
+func compactTurnForResponse(turn *store.ConversationTurn) compactTurn {
+	messages := make([]compactTurnMessage, len(turn.Messages))
+	for i, msg := range turn.Messages {
+		messages[i] = compactTurnMessage{Message: msg, Text: &msg.Text}
+		if msg.Kind == store.MessageKindToolResult && len(msg.Parts) == 1 &&
+			msg.Parts[0].Type == store.ContentPartToolResult && msg.Text != "" && msg.Text == msg.Parts[0].Content {
+			messages[i].Text = nil
+		}
+	}
+	return compactTurn{ConversationTurn: turn, Messages: messages}
+}
+
 func (s *Server) listTurns(c *cart.Context) error {
 	id, _ := c.Param("id")
 	before := strings.TrimSpace(c.Request.URL.Query().Get("before"))
@@ -1550,7 +1576,16 @@ func (s *Server) listTurns(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
-	c.JSON(http.StatusOK, map[string]any{"turns": page.Turns, "hasMore": page.HasMore})
+	c.Response.Header().Add("Vary", "Accept")
+	if c.Request.Header.Get("Accept") == compactTurnsAccept {
+		turns := make([]compactTurn, len(page.Turns))
+		for i, turn := range page.Turns {
+			turns[i] = compactTurnForResponse(turn)
+		}
+		c.JSON(http.StatusOK, map[string]any{"turns": turns, "hasMore": page.HasMore})
+	} else {
+		c.JSON(http.StatusOK, map[string]any{"turns": page.Turns, "hasMore": page.HasMore})
+	}
 	return nil
 }
 
@@ -1561,7 +1596,12 @@ func (s *Server) getTurn(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
-	c.JSON(http.StatusOK, turn)
+	c.Response.Header().Add("Vary", "Accept")
+	if c.Request.Header.Get("Accept") == compactTurnsAccept {
+		c.JSON(http.StatusOK, compactTurnForResponse(turn))
+	} else {
+		c.JSON(http.StatusOK, turn)
+	}
 	return nil
 }
 

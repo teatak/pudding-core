@@ -20,6 +20,8 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		79: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
+		77: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
 		76: "675a3505fc084929659375de4693f6618085e6c92ce93d8fa0bef4b6287ccd66",
 		75: "3aac5d0c8a7a2f25e1a764cd70d6d24e566413ffac8b32a9293a371feade19a4",
 		74: "2b8fa3650c19d9f51902c72dcc6b4d9961d43376e9f5b30d99203b85da6d055b",
@@ -156,6 +158,91 @@ func TestMigrateLastTurnUsage(t *testing.T) {
 	}
 }
 
+func TestMigrateTurnRoleUsage(t *testing.T) {
+	ctx := t.Context()
+	st, path := openTestStore(t)
+	const sid = "usage"
+	createTestSession(t, st, sid)
+	beginTestTurn(t, st, sid, "old", "old-user", "old-send")
+	if _, err := st.RecordSessionUsage(ctx, sid, store.UsageRecordInput{TurnID: "old", InputUncachedTokens: 25}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "old", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec("DROP TABLE turn_role_usage; PRAGMA user_version=76"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+
+	const tid = "handoff"
+	if _, err := migrated.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, Provider: "main", Model: "plan",
+		ClientMessageID: "handoff-send", UserMessageID: "handoff-user", UserText: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrated.MarkTurnHandoff(ctx, tid, "worker", "work"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := migrated.SessionUsage(ctx, sid)
+	if err != nil || got.LastTurnUsage == nil || *got.LastTurnUsage != (store.TurnTokenUsage{InputUncachedTokens: 25}) ||
+		len(got.LastTurnRoleUsage) != 0 || got.CumulativeTotalTokens() != 25 || got.RequestCount != 1 {
+		t.Fatalf("running handoff changed the historical turn: %+v, %v", got, err)
+	}
+	for _, in := range []store.UsageRecordInput{
+		{TurnID: tid, TurnRole: store.TurnUsagePlanner, Provider: "main", Model: "plan"},
+		{TurnID: tid, AccountingOnly: true, InputUncachedTokens: 1, InputCachedTokens: 2, CacheCreationTokens: 3, OutputContentTokens: 4, OutputReasoningTokens: 5},
+	} {
+		if _, err := migrated.RecordSessionUsage(ctx, sid, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := migrated.FinishTurn(ctx, store.FinishTurnInput{TurnID: tid, Status: store.TurnFailed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrated.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err = reopened.SessionUsage(ctx, sid)
+	want := store.TurnTokenUsage{InputUncachedTokens: 1, InputCachedTokens: 2, CacheCreationTokens: 3, OutputContentTokens: 4, OutputReasoningTokens: 5}
+	if err != nil || got.LastTurnUsage == nil || *got.LastTurnUsage != want || len(got.LastTurnRoleUsage) != 3 ||
+		got.CumulativeTotalTokens() != 40 || got.RequestCount != 3 {
+		t.Fatalf("reopened handoff usage: %+v, %v", got, err)
+	}
+	planner, executor, other := got.LastTurnRoleUsage[0], got.LastTurnRoleUsage[1], got.LastTurnRoleUsage[2]
+	if planner.Role != store.TurnUsagePlanner || planner.Provider != "main" || planner.Model != "plan" ||
+		planner.Tokens == nil || *planner.Tokens != (store.TurnTokenUsage{}) {
+		t.Fatalf("explicit zero report missing: %+v", planner)
+	}
+	if executor.Role != store.TurnUsageExecutor || executor.Provider != "worker" || executor.Model != "work" || executor.Tokens != nil {
+		t.Fatalf("missing executor report treated as measured: %+v", executor)
+	}
+	if other.Role != store.TurnUsageOther || other.Tokens == nil || *other.Tokens != want {
+		t.Fatalf("unassigned recorded usage lost: %+v", other)
+	}
+
+	const unreported = "unreported"
+	beginTestTurn(t, reopened, sid, unreported, "unreported-user", "unreported-send")
+	if _, err := reopened.FinishTurn(ctx, store.FinishTurnInput{TurnID: unreported, Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reopened.SessionUsage(ctx, sid)
+	if err != nil || got.LastTurnUsage != nil || len(got.LastTurnRoleUsage) != 0 || got.CumulativeTotalTokens() != 40 {
+		t.Fatalf("later turn inherited handoff usage: %+v, %v", got, err)
+	}
+}
+
 func TestMigrateCompactedContextUsage(t *testing.T) {
 	ctx := context.Background()
 	st, path := openTestStore(t)
@@ -278,6 +365,63 @@ func TestSessionApprovalModeMigrationAndRestart(t *testing.T) {
 	check(st, "a", store.ApprovalAsk)
 	check(st, "child", store.ApprovalAsk)
 	check(st, "b", store.ApprovalFull)
+}
+
+func TestHandoffSchemaMigration(t *testing.T) {
+	executor := &store.ExecutionModel{Provider: "mock", Model: "work"}
+	for _, tc := range []struct {
+		source int
+		setup  string
+		model  *store.ExecutionModel
+		tokens string
+	}{
+		{75, "ALTER TABLE sessions DROP COLUMN execution_model; DROP TABLE turn_role_usage", nil, "0"},
+		{76, "DROP TABLE turn_role_usage", executor, "0"},
+		{77, "", executor, "42"},
+	} {
+		t.Run(fmt.Sprintf("v%d", tc.source), func(t *testing.T) {
+			ctx := t.Context()
+			st, path := openTestStore(t)
+			const provider = "local_agent:codex"
+			if err := st.CreateSession(ctx, &store.Session{ID: "chat", Provider: provider, Model: "plan", ExecutionModel: tc.model}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutLocalAgentState(ctx, &store.LocalAgentState{
+				SessionID: "chat", Provider: provider, AccountID: "A", AgentSessionID: "private-thread",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			beginTestTurn(t, st, "chat", "turn", "msg", "send")
+			if _, err := st.RecordSessionUsage(ctx, "chat", store.UsageRecordInput{
+				TurnID: "turn", TurnRole: store.TurnUsageExecutor, Provider: executor.Provider, Model: executor.Model, InputUncachedTokens: 42,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "turn", Status: store.TurnCompleted}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.db.Exec(tc.setup + fmt.Sprintf("; PRAGMA user_version=%d", tc.source)); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			migrated, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer migrated.Close()
+			assertWorkspaceMigrationValue(t, migrated.db, "PRAGMA user_version", fmt.Sprint(currentSchemaVersion))
+			assertWorkspaceMigrationValue(t, migrated.db, "SELECT execution_model FROM sessions WHERE id='chat'", encodeExecutionModel(tc.model))
+			assertWorkspaceMigrationValue(t, migrated.db, "SELECT coalesce(sum(input_uncached_tokens),0) FROM turn_role_usage WHERE turn_id='turn' AND role='executor'", tc.tokens)
+			if state, err := migrated.GetLocalAgentState(ctx, "chat", provider, "A"); err != nil || state.AgentSessionID != "private-thread" {
+				t.Fatalf("private thread: %+v, %v", state, err)
+			}
+			if msg, err := migrated.GetMessage(ctx, "chat", "msg"); err != nil || msg.Text != "hello" {
+				t.Fatalf("Pudding history: %+v, %v", msg, err)
+			}
+		})
+	}
 }
 
 func TestLocalAgentThreadsSurviveMigrationAndSwitching(t *testing.T) {

@@ -120,7 +120,7 @@ func TestTurnPartAccumulatorMergesLateToolCallIDByProviderIndex(t *testing.T) {
 		t.Fatalf("args = %s", got)
 	}
 
-	executor := turnPartAccumulator{execution: true, nativeCallIDs: make(map[string]string)}
+	executor := turnPartAccumulator{execution: &executionReport{}, nativeCallIDs: make(map[string]string)}
 	first, _, _ := executor.AppendTool(provider.ToolCallChunk{Index: 0, Name: "lookup", ArgsDelta: `{"q":`})
 	last, _, _ := executor.AppendTool(provider.ToolCallChunk{Index: 0, CallID: "call_late", ArgsDelta: `"value"}`})
 	calls := executor.PendingToolCalls()
@@ -1043,7 +1043,7 @@ func TestOrchestrationTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode}, {Name: tool.FileWrite, Capability: store.ModeCode}}, result: tool.Result{Ok: true, Content: "executor-only result"}}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode}, {Name: tool.FileWrite, Capability: store.ModeCode}}, result: tool.Result{Ok: true, Content: "executor-only result"}}
 	var main, work []provider.Request
 	var beforeReview *store.SessionUsageStat
 	answer := func(content string) <-chan provider.Chunk {
@@ -1056,11 +1056,13 @@ func TestOrchestrationTurn(t *testing.T) {
 		main = append(main, req)
 		switch len(main) {
 		case 1:
-			return answer("private planner history"), nil
+			return compactChunks(provider.Chunk{Delta: "private planner history"},
+				provider.Chunk{Usage: &provider.UsageInfo{OutputContentTokens: 3}},
+				provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
 		case 2:
 			payload, _ := json.Marshal(map[string]string{"plan": plan})
 			return compactChunks(provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 10, InputCachedTokens: 6}},
-				provider.Chunk{Tool: &provider.ToolCallChunk{Name: exitPlanTool, ArgsDelta: string(payload)}},
+				provider.Chunk{Tool: &provider.ToolCallChunk{Name: handoffExecutionTool, ArgsDelta: string(payload)}},
 				provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
 		case 3:
 			var err error
@@ -1073,7 +1075,7 @@ func TestOrchestrationTurn(t *testing.T) {
 		case 4:
 			return compactChunks(
 				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 0, CallID: "edit", Name: tool.FileWrite, ArgsDelta: `{"path":"mixed.txt","content":"wrong"}`}},
-				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 1, CallID: "plan", Name: exitPlanTool, ArgsDelta: `{"plan":"Make the same edit"}`}},
+				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 1, CallID: "plan", Name: handoffExecutionTool, ArgsDelta: `{"plan":"Make the same edit"}`}},
 				provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
 		default:
 			return answer("reviewed"), nil
@@ -1082,11 +1084,13 @@ func TestOrchestrationTurn(t *testing.T) {
 	executor := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
 		work = append(work, req)
 		if len(work) == 1 {
-			return call(tool.FileRead, "", `{"scope":"project","path":"notes.txt"}`), nil
+			return call(tool.FileSlice, "", `{"scope":"project","path":"notes.txt"}`), nil
 		}
 		id := runner.calls[0].CallID
-		receipt := fmt.Sprintf(`{"status":"completed","summary":"verified work","verification":[%q]}`, id)
-		return compactChunks(provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 54}}, provider.Chunk{Delta: receipt}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+		receipt := fmt.Sprintf(`{"status":"completed","summary":"verified work","verification":[%q],"remaining":[]}`, id)
+		return compactChunks(provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 54}},
+			provider.Chunk{Tool: &provider.ToolCallChunk{Name: submitReviewTool, ArgsDelta: receipt}},
+			provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
 	})
 	eng := New(db, event.NewHub(), mapResolver{"main": planner, "worker": executor}, db, WithAttachmentHome(t.TempDir()), WithTools(runner))
 	defer eng.Stop()
@@ -1103,18 +1107,29 @@ func TestOrchestrationTurn(t *testing.T) {
 		}
 		return turn
 	}
-	submit("q", "Discuss only")
+	question := submit("q", "Discuss only")
 	if len(work) != 0 || len(main) != 1 {
 		t.Fatal("question was dispatched")
+	}
+	if !slices.ContainsFunc(question.Messages, func(msg *store.Message) bool {
+		return msg.Role == store.RoleAssistant && msg.Text == "private planner history"
+	}) {
+		t.Fatalf("first turn did not save planner history: %+v", question.Messages)
+	}
+	noHandoff, err := eng.SessionUsage(ctx, sid)
+	if err != nil || noHandoff.LastTurnUsage == nil || noHandoff.LastTurnUsage.OutputContentTokens != 3 || len(noHandoff.LastTurnRoleUsage) != 0 {
+		t.Fatalf("direct reply usage with handoff enabled: %+v, %v", noHandoff, err)
 	}
 	turn := submit("do", "apply the change")
 	if len(main) != 3 || len(work) != 2 || len(runner.calls) != 1 || runner.calls[0].TurnID != turn.ID {
 		t.Fatalf("requests: planner %d, worker %d, tools %+v, turn %+v", len(main), len(work), runner.calls, turn)
 	}
-	if !hasToolDef(main[1].Tools, tool.FileWrite) || !hasToolDef(main[1].Tools, exitPlanTool) {
+	if !hasToolDef(main[1].Tools, tool.FileWrite) || !hasToolDef(main[1].Tools, handoffExecutionTool) {
 		t.Fatal("lead must be able to edit directly or hand off")
 	}
-	if hasToolDef(main[2].Tools, tool.FileWrite) || !hasToolDef(main[2].Tools, exitPlanTool) || hasToolDef(work[0].Tools, exitPlanTool) || !hasToolDef(work[0].Tools, tool.FileWrite) {
+	if !hasToolDef(main[2].Tools, tool.FileWrite) || !hasToolDef(main[2].Tools, handoffExecutionTool) || hasToolDef(work[0].Tools, handoffExecutionTool) || !hasToolDef(work[0].Tools, tool.FileWrite) ||
+		hasToolDef(main[1].Tools, submitReviewTool) || hasToolDef(main[2].Tools, submitReviewTool) || !hasToolDef(work[0].Tools, submitReviewTool) ||
+		hasToolDef(main[1].Tools, legacyExitPlanTool) || hasToolDef(work[0].Tools, legacyExitPlanTool) {
 		t.Fatal("incorrect review or execution tool scope")
 	}
 	if work[0].Model != "executor" || len(work[0].Messages) != 2 || !strings.Contains(work[0].Messages[0].Text, "apply the change") || !strings.Contains(work[0].Messages[1].Text, plan) {
@@ -1126,23 +1141,32 @@ func TestOrchestrationTurn(t *testing.T) {
 	check := func(req provider.Request) {
 		t.Helper()
 		txt := fmt.Sprint(req.Messages)
-		if strings.Contains(txt, "executor-only result") || !strings.Contains(txt, "verified work") {
+		if strings.Contains(txt, "executor-only result") || strings.Contains(txt, submitReviewTool) || !strings.Contains(txt, "verified work") {
 			t.Fatalf("wrong context: %s", txt)
 		}
 	}
 	check(main[2])
-	if len(turn.Messages) != 6 || turn.Messages[5].Text != "reviewed" || turn.Messages[3].Parts[0].Content != "executor-only result" ||
+	if len(turn.Messages) != 8 || turn.Messages[7].Text != "reviewed" || turn.Messages[3].Parts[0].Content != "executor-only result" ||
 		turn.Messages[1].Parts[0].CallID == turn.Messages[2].Parts[0].CallID ||
-		turn.Messages[4].Parts[0].CallID != turn.Messages[1].Parts[0].CallID || !turn.Messages[4].Parts[0].Ok {
+		turn.Messages[4].Parts[0].Name != submitReviewTool || turn.Messages[5].Parts[0].CallID != turn.Messages[4].Parts[0].CallID || !turn.Messages[5].Parts[0].Ok ||
+		turn.Messages[6].Parts[0].CallID != turn.Messages[1].Parts[0].CallID || !turn.Messages[6].Parts[0].Ok {
 		t.Fatalf("turn messages: %+v", turn.Messages)
 	}
 	usage, err := eng.SessionUsage(ctx, sid)
-	if beforeReview == nil || beforeReview.LastProvider != "main" || beforeReview.LastInputTokens() != 16 {
-		t.Fatalf("executor replaced the planner context: %+v", beforeReview)
+	if beforeReview == nil || beforeReview.LastProvider != "main" || beforeReview.LastInputTokens() != 16 ||
+		beforeReview.LastTurnUsage == nil || beforeReview.LastTurnUsage.OutputContentTokens != 3 || len(beforeReview.LastTurnRoleUsage) != 0 {
+		t.Fatalf("executor replaced the context or previous turn: %+v", beforeReview)
 	}
-	if err != nil || usage.LastTurnUsage == nil || usage.LastTurnUsage.InputUncachedTokens != 81 || usage.CumulativeTotalTokens != 87 ||
-		usage.ContextUsedTokens == nil || *usage.ContextUsedTokens != 17 {
+	if err != nil || usage.LastTurnUsage == nil || usage.LastTurnUsage.InputUncachedTokens != 81 || usage.CumulativeTotalTokens != 90 ||
+		usage.ContextUsedTokens == nil || *usage.ContextUsedTokens != 17 || len(usage.LastTurnRoleUsage) != 2 {
 		t.Fatalf("usage: %+v, %v", usage, err)
+	}
+	plannerUsage, executorUsage := usage.LastTurnRoleUsage[0], usage.LastTurnRoleUsage[1]
+	if plannerUsage.Role != store.TurnUsagePlanner || plannerUsage.Provider != "main" || plannerUsage.Model != "planner" ||
+		plannerUsage.Tokens == nil || *plannerUsage.Tokens != (store.TurnTokenUsage{InputUncachedTokens: 27, InputCachedTokens: 6}) ||
+		executorUsage.Role != store.TurnUsageExecutor || executorUsage.Provider != "worker" || executorUsage.Model != "executor" ||
+		executorUsage.Tokens == nil || *executorUsage.Tokens != (store.TurnTokenUsage{InputUncachedTokens: 54}) {
+		t.Fatalf("completed handoff breakdown: %+v", usage.LastTurnRoleUsage)
 	}
 	follow := submit("follow", "make another change")
 	check(main[3])
@@ -1168,7 +1192,7 @@ func TestOrchestrationTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	submit("single", "ordinary turn")
-	if hasToolDef(main[5].Tools, exitPlanTool) || !hasToolDef(main[5].Tools, tool.FileWrite) {
+	if hasToolDef(main[5].Tools, handoffExecutionTool) || hasToolDef(main[5].Tools, submitReviewTool) || !hasToolDef(main[5].Tools, tool.FileWrite) {
 		t.Fatal("normal tools not restored")
 	}
 	for _, invalid := range []store.ExecutionModel{{Provider: "worker", Model: "removed"}, {Provider: "local_agent:codex", Model: "external"}} {
@@ -1184,8 +1208,112 @@ func TestOrchestrationTurn(t *testing.T) {
 	}
 }
 
+func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
+	ctx := t.Context()
+	db := storetest.New(t)
+	const sid, profile, model = "handoff-usage", "shared-profile", "shared-model"
+	if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: profile, Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: model}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, Title: "Usage", Provider: profile, Model: model, ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession,
+		ExecutionModel: &store.ExecutionModel{Provider: profile, Model: model}}); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode}}, result: tool.Result{Ok: true, Content: "verified"}}
+	planReports := []provider.UsageInfo{
+		{InputUncachedTokens: 10, InputCachedTokens: 2, CacheCreationTokens: 3, OutputContentTokens: 4, OutputReasoningTokens: 1},
+		{InputUncachedTokens: 20, InputCachedTokens: 4, OutputContentTokens: 5, OutputReasoningTokens: 2},
+		{InputUncachedTokens: 30, InputCachedTokens: 6, OutputContentTokens: 6, OutputReasoningTokens: 3},
+	}
+	executionReports := []provider.UsageInfo{
+		{InputUncachedTokens: 100, InputCachedTokens: 12, CacheCreationTokens: 1, OutputReasoningTokens: 2},
+		{InputUncachedTokens: 120, InputCachedTokens: 24, CacheCreationTokens: 3, OutputContentTokens: 8, OutputReasoningTokens: 4},
+		{InputUncachedTokens: 140, InputCachedTokens: 36, CacheCreationTokens: 5, OutputContentTokens: 9, OutputReasoningTokens: 6},
+	}
+	var planning, execution int
+	client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		if req.Model != model {
+			return nil, fmt.Errorf("unexpected model %q", req.Model)
+		}
+		if strings.Contains(req.System, executionInstruction) {
+			execution++
+			switch execution {
+			case 1:
+				return compactChunks(provider.Chunk{Usage: &executionReports[0]}, provider.Chunk{Err: errors.New("fixture executor failed")}), nil
+			case 2:
+				return compactChunks(provider.Chunk{Usage: &executionReports[1]},
+					provider.Chunk{Tool: &provider.ToolCallChunk{Name: tool.FileSlice, ArgsDelta: `{"scope":"project","path":"notes.txt"}`}},
+					provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
+			case 3:
+				receipt := fmt.Sprintf(`{"status":"completed","summary":"verified","verification":[%q],"remaining":[]}`, runner.calls[0].CallID)
+				return compactChunks(provider.Chunk{Usage: &executionReports[2]},
+					provider.Chunk{Tool: &provider.ToolCallChunk{Name: submitReviewTool, ArgsDelta: receipt}},
+					provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
+			}
+		} else {
+			planning++
+			switch planning {
+			case 1, 2:
+				if planning == 2 && !strings.Contains(fmt.Sprint(req.Messages), "fixture executor failed") {
+					return nil, errors.New("planner did not receive the failure")
+				}
+				plan := fmt.Sprintf(`{"plan":"Read notes, attempt %d"}`, planning)
+				return compactChunks(provider.Chunk{Usage: &planReports[planning-1]},
+					provider.Chunk{Tool: &provider.ToolCallChunk{Name: handoffExecutionTool, ArgsDelta: plan}},
+					provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
+			case 3:
+				if hasToolDef(req.Tools, handoffExecutionTool) || !hasToolDef(req.Tools, tool.FileSlice) {
+					return nil, errors.New("failed first execution and its revision must exhaust handoffs")
+				}
+				if !slices.ContainsFunc(req.Messages, func(msg provider.Message) bool {
+					return slices.ContainsFunc(msg.Parts, func(part provider.Part) bool {
+						var receipt executionReport
+						return part.Type == provider.PartToolResult && part.Name == handoffExecutionTool && part.Ok &&
+							json.Unmarshal([]byte(part.Content), &receipt) == nil && receipt.Status == "completed" &&
+							receipt.Summary == "verified" && slices.Equal(receipt.Verification, []string{runner.calls[0].CallID})
+					})
+				}) {
+					return nil, errors.New("planner did not receive the verified receipt from the revision")
+				}
+				return compactChunks(provider.Chunk{Usage: &planReports[2]}, provider.Chunk{Delta: "Accepted"},
+					provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected request %d/%d", planning, execution)
+	})
+	eng := New(db, event.NewHub(), mapResolver{profile: client}, db, WithAttachmentHome(t.TempDir()), WithTools(runner))
+	defer eng.Stop()
+	res, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "revise", Text: "Verify notes.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	turn, err := db.GetConversationTurn(ctx, sid, res.TurnID)
+	if err != nil || turn.Status != store.TurnCompleted || planning != 3 || execution != 3 || len(runner.calls) != 1 {
+		t.Fatalf("turn=%+v err=%v planning=%d execution=%d calls=%d", turn, err, planning, execution, len(runner.calls))
+	}
+	if !slices.ContainsFunc(turn.Messages, func(msg *store.Message) bool {
+		return msg.Role == store.RoleAssistant && msg.Text == "Accepted"
+	}) {
+		t.Fatalf("turn did not save the planner's final acceptance: %+v", turn.Messages)
+	}
+	u, err := eng.SessionUsage(ctx, sid)
+	total := store.TurnTokenUsage{InputUncachedTokens: 420, InputCachedTokens: 84, CacheCreationTokens: 12, OutputContentTokens: 32, OutputReasoningTokens: 18}
+	if err != nil || u.LastTurnUsage == nil || *u.LastTurnUsage != total || u.CumulativeTotalTokens != 566 ||
+		u.ContextUsedTokens == nil || *u.ContextUsedTokens != 45 || u.RequestCount != 6 || len(u.LastTurnRoleUsage) != 2 {
+		t.Fatalf("revised handoff usage: %+v, %v", u, err)
+	}
+	planner, executor := u.LastTurnRoleUsage[0], u.LastTurnRoleUsage[1]
+	wantPlanner := store.TurnTokenUsage{InputUncachedTokens: 60, InputCachedTokens: 12, CacheCreationTokens: 3, OutputContentTokens: 15, OutputReasoningTokens: 6}
+	wantExecutor := store.TurnTokenUsage{InputUncachedTokens: 360, InputCachedTokens: 72, CacheCreationTokens: 9, OutputContentTokens: 17, OutputReasoningTokens: 12}
+	if planner.Role != store.TurnUsagePlanner || planner.Provider != profile || planner.Model != model || planner.Tokens == nil || *planner.Tokens != wantPlanner ||
+		executor.Role != store.TurnUsageExecutor || executor.Provider != profile || executor.Model != model || executor.Tokens == nil || *executor.Tokens != wantExecutor {
+		t.Fatalf("same-model role usage: %+v", u.LastTurnRoleUsage)
+	}
+}
+
 func TestOrchestrationProjectTurn(t *testing.T) {
-	for _, action := range []string{"queue", "deny", "stop", "resume", "steer", "retry"} {
+	for _, action := range []string{"queue", "deny", "stop", "resume", "steer", "retry", "takeover"} {
 		t.Run(action, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
@@ -1220,21 +1348,32 @@ func TestOrchestrationProjectTurn(t *testing.T) {
 			answer := func(text string) (<-chan provider.Chunk, error) {
 				return compactChunks(provider.Chunk{Delta: text}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
 			}
+			const finishEdit = `{"scope":"project","path":"notes.txt","old_text":"intermediate","new_text":"done"}`
 			client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
 				if req.Model == "lead" {
 					planning = append(planning, req)
 					switch len(planning) {
 					case 1:
-						return call(exitPlanTool, "plan", `{"plan":"# Update notes twice\nOnly notes.txt. Verify the final contents."}`)
+						return call(handoffExecutionTool, "plan", `{"plan":"# Update notes twice\nOnly notes.txt. Verify the final contents."}`)
 					case 2:
 						if action == "retry" {
 							return nil, errors.New("lost review")
 						}
 						if action == "resume" {
-							return call(exitPlanTool, "remaining", `{"plan":"# Finish notes.txt\nFirst edit already applied. Replace intermediate with done, then read back."}`)
+							return call(handoffExecutionTool, "remaining", `{"plan":"# Finish notes.txt\nFirst edit already applied. Replace intermediate with done, then read back."}`)
 						}
 						if action == "steer" {
-							return call(exitPlanTool, "revision", `{"plan":"# Revised\nRead notes.txt without changing it."}`)
+							return call(handoffExecutionTool, "revision", `{"plan":"# Revised\nRead notes.txt without changing it."}`)
+						}
+						if action == "takeover" {
+							return call(tool.FilePatch, "finish", finishEdit)
+						}
+					case 3:
+						if action == "takeover" {
+							if hasToolDef(req.Tools, handoffExecutionTool) {
+								return nil, errors.New("planner could hand back a partial repair")
+							}
+							return call(tool.FileSlice, "check", `{"scope":"project","path":"notes.txt"}`)
 						}
 					}
 					return answer("reviewed")
@@ -1245,10 +1384,11 @@ func TestOrchestrationProjectTurn(t *testing.T) {
 						t.Error("patch was advertised as verification")
 					}
 				}
-				const finishEdit = `{"scope":"project","path":"notes.txt","old_text":"intermediate","new_text":"done"}`
 				switch {
 				case len(working) == 1:
 					return call(tool.FilePatch, "edit1", `{"scope":"project","path":"notes.txt","old_text":"user edits","new_text":"intermediate"}`)
+				case len(working) == 2 && action == "takeover":
+					return call(submitReviewTool, "partial", `{"status":"blocked","summary":"First edit applied","verification":[],"remaining":["finish notes.txt"]}`)
 				case len(working) == 2 && action != "steer":
 					return call(tool.FilePatch, "edit2", finishEdit)
 				case len(working) == 3 && action == "resume":
@@ -1261,10 +1401,10 @@ func TestOrchestrationProjectTurn(t *testing.T) {
 						if !found || !closed {
 							return nil, errors.New("missing readback verification id")
 						}
-						return answer(fmt.Sprintf(`{"status":"completed","summary":"read notes","verification":[%q]}`, id))
+						return call(submitReviewTool, "review", fmt.Sprintf(`{"status":"completed","summary":"read notes","verification":[%q],"remaining":[]}`, id))
 					}
 				}
-				return call(tool.FileRead, "verify", `{"scope":"project","path":"notes.txt"}`)
+				return call(tool.FileSlice, "verify", `{"scope":"project","path":"notes.txt"}`)
 			})
 			eng := New(db, hub, mapResolver{"api": client}, db, WithTools(tool.NewBuiltinRunner()), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
 			defer eng.Stop()
@@ -1353,6 +1493,16 @@ func TestOrchestrationProjectTurn(t *testing.T) {
 				return
 			}
 			before, wantRequests := "user edits", 4
+			if action == "takeover" {
+				wantRequests = 2
+				if len(planning) != 4 || !slices.ContainsFunc(planning[3].Messages, func(msg provider.Message) bool {
+					return slices.ContainsFunc(msg.Parts, func(p provider.Part) bool {
+						return p.Type == provider.PartToolResult && p.Name == tool.FileSlice && p.CallID == "check" && p.Ok && strings.Contains(p.Content, "done")
+					})
+				}) {
+					t.Fatal("planner did not verify the repair")
+				}
+			}
 			if action == "resume" {
 				checkFile("intermediate")
 				if turn.Status != store.TurnCancelled || len(turn.FileChanges) != 1 || len(eng.PendingApprovals(sid)) != 0 || len(planning) != 1 {
@@ -1403,11 +1553,17 @@ func TestOrchestrationProjectTurn(t *testing.T) {
 				if action == "deny" && len(working) != 1 {
 					t.Fatal("executor kept working after denial")
 				}
+				if action == "deny" && (hasToolDef(planning[1].Tools, handoffExecutionTool) || hasToolDef(planning[1].Tools, tool.FilePatch) || hasToolDef(planning[1].Tools, tool.CommandRun)) {
+					t.Fatal("planner can bypass the denied operation")
+				}
 				if err := eng.ApproveApproval(ctx, sid, first.ApprovalID, ApprovalScopeTurn, nil); !errors.Is(err, ErrApprovalNotFound) {
 					t.Fatalf("stale approval remained actionable: %v", err)
 				}
 				if action == "steer" && (len(working) != 3 || !strings.Contains(fmt.Sprint(working[1].Messages), "Only read it now.") || !strings.Contains(fmt.Sprint(working[1].Messages), "edit1")) {
 					t.Fatalf("lost steering or prior tool results: %+v", working)
+				}
+				if action == "steer" && (len(planning) != 3 || !hasToolDef(planning[2].Tools, handoffExecutionTool) || !hasToolDef(planning[2].Tools, tool.FilePatch)) {
+					t.Fatal("the new user request lost its revision or takeover option")
 				}
 				return
 			}
@@ -1462,10 +1618,10 @@ func TestOrchestrationProviderHandoff(t *testing.T) {
 		}
 		switch len(requests) {
 		case 1:
-			send(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"handoff","type":"function","function":{"name":"builtin_exit_plan_mode","arguments":"{\"plan\":\"## Start"}}]}}]}`,
+			send(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"handoff","type":"function","function":{"name":"builtin_handoff_execution","arguments":"{\"plan\":\"## Start"}}]}}]}`,
 				`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\nEnd marker 47\"}"}}]},"finish_reason":"tool_calls"}]}`, "[DONE]")
 		case 2:
-			send(`{"candidates":[{"content":{"parts":[{"thoughtSignature":"private-wire-signature","functionCall":{"name":"builtin_file_read","args":{"scope":"project","path":"notes.txt"}}}]},"finishReason":"STOP"}]}`)
+			send(`{"candidates":[{"content":{"parts":[{"thoughtSignature":"private-wire-signature","functionCall":{"name":"builtin_file_slice","args":{"scope":"project","path":"notes.txt"}}}]},"finishReason":"STOP"}]}`)
 		case 3:
 			_, after, ok := strings.Cut(string(body), "[verification ID: ")
 			id, _, closed := strings.Cut(after, "]")
@@ -1473,8 +1629,7 @@ func TestOrchestrationProviderHandoff(t *testing.T) {
 				t.Error("worker cannot identify verification evidence")
 				return
 			}
-			text, _ := json.Marshal(fmt.Sprintf(`{"status":"completed","summary":"wire-checked","verification":[%q]}`, id))
-			send(fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"text":%s}]},"finishReason":"STOP"}]}`, text))
+			send(fmt.Sprintf(`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"builtin_submit_review","args":{"status":"completed","summary":"wire-checked","verification":[%q],"remaining":[]}}}]},"finishReason":"STOP"}]}`, id))
 		case 4:
 			send(`{"choices":[{"delta":{"content":"accepted"},"finish_reason":"stop"}]}`, "[DONE]")
 		default:
@@ -1482,7 +1637,7 @@ func TestOrchestrationProviderHandoff(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode, InputSchema: json.RawMessage(`{"type":"object"}`)}}, result: tool.Result{Ok: true, Content: "private-wire-result"}}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode, InputSchema: json.RawMessage(`{"type":"object"}`)}}, result: tool.Result{Ok: true, Content: "private-wire-result"}}
 	eng := New(db, event.NewHub(), mapResolver{
 		"lead": openai.New(openai.Config{BaseURL: srv.URL, HTTPClient: srv.Client()}),
 		"work": google.New(google.Config{BaseURL: srv.URL, HTTPClient: srv.Client()}),
@@ -1525,22 +1680,98 @@ func TestOrchestrationRevisedPlanAfterBudgetError(t *testing.T) {
 	var requests []provider.Request
 	client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
 		requests = append(requests, req)
-		return compactChunks(provider.Chunk{Delta: `{"status":"blocked","summary":"need file path"}`}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+		return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{Name: submitReviewTool, ArgsDelta: `{"status":"blocked","summary":"need file path","verification":[],"remaining":["read notes"]}`}},
+			provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
 	})
 	eng := New(db, event.NewHub(), mapResolver{"work": client}, db)
 	defer eng.Stop()
 	flow := &orchestration{active: &activeTurn{}, model: &executionSnapshot{
 		Provider: "work", Model: "small", Protocol: "openai-compatible", Config: provider.ModelConfig{ContextWindow: 16000},
 	}}
+	ctx = context.WithValue(ctx, orchestrationKey{}, flow)
 	if _, err := eng.executePlan(ctx, flow, sid, tid, strings.Repeat("oversized plan ", 20000)); !errors.Is(err, ErrContextBudget) || len(requests) != 0 {
 		t.Fatalf("oversized plan: requests=%d error=%v", len(requests), err)
 	}
-	if _, err := eng.executePlan(ctx, flow, sid, tid, "short revision"); err != nil || len(requests) != 1 {
+	if got, err := eng.executePlan(ctx, flow, sid, tid, "short revision"); err != nil || len(requests) != 1 || got.Status != "blocked" || got.Summary != "need file path" {
 		t.Fatalf("revised plan: requests=%d error=%v", len(requests), err)
 	}
 	messages := fmt.Sprint(requests[0].Messages)
 	if !strings.Contains(messages, "Only edit notes.") || !strings.Contains(messages, "short revision") || strings.Contains(messages, "oversized plan") {
 		t.Fatal("executor should receive the user constraint and only the revised plan")
+	}
+}
+
+func TestOrchestrationReviewSubmission(t *testing.T) {
+	db := storetest.New(t)
+	const sid, tid = "review", "verify"
+	flow := &orchestration{active: &activeTurn{}, model: &executionSnapshot{Provider: "work", Model: "small", Protocol: "openai-compatible"}}
+	ctx := context.WithValue(context.Background(), orchestrationKey{}, flow)
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, ActiveMode: store.ModeCode}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c", UserText: "Check notes."}); err != nil {
+		t.Fatal(err)
+	}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode}, {Name: tool.FileWrite, Capability: store.ModeCode}}, result: tool.Result{Ok: true, Content: "notes"}}
+	var step int
+	client := compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
+		step++
+		done := provider.Chunk{Done: true, Finish: provider.FinishToolCalls}
+		if step == 1 {
+			return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{Name: tool.FileSlice, ArgsDelta: `{"scope":"project","path":"notes.txt"}`}}, done), nil
+		}
+		if len(runner.calls) != 1 || runner.calls[0].Name != tool.FileSlice {
+			return nil, fmt.Errorf("unexpected work: %+v, last result: %+v", runner.calls, req.Messages[len(req.Messages)-1])
+		}
+		receipt := fmt.Sprintf(`{"status":"completed","summary":"verified","verification":[%q],"remaining":[]}`, runner.calls[0].CallID)
+		switch step {
+		case 2:
+			return compactChunks(
+				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 0, Name: tool.FileWrite, ArgsDelta: `{"scope":"project","path":"notes.txt","content":"wrong"}`}},
+				provider.Chunk{Tool: &provider.ToolCallChunk{Index: 1, Name: submitReviewTool, ArgsDelta: receipt}}, done), nil
+		case 3:
+			var rejected []string
+			for _, msg := range req.Messages {
+				for _, part := range msg.Parts {
+					if part.Type == provider.PartToolResult && !part.Ok {
+						rejected = append(rejected, part.Name)
+					}
+				}
+			}
+			if !slices.Equal(rejected, []string{tool.FileWrite, submitReviewTool}) {
+				return nil, fmt.Errorf("mixed submission must reject every call, rejected %v", rejected)
+			}
+			return compactChunks(provider.Chunk{Delta: receipt}, provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+		case 4:
+			// Same executor history, but the previous plan's read is not fresh evidence.
+			return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{Name: submitReviewTool, ArgsDelta: receipt}}, done), nil
+		default:
+			return nil, errors.New("unexpected follow-up after submission")
+		}
+	})
+	eng := New(db, event.NewHub(), mapResolver{"work": client}, db, WithTools(runner), WithAttachmentHome(t.TempDir()))
+	defer eng.Stop()
+	run := func(plan string) executionReport {
+		t.Helper()
+		result := eng.handoffPlan(ctx, flow, tool.Call{SessionID: sid, TurnID: tid, Args: mustJSON(map[string]string{"plan": plan})})
+		var report executionReport
+		if result.Ok || json.Unmarshal([]byte(result.Content), &report) != nil {
+			t.Fatalf("expected an unsuccessful review: %+v", result)
+		}
+		return report
+	}
+	first := run("Inspect notes.")
+	if first.Status != "failed" || first.Summary != errMissingReview.Error() || len(first.Tools) != 2 || !first.Tools[0].OK || first.Tools[1].OK {
+		t.Fatalf("text must not submit a receipt or erase recorded operations: %+v", first)
+	}
+	if _, err := flow.acceptPlan(tool.Call{Args: json.RawMessage(`{"plan":"Inspect notes."}`)}); err == nil {
+		t.Fatal("duplicate plan accepted")
+	}
+	if revision := run("Check the final state again."); revision.Status != "blocked" || len(revision.Tools) != 0 || step != 4 {
+		t.Fatalf("stale evidence on revision: %+v, step=%d", revision, step)
+	}
+	if _, err := flow.acceptPlan(tool.Call{Args: json.RawMessage(`{"plan":"A third distinct plan"}`)}); err == nil {
+		t.Fatal("planner could request a second revision")
 	}
 }
 
@@ -1552,10 +1783,11 @@ func TestOrchestrationExecutorCompaction(t *testing.T) {
 	if err := db.CreateSession(ctx, &store.Session{ID: sid, ActiveMode: store.ModeCode}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c", UserText: user}); err != nil {
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c", UserText: user,
+		Provider: "lead", Model: "planner"}); err != nil {
 		t.Fatal(err)
 	}
-	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode}}}
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode}}}
 	const marker = "first check retained"
 	old := "first result " + strings.Repeat("a", 26000)
 	recent := "second result " + strings.Repeat("b", 26000)
@@ -1571,20 +1803,28 @@ func TestOrchestrationExecutorCompaction(t *testing.T) {
 		if len(work) <= 3 {
 			id := fmt.Sprintf("verify%d", len(work))
 			runner.result = tool.Result{Ok: true, Content: []string{old, recent, "final result"}[len(work)-1]}
-			return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{CallID: id, Name: tool.FileRead, ArgsDelta: `{"scope":"project","path":"notes.txt"}`}},
+			return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{CallID: id, Name: tool.FileSlice, ArgsDelta: `{"scope":"project","path":"notes.txt"}`}},
 				provider.Chunk{Done: true, Finish: provider.FinishToolCalls, Continuation: &provider.Continuation{Kind: "signed-" + id, Data: json.RawMessage(`{}`)}}), nil
 		}
-		receipt := fmt.Sprintf(`{"status":"completed","summary":"done","verification":[%q]}`, runner.calls[0].CallID)
-		return compactChunks(provider.Chunk{Delta: receipt}, provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 50}},
-			provider.Chunk{Done: true, Finish: provider.FinishStop}), nil
+		receipt := fmt.Sprintf(`{"status":"completed","summary":"done","verification":[%q],"remaining":[]}`, runner.calls[0].CallID)
+		return compactChunks(provider.Chunk{Tool: &provider.ToolCallChunk{Name: submitReviewTool, ArgsDelta: receipt}}, provider.Chunk{Usage: &provider.UsageInfo{InputUncachedTokens: 50}},
+			provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
 	})
 	eng := New(db, event.NewHub(), mapResolver{"worker": client}, db, WithTools(runner), WithAttachmentHome(t.TempDir()))
 	defer eng.Stop()
-	eng.recordUsage(ctx, sid, tid, "lead", "planner", 18, provider.UsageInfo{InputUncachedTokens: 16}, 1)
 	flow := &orchestration{active: &activeTurn{}, model: &executionSnapshot{
 		Provider: "worker", Model: "executor", Protocol: "openai-compatible", Config: provider.ModelConfig{ContextWindow: 24000},
 	}}
 	ctx = context.WithValue(ctx, orchestrationKey{}, flow)
+	eng.recordUsage(ctx, sid, tid, "lead", "planner", 18, provider.UsageInfo{InputUncachedTokens: 16}, 1)
+	lead := &resolvedModel{providerName: "lead", model: "planner", protocol: "openai-compatible"}
+	leadSummary := compactClientFunc(func(context.Context, provider.Request) (<-chan provider.Chunk, error) {
+		return compactChunks(provider.Chunk{Delta: "planner summary", Done: true, Finish: provider.FinishStop,
+			Usage: &provider.UsageInfo{InputUncachedTokens: 6, InputCachedTokens: 2, OutputContentTokens: 1}}), nil
+	})
+	if _, err := eng.generateCompactSummary(ctx, sid, tid, lead, leadSummary, provider.Request{Model: "planner", System: compactSystemPrompt}); err != nil {
+		t.Fatal(err)
+	}
 	result := eng.runAcceptedPlan(ctx, flow, tool.Call{SessionID: sid, TurnID: tid}, plan)
 	if !result.Ok || len(work) != 4 || len(summaries) != 1 {
 		t.Fatalf("work=%d summaries=%d receipt=%.240s", len(work), len(summaries), result.Content)
@@ -1622,9 +1862,17 @@ func TestOrchestrationExecutorCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	usage, err := db.SessionUsage(ctx, sid)
-	if err != nil || usage.LastTurnUsage == nil || usage.LastTurnUsage.InputCachedTokens != 20 || usage.CumulativeTotalTokens() != 170 ||
-		usage.LastProvider != "lead" || usage.LastInputTokens() != 16 {
+	want := store.TurnTokenUsage{InputUncachedTokens: 152, InputCachedTokens: 22, OutputContentTokens: 5}
+	if err != nil || usage.LastTurnUsage == nil || *usage.LastTurnUsage != want || usage.CumulativeTotalTokens() != 179 ||
+		usage.LastProvider != "lead" || usage.LastInputTokens() != 16 || usage.RequestCount != 7 || len(usage.LastTurnRoleUsage) != 2 {
 		t.Fatalf("summary must be charged once without replacing the planner context: %+v %v", usage, err)
+	}
+	planner, executor := usage.LastTurnRoleUsage[0], usage.LastTurnRoleUsage[1]
+	if planner.Role != store.TurnUsagePlanner || planner.Tokens == nil ||
+		*planner.Tokens != (store.TurnTokenUsage{InputUncachedTokens: 22, InputCachedTokens: 2, OutputContentTokens: 1}) ||
+		executor.Role != store.TurnUsageExecutor || executor.Tokens == nil ||
+		*executor.Tokens != (store.TurnTokenUsage{InputUncachedTokens: 130, InputCachedTokens: 20, OutputContentTokens: 4}) {
+		t.Fatalf("compaction attribution: %+v", usage.LastTurnRoleUsage)
 	}
 }
 
@@ -1644,7 +1892,7 @@ func TestOrchestrationExecutorBudget(t *testing.T) {
 	history := executionHistory{
 		executionText(executionUser, provider.RoleUser, "original constraint"),
 		executionText(executionPlan, provider.RoleUser, strings.Repeat("old plan ", 1000)),
-		executionText(executionReceipt, provider.RoleAssistant, "blocked by missing path"),
+		executionText(executionBatch, provider.RoleAssistant, "blocked by missing path"),
 		executionText(executionUser, provider.RoleUser, "new guidance"),
 		executionText(executionPlan, provider.RoleUser, "current plan"),
 	}
@@ -1695,14 +1943,14 @@ func TestOrchestrationExecutorBudget(t *testing.T) {
 func TestOrchestrationVerification(t *testing.T) {
 	const receipt = `{"status":"completed","summary":"read back both files","verification":["read"]}`
 	const fenced = "```json\n" + receipt + "\n```"
-	evidence := []executionEvidence{{Name: tool.FileRead, CallID: "read", OK: true}}
+	evidence := []executionEvidence{{Name: tool.FileSlice, CallID: "read", OK: true}}
 	for _, tc := range []struct {
 		raw, want string
 	}{
 		{receipt, "completed"},
-		{fenced, "completed"},
-		{"Patched and read back both files.\n\n" + fenced, "completed"},
-		{"Done.\n" + strings.Replace(fenced, `"read"`, `"missing"`, 1), "blocked"},
+		{fenced, "failed"},
+		{"Patched and read back both files.\n\n" + fenced, "failed"},
+		{strings.Replace(receipt, `"read"`, `"missing"`, 1), "blocked"},
 		{fenced + "\nVerification failed.", "failed"},
 		{fenced + "\n" + fenced, "failed"},
 		{"Example: " + receipt, "failed"},
@@ -1715,9 +1963,11 @@ func TestOrchestrationVerification(t *testing.T) {
 		{`{"status":"completed","summary":[],"verification":["read"]}`, "failed"},
 		{`{"status":"unexpected","summary":"checked"}`, "failed"},
 	} {
-		got := parseExecutionReport(tc.raw, evidence)
-		if got.Status != tc.want {
-			t.Errorf("report %q: status %s, want %s", tc.raw, got.Status, tc.want)
+		got := executionReport{Tools: evidence}
+		ack := got.submitReview(json.RawMessage(tc.raw))
+		var submitted executionReport
+		if got.Status != tc.want || ack.Ok != (tc.want == "completed") || json.Unmarshal([]byte(ack.Content), &submitted) != nil || submitted.Status != got.Status || len(submitted.Tools) != 0 {
+			t.Errorf("report %q: status %s, ack %+v, want %s", tc.raw, got.Status, ack, tc.want)
 		}
 		if tc.want == "failed" && (!strings.Contains(got.Summary, "Invalid execution receipt") || strings.Contains(got.Summary, tc.raw) || len(got.Tools) != 1) {
 			t.Errorf("format error must identify the problem and keep actual evidence without nesting the receipt: %+v", got)
@@ -1727,24 +1977,41 @@ func TestOrchestrationVerification(t *testing.T) {
 	t.Run("normalize executor lists and verify only recorded results", func(t *testing.T) {
 		const raw = `{"status":"completed","summary":["Updated search.","Added tests."],
 			"verification":[{"id":"test","command":"claimed command","result":"11 passed"},{"id":"types","result":"passed"}],
-			"remaining":["Manual review"],"tools":[{"name":"builtin_file_read","callID":"test","ok":true}]}`
+			"remaining":["Manual review"],"tools":[{"name":"builtin_file_slice","callID":"test","ok":true}]}`
 		tools := []executionEvidence{
 			toolEvidence(store.ContentPart{Name: tool.CommandSession, CallID: "test", Ok: true,
 				Content: `{"command":"node --test","exitCode":0,"verificationStatus":"passed"}`}),
 			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "types", Ok: true,
 				Content: `{"command":"npm run typecheck","exitCode":0}`}),
 		}
-		result := executionResult(context.Background(), parseExecutionReport(raw, tools), nil)
+		result := executionResult(context.Background(), parseExecutionReport(json.RawMessage(raw), tools), nil)
 		var got executionReport
 		if !result.Ok || json.Unmarshal([]byte(result.Content), &got) != nil || got.Status != "completed" ||
 			got.Summary != "Updated search.\nAdded tests." || !slices.Equal(got.Verification, []string{"test", "types"}) ||
-			string(got.Remaining) != `["Manual review"]` || len(got.Tools) != 2 || got.Tools[0].Command != "node --test" ||
+			!slices.Equal(got.Remaining, []string{"Manual review"}) || len(got.Tools) != 2 || got.Tools[0].Command != "node --test" ||
 			strings.Contains(result.Content, "claimed command") || strings.Contains(result.Content, "11 passed") {
 			t.Fatalf("normalized receipt: %s", result.Content)
 		}
 		tools[0].VerificationStatus = "failed"
-		if got := parseExecutionReport(raw, tools); got.Status != "blocked" {
+		if got := parseExecutionReport(json.RawMessage(raw), tools); got.Status != "blocked" {
 			t.Fatalf("claimed result overrode failed tool: %+v", got)
+		}
+	})
+
+	t.Run("a passing rerun clears only the failed check in its directory", func(t *testing.T) {
+		tools := []executionEvidence{
+			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "a", Ok: true,
+				Content: `{"cwd":"/a","command":"go test ./...","exitCode":1,"verificationStatus":"failed"}`}),
+			toolEvidence(store.ContentPart{Name: tool.CommandSession, CallID: "b", Ok: true,
+				Content: `{"cwd":"/b","command":"go test ./...","exitCode":0,"verificationStatus":"passed"}`}),
+		}
+		if got := parseExecutionReport(json.RawMessage(`{"status":"completed","summary":"checks","verification":["b"]}`), tools); got.Status != "blocked" {
+			t.Fatalf("a pass in /b cleared the failure in /a: %+v", got)
+		}
+		tools = append(tools, toolEvidence(store.ContentPart{Name: tool.CommandSession, CallID: "rerun", Ok: true,
+			Content: `{"cwd":"/a","command":"go test ./...","exitCode":0,"verificationStatus":"passed"}`}))
+		if got := parseExecutionReport(json.RawMessage(`{"status":"completed","summary":"checks","verification":["b","rerun"]}`), tools); got.Status != "completed" {
+			t.Fatalf("a passing rerun in /a left the check blocked: %+v", got)
 		}
 	})
 
@@ -1752,7 +2019,7 @@ func TestOrchestrationVerification(t *testing.T) {
 		root := t.TempDir()
 		file := filepath.Join(root, "app.go")
 		read := func(id string) executionEvidence {
-			return toolEvidence(store.ContentPart{Name: tool.FileRead, CallID: id, Ok: true,
+			return toolEvidence(store.ContentPart{Name: tool.FileSlice, CallID: id, Ok: true,
 				Content: fmt.Sprintf(`{"path":%q,"content":"private source text"}`, file)})
 		}
 		patch := func(id, path string) executionEvidence {
@@ -1765,13 +2032,13 @@ func TestOrchestrationVerification(t *testing.T) {
 			patch("edit", "app.go"),
 			read("read"),
 			patch("docs", "README.md"),
-			{Name: tool.FileRead, CallID: "missing", OK: false},
+			{Name: tool.FileSlice, CallID: "missing", OK: false},
 			toolEvidence(store.ContentPart{Name: tool.FileSlice, CallID: "slice", Ok: true,
 				Content: fmt.Sprintf(`{"path":%q,"truncated":true,"content":"private excerpt"}`, filepath.Join(root, "README.md"))}),
 		}
 		run := func(ids string) tool.Result {
 			raw := strings.Replace(receipt, `"read"`, ids, 1)
-			return executionResult(context.Background(), parseExecutionReport(raw, tools), nil)
+			return executionResult(context.Background(), parseExecutionReport(json.RawMessage(raw), tools), nil)
 		}
 		result := run(`"read","slice"`)
 		var review executionReport
@@ -1828,7 +2095,7 @@ func TestOrchestrationVerification(t *testing.T) {
 				t.Errorf("wrong freshness after %s: %+v", change.Name, change)
 			}
 		}
-		tools = []executionEvidence{read("source"), move(tool.FileCopy, file, other), {Name: tool.FileRead, CallID: "dest", Path: other, OK: true}}
+		tools = []executionEvidence{read("source"), move(tool.FileCopy, file, other), {Name: tool.FileSlice, CallID: "dest", Path: other, OK: true}}
 		if run(`"source"`).Ok || !run(`"source","dest"`).Ok {
 			t.Fatal("copying from a file invalidated an unchanged source")
 		}
@@ -2458,7 +2725,7 @@ func TestProjectAndCodeToolsAreCodeCore(t *testing.T) {
 	}
 	for _, name := range []string{
 		tool.CommandRun, tool.CommandSession,
-		tool.FileList, tool.FileRead, tool.AttachmentExport, tool.FileStat,
+		tool.FileList, tool.AttachmentExport, tool.FileStat,
 		tool.FileSearch, tool.FileSlice, tool.FileWrite, tool.FilePatch,
 		tool.FileDelete, tool.FileMove, tool.FileCopy,
 		tool.GitStatus, tool.GitDiff, tool.GitLog,
@@ -3101,7 +3368,7 @@ func TestSubmitBlocksToolOutsideCurrentMode(t *testing.T) {
 	if len(client.requests) != 2 {
 		t.Fatalf("want 2 provider calls, got %d", len(client.requests))
 	}
-	if !hasToolDef(client.requests[0].Tools, tool.TimeGetCurrent) || hasToolDef(client.requests[0].Tools, tool.WebSearch) || hasToolDef(client.requests[0].Tools, tool.RESTRequest) || hasToolDef(client.requests[0].Tools, tool.FileRead) {
+	if !hasToolDef(client.requests[0].Tools, tool.TimeGetCurrent) || hasToolDef(client.requests[0].Tools, tool.WebSearch) || hasToolDef(client.requests[0].Tools, tool.RESTRequest) || hasToolDef(client.requests[0].Tools, tool.FileSlice) {
 		t.Fatalf("chat request should expose chat tools only: %+v", client.requests[0].Tools)
 	}
 	if len(runner.calls) != 0 {
@@ -3115,7 +3382,7 @@ func TestSubmitBlocksToolOutsideCurrentMode(t *testing.T) {
 		t.Fatalf("unexpected messages: %+v", msgs)
 	}
 	parts := msgs[2].Parts
-	if len(parts) != 1 || parts[0].Type != store.ContentPartToolResult || parts[0].Name != tool.FileRead || parts[0].Ok {
+	if len(parts) != 1 || parts[0].Type != store.ContentPartToolResult || parts[0].Name != tool.FileSlice || parts[0].Ok {
 		t.Fatalf("blocked tool result wrong: %+v", parts)
 	}
 	if !strings.Contains(parts[0].Content, "capability_required") {
@@ -3644,10 +3911,10 @@ func TestCapabilityApprovalUpgradesTurnTools(t *testing.T) {
 	if len(client.requests) != 2 {
 		t.Fatalf("want 2 provider calls, got %d", len(client.requests))
 	}
-	if !hasToolDef(client.requests[0].Tools, tool.RequestCapability) || !hasToolDef(client.requests[0].Tools, tool.TimeGetCurrent) || hasToolDef(client.requests[0].Tools, tool.WebSearch) || hasToolDef(client.requests[0].Tools, tool.WebFetch) || hasToolDef(client.requests[0].Tools, tool.RESTRequest) || hasToolDef(client.requests[0].Tools, tool.FileRead) {
+	if !hasToolDef(client.requests[0].Tools, tool.RequestCapability) || !hasToolDef(client.requests[0].Tools, tool.TimeGetCurrent) || hasToolDef(client.requests[0].Tools, tool.WebSearch) || hasToolDef(client.requests[0].Tools, tool.WebFetch) || hasToolDef(client.requests[0].Tools, tool.RESTRequest) || hasToolDef(client.requests[0].Tools, tool.FileSlice) {
 		t.Fatalf("chat tools wrong: %+v", client.requests[0].Tools)
 	}
-	if !hasToolDef(client.requests[1].Tools, tool.RequestCapability) || !hasToolDef(client.requests[1].Tools, tool.PluginLoad) || hasToolDef(client.requests[1].Tools, tool.WebSearch) || hasToolDef(client.requests[1].Tools, tool.WebFetch) || !hasToolDef(client.requests[1].Tools, tool.FileRead) || hasToolDef(client.requests[1].Tools, tool.RESTRequest) || hasToolDef(client.requests[1].Tools, tool.GraphQLRequest) {
+	if !hasToolDef(client.requests[1].Tools, tool.RequestCapability) || !hasToolDef(client.requests[1].Tools, tool.PluginLoad) || hasToolDef(client.requests[1].Tools, tool.WebSearch) || hasToolDef(client.requests[1].Tools, tool.WebFetch) || !hasToolDef(client.requests[1].Tools, tool.FileSlice) || hasToolDef(client.requests[1].Tools, tool.RESTRequest) || hasToolDef(client.requests[1].Tools, tool.GraphQLRequest) {
 		t.Fatalf("code tools wrong: %+v", client.requests[1].Tools)
 	}
 	turn, err := ms.GetConversationTurn(ctx, sid, res.TurnID)
@@ -3722,7 +3989,7 @@ func TestProjectApprovalSessionScopeDoesNotPersistProject(t *testing.T) {
 	if err != nil || len(dirs) != 1 || dirs[0] != resolvedDir {
 		t.Fatalf("session lease not applied: %+v %v", dirs, err)
 	}
-	if len(client.requests) != 2 || !hasToolDef(client.requests[1].Tools, tool.FileRead) || !hasToolDef(client.requests[1].Tools, tool.CommandRun) || !hasToolDef(client.requests[1].Tools, tool.FileList) {
+	if len(client.requests) != 2 || !hasToolDef(client.requests[1].Tools, tool.FileSlice) || !hasToolDef(client.requests[1].Tools, tool.CommandRun) || !hasToolDef(client.requests[1].Tools, tool.FileList) {
 		t.Fatalf("default project tools wrong after approval: %+v", client.requests)
 	}
 }
@@ -4199,7 +4466,7 @@ func TestLongRunningCommandToolsUseOwnTimeout(t *testing.T) {
 		})
 	}
 
-	ctx, cancel, timed := toolContext(context.Background(), tool.FileRead)
+	ctx, cancel, timed := toolContext(context.Background(), tool.FileSlice)
 	defer cancel()
 	if !timed {
 		t.Fatal("ordinary tools should keep the generic tool timeout")
@@ -5713,7 +5980,7 @@ func (c *unauthorizedFileClient) Stream(_ context.Context, req provider.Request)
 		out <- provider.Chunk{Tool: &provider.ToolCallChunk{
 			Index:     0,
 			CallID:    "call_file",
-			Name:      tool.FileRead,
+			Name:      tool.FileSlice,
 			ArgsDelta: `{"scope":"project","path":"/tmp/demo.txt"}`,
 		}}
 		out <- provider.Chunk{Done: true, Finish: provider.FinishToolCalls}

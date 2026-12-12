@@ -605,7 +605,7 @@ func TestCodexLocalHostTurnAllowsCurrentSystemSkillsReadOnly(t *testing.T) {
 	}
 
 	otherArgs, _ := json.Marshal(map[string]any{"scope": "project", "path": otherSkillFile})
-	otherReply, err := eng.CallLocalHost(ctx, turn, tool.FileRead, otherArgs)
+	otherReply, err := eng.CallLocalHost(ctx, turn, tool.FileSlice, otherArgs)
 	if err != nil || otherReply.Result.Ok || !strings.Contains(otherReply.Result.Content, "path_not_authorized") {
 		t.Fatalf("other Codex account system skill must be denied: err=%v result=%+v", err, otherReply.Result)
 	}
@@ -623,7 +623,7 @@ func TestCodexLocalHostTurnAllowsCurrentSystemSkillsReadOnly(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		cmdArgs, _ := json.Marshal(map[string]any{"scope": "project", "command": "cat " + skillFile})
 		cmdReply, err := eng.CallLocalHost(ctx, turn, tool.CommandRun, cmdArgs)
-		if err != nil || cmdReply.Result.Ok || !strings.Contains(cmdReply.Result.Content, tool.FileRead) || strings.Contains(cmdReply.Result.Content, `"projectDirs"`) {
+		if err != nil || cmdReply.Result.Ok || !strings.Contains(cmdReply.Result.Content, tool.FileSlice) || strings.Contains(cmdReply.Result.Content, `"projectDirs"`) {
 			t.Fatalf("shell read of system skill should redirect to file tools without prompting: err=%v result=%+v", err, cmdReply.Result)
 		}
 	}
@@ -637,7 +637,7 @@ func TestCodexLocalHostTurnAllowsCurrentSystemSkillsReadOnly(t *testing.T) {
 		parts:     &turnPartAccumulator{},
 	}
 	plainArgs, _ := json.Marshal(map[string]any{"scope": "project", "path": skillFile})
-	plainReply, err := eng.CallLocalHost(ctx, nonCodexTurn, tool.FileRead, plainArgs)
+	plainReply, err := eng.CallLocalHost(ctx, nonCodexTurn, tool.FileSlice, plainArgs)
 	if err != nil || plainReply.Result.Ok || !strings.Contains(plainReply.Result.Content, "path_not_authorized") {
 		t.Fatalf("non-Codex turn must not read Codex system skills: err=%v result=%+v", err, plainReply.Result)
 	}

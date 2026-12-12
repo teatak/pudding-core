@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/store"
 )
@@ -20,6 +21,10 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 	if outcome, ok := e.localHostPermission(sid, tid, hostSecret, permission); ok {
 		e.recordAutoApproval(sid, "agy", ApprovalKindAgentPermission, "owned_mcp_gateway")
 		return outcome
+	}
+	if currentOrchestration(ctx) != nil {
+		// Orchestration only permits the verified Pudding gateway.
+		return acp.Outcome{Outcome: "cancelled"}
 	}
 	return e.requestAgentPermission(ctx, sid, tid, "Antigravity", "acp:"+permission.ToolCall.ToolCallID, permission)
 }
@@ -62,10 +67,10 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	host := e.localHosts[secret]
-	if host == nil || host.sessionID != sid || host.turn == nil || host.turn.TurnID != tid || host.turn.Context.Err() != nil {
+	if host == nil || !host.antigravity || !host.initialized || host.sessionID != sid || host.turn == nil || host.turn.TurnID != tid || host.turn.Context.Err() != nil {
 		return acp.Outcome{}, false
 	}
-	if !isLocalHostGatewayCall(host.name, permission.ToolCall) {
+	if !isLocalHostGatewayCall(permission.ToolCall) {
 		return acp.Outcome{}, false
 	}
 	for _, option := range permission.Options {
@@ -76,11 +81,9 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 	return acp.Outcome{}, false
 }
 
-func isLocalHostGatewayCall(hostName string, call acp.Update) bool {
-	if hostName == "" {
-		return false
-	}
-	if call.Name == "mcp_"+hostName+"_discover_tools" || call.Name == "mcp_"+hostName+"_run_tool" {
+func isLocalHostGatewayCall(call acp.Update) bool {
+	const prefix = "mcp_" + agenthost.Name + "_"
+	if call.Name == prefix+agenthost.DiscoverTools || call.Name == prefix+agenthost.RunTool {
 		return true
 	}
 	if call.Name != "call_mcp_tool" {
@@ -94,7 +97,7 @@ func isLocalHostGatewayCall(hostName string, call acp.Update) bool {
 	if json.Unmarshal(fields["ServerName"], &serverName) != nil || json.Unmarshal(fields["ToolName"], &toolName) != nil {
 		return false
 	}
-	return serverName == hostName && (toolName == "discover_tools" || toolName == "run_tool")
+	return agenthost.IsGateway(serverName, toolName)
 }
 
 // Manual approvals return exactly an offered option. Persistent ACP choices

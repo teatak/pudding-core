@@ -57,7 +57,7 @@ func (r *BuiltinRunner) resolveWidgetFilePath(call Call, rawPath string, require
 		return resolvedFilePath{}, errors.New("widget writes require builtin_file_patch")
 	}
 	switch call.Name {
-	case FileList, FileRead, FileStat, FileSearch, FileSlice:
+	case FileList, FileStat, FileSearch, FileSlice:
 	default:
 		return resolvedFilePath{}, errors.New("this tool cannot access widget files")
 	}

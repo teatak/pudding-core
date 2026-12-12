@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
 	"io"
 	"io/fs"
 	"mime"
@@ -35,11 +36,8 @@ const (
 	managedScopeProject = "project"
 	managedScopeWidget  = "widget"
 
-	defaultFileReadMaxChars         = 20000
-	maxFileReadChars                = 100000
-	maxFileReadWholeBytes           = 128 * 1024
 	defaultFileListMax              = 200
-	defaultFileSliceLines           = 100
+	defaultFileSliceLines           = 200
 	maxFileSliceLines               = 500
 	maxFileSliceSkip                = 5000
 	maxFileSlicePayload             = 64 * 1024
@@ -429,15 +427,16 @@ func visibleSearchSkippedFiles(scope string, resolved resolvedFilePath, raw map[
 func (r *BuiltinRunner) fileSlice(call Call) Result {
 	out := Result{CallID: call.CallID, Name: call.Name}
 	var args struct {
-		WidgetID string `json:"widget_id,omitempty"`
-		Scope    string `json:"scope"`
-		Path     string `json:"path"`
-		Origin   string `json:"origin"`
-		Start    int    `json:"start"`
-		End      int    `json:"end"`
-		Lines    int    `json:"lines"`
-		Skip     int    `json:"skip"`
-		Order    string `json:"order"`
+		WidgetID    string `json:"widget_id,omitempty"`
+		Scope       string `json:"scope"`
+		Path        string `json:"path"`
+		Origin      string `json:"origin"`
+		Start       int    `json:"start"`
+		End         int    `json:"end"`
+		Lines       int    `json:"lines"`
+		Skip        int    `json:"skip"`
+		Order       string `json:"order"`
+		IncludeHash bool   `json:"include_hash"`
 	}
 	if err := decodeToolArgumentObject(call.Args, &args); err != nil {
 		return toolArgumentFailure(out, err)
@@ -472,7 +471,19 @@ func (r *BuiltinRunner) fileSlice(call Call) Result {
 		lines = maxFileSliceLines
 		truncated = true
 	}
+	file, err := os.Open(resolved.target)
+	if err != nil {
+		return fileIOError(out, "read_failed", resolved.target, err)
+	}
+	defer file.Close()
+	var source io.Reader = file
+	var digest hash.Hash
+	if args.IncludeHash {
+		digest = sha256.New()
+		source = io.TeeReader(file, digest)
+	}
 	var records []fileLineRecord
+	var moreAfter bool
 	switch origin {
 	case "start":
 		start := args.Start
@@ -490,7 +501,8 @@ func (r *BuiltinRunner) fileSlice(call Call) Result {
 			end = start + maxFileSliceLines - 1
 			truncated = true
 		}
-		records, err = readLineRange(resolved.target, start, end)
+		lines = end - start + 1
+		records, moreAfter, err = scanLineRange(source, start, end)
 	case "end":
 		if args.Skip < 0 {
 			return toolJSONError(out, "invalid_skip", "skip must be greater than or equal to 0")
@@ -498,7 +510,8 @@ func (r *BuiltinRunner) fileSlice(call Call) Result {
 		if args.Skip > maxFileSliceSkip {
 			return toolJSONError(out, "skip_too_large", "skip exceeds the maximum")
 		}
-		records, err = readLineRangeFromEnd(resolved.target, lines, args.Skip)
+		records, err = readLineRangeFromEnd(source, lines, args.Skip)
+		moreAfter = args.Skip > 0 && len(records) > 0
 	default:
 		return toolJSONError(out, "invalid_origin", "origin must be start or end")
 	}
@@ -513,14 +526,16 @@ func (r *BuiltinRunner) fileSlice(call Call) Result {
 		return toolJSONError(out, "invalid_order", "order must be natural or reverse")
 	}
 	content, numbered, renderedLines := renderLineSlice(records, maxFileSlicePayload)
+	if !isToolText([]byte(content)) {
+		return toolJSONError(out, "binary_file", "requested lines must be UTF-8 text without NUL bytes")
+	}
 	truncated = truncated || renderedLines < len(records)
 	start, end := 0, 0
 	if renderedLines > 0 {
 		first, last := records[0].number, records[renderedLines-1].number
 		start, end = min(first, last), max(first, last)
 	}
-	out.Ok = true
-	out.Content = jsonString(resolved.payload(map[string]any{
+	payload := resolved.payload(map[string]any{
 		"ok":              true,
 		"scope":           args.Scope,
 		"origin":          origin,
@@ -531,85 +546,36 @@ func (r *BuiltinRunner) fileSlice(call Call) Result {
 		"content":         content,
 		"numberedContent": numbered,
 		"truncated":       truncated,
-	}))
-	out.SummaryKind = SummaryReadChars
-	out.SummaryCount = utf8.RuneCountInString(content)
-	return out
-}
-
-func (r *BuiltinRunner) fileRead(call Call) Result {
-	out := Result{CallID: call.CallID, Name: call.Name}
-	var args struct {
-		WidgetID string `json:"widget_id,omitempty"`
-		Scope    string `json:"scope"`
-		Path     string `json:"path"`
-		MaxChars int    `json:"max_chars"`
+	})
+	// A complete requested range may still have more lines in the file.
+	hasMore := moreAfter || renderedLines < len(records)
+	if order == "reverse" {
+		hasMore = start > 1 || renderedLines < len(records)
 	}
-	if err := decodeToolArgumentObject(call.Args, &args); err != nil {
-		return toolArgumentFailure(out, err)
-	}
-	args.Scope = strings.TrimSpace(args.Scope)
-	resolved, err := r.resolveReadableFilePath(call, args.Scope, args.Path, false, false, false)
-	if err != nil {
-		return filePathError(out, args.Scope, err)
-	}
-	if isBinary, mt, err := probeBinaryFile(resolved.target); err != nil {
-		return fileIOError(out, "read_failed", resolved.target, err)
-	} else if isBinary {
-		if isMediaMIME(mt) {
-			return mediaRequiredForTextTool(out, mt)
+	payload["hasMore"] = hasMore
+	if hasMore {
+		switch {
+		case renderedLines == 0:
+			payload["hint"] = "The first requested line exceeds the slice byte limit. Use builtin_file_search for an excerpt."
+		case order == "reverse":
+			payload["nextStart"] = max(1, start-lines)
+			payload["nextEnd"] = start - 1
+		default:
+			payload["nextStart"] = end + 1
 		}
-		return toolJSONError(out, "binary_file", "file is not UTF-8 text; mime="+mt)
 	}
-	if info, err := os.Stat(resolved.target); err == nil && info.Mode().IsRegular() && info.Size() > maxFileReadWholeBytes {
-		out.Ok = false
-		out.Content = jsonString(resolved.payload(map[string]any{
-			"ok":     false,
-			"scope":  args.Scope,
-			"reason": "file_too_large",
-			"size":   info.Size(),
-			"limit":  maxFileReadWholeBytes,
-			"hint":   "Use builtin_file_slice for a line range or builtin_file_search to locate text before reading a focused slice.",
-		}))
-		out.SummaryKind = SummaryReturnedFields
-		out.SummaryCount = 7
-		return out
-	}
-	data, err := os.ReadFile(resolved.target)
-	if err != nil {
-		return fileIOError(out, "read_failed", resolved.target, err)
-	}
-	if !isToolText(data) {
-		mt := sniffBytesMIME(resolved.target, data)
-		if isMediaMIME(mt) {
-			return mediaRequiredForTextTool(out, mt)
+	if digest != nil {
+		// The scanner's read-ahead is already hashed. Drain only the unread bytes
+		// of the same open file, preserving original line endings.
+		if _, err := io.Copy(digest, file); err != nil {
+			return fileIOError(out, "read_failed", resolved.target, err)
 		}
-		return toolJSONError(out, "binary_file", "file is not UTF-8 text; mime="+mt)
-	}
-	maxChars := args.MaxChars
-	if maxChars <= 0 {
-		maxChars = defaultFileReadMaxChars
-	}
-	if maxChars > maxFileReadChars {
-		maxChars = maxFileReadChars
-	}
-	content := string(data)
-	truncated := false
-	if len([]rune(content)) > maxChars {
-		content = string([]rune(content)[:maxChars])
-		truncated = true
+		payload["contentHash"] = hex.EncodeToString(digest.Sum(nil))
 	}
 	out.Ok = true
-	out.Content = jsonString(resolved.payload(map[string]any{
-		"ok":          true,
-		"scope":       args.Scope,
-		"content":     content,
-		"contentHash": patchContentHash(data),
-		"truncated":   truncated,
-		"chars":       len([]rune(string(data))),
-	}))
+	out.Content = jsonString(payload)
 	out.SummaryKind = SummaryReadChars
-	out.SummaryCount = len([]rune(content))
+	out.SummaryCount = utf8.RuneCountInString(content)
 	return out
 }
 
@@ -645,7 +611,7 @@ func (r *BuiltinRunner) fileWrite(call Call) Result {
 	if resolved.project || args.ExpectedHash != "" {
 		if args.ExpectedHash != "" {
 			if len(args.ExpectedHash) != 64 || strings.Trim(args.ExpectedHash, "0123456789abcdef") != "" {
-				return toolJSONError(out, "invalid_arguments", "expected_hash must be the SHA-256 contentHash returned by file_read")
+				return toolJSONError(out, "invalid_arguments", "expected_hash must be the SHA-256 contentHash from builtin_file_slice with include_hash=true")
 			}
 		}
 		currentHash, readErr := hashFileContent(resolved.target)
@@ -653,7 +619,7 @@ func (r *BuiltinRunner) fileWrite(call Call) Result {
 			return fileIOError(out, "read_failed", resolved.target, readErr)
 		}
 		if readErr == nil && args.ExpectedHash == "" {
-			return toolJSON(out, false, resolved.payload(map[string]any{"ok": false, "reason": "file_version_required", "hint": "Read the current file, then pass its contentHash as expected_hash to replace it; use file_patch for focused edits."}))
+			return toolJSON(out, false, resolved.payload(map[string]any{"ok": false, "reason": "file_version_required", "hint": "Use builtin_file_slice with include_hash=true, then pass its contentHash as expected_hash to replace it; use file_patch for focused edits."}))
 		}
 		if args.ExpectedHash != "" && (readErr != nil || currentHash != args.ExpectedHash) {
 			return toolJSON(out, false, resolved.payload(map[string]any{"ok": false, "reason": "file_conflict", "hint": "The file changed or was removed since it was read. Read it again and merge your changes before retrying."}))
@@ -1868,37 +1834,41 @@ func readLineRange(path string, start, end int) ([]fileLineRecord, error) {
 		return nil, err
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	lineNo := 0
-	out := make([]fileLineRecord, 0, end-start+1)
-	for scanner.Scan() {
-		lineNo++
-		if lineNo < start {
-			continue
-		}
-		out = append(out, fileLineRecord{number: lineNo, text: scanner.Text()})
-		if lineNo == end {
-			break
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	records, _, err := scanLineRange(file, start, end)
+	return records, err
 }
 
-func readLineRangeFromEnd(path string, lines, skip int) ([]fileLineRecord, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
+func scanLineRange(source io.Reader, start, end int) ([]fileLineRecord, bool, error) {
+	scanner := bufio.NewScanner(source)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
+	// After the requested range, look ahead one byte. Parsing another line
+	// could fail on a giant line outside the requested range.
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if lineNo == end {
+			return bufio.ScanBytes(data, atEOF)
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
+	out := make([]fileLineRecord, 0, end-start+1)
+	for scanner.Scan() {
+		if lineNo == end {
+			return out, true, nil
+		}
+		lineNo++
+		if lineNo >= start {
+			out = append(out, fileLineRecord{number: lineNo, text: scanner.Text()})
+		}
 	}
-	defer file.Close()
+	return out, false, scanner.Err()
+}
+
+func readLineRangeFromEnd(source io.Reader, lines, skip int) ([]fileLineRecord, error) {
 	windowSize := lines + skip
 	if windowSize <= 0 {
 		windowSize = lines
 	}
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(source)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	window := make([]fileLineRecord, 0, windowSize)
 	lineNo, oldest := 0, 0

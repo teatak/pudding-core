@@ -214,7 +214,7 @@ func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode
 		SessionID: call.SessionID, Kind: event.TurnTool, TurnID: call.TurnID,
 		CallID: call.CallID, Name: call.Name, Phase: "running", ArgsText: string(call.Args),
 	})
-	result, nextMode, _ := e.dispatchToolCall(ctx, call.SessionID, call.TurnID, mode, allowed, call)
+	result, nextMode, _ := e.dispatchToolCall(ctx, mode, allowed, parts.execution, call)
 	if result.CallID == "" {
 		result.CallID = call.CallID
 	}

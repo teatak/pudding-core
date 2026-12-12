@@ -16,7 +16,7 @@ import (
 
 func TestRepeatedToolFailuresDistinguishProgress(t *testing.T) {
 	var guard repeatedToolFailures
-	call := tool.Call{Name: tool.FileRead, CallID: "one", Args: json.RawMessage(`{"scope":"project","path":"missing"}`)}
+	call := tool.Call{Name: tool.FileSlice, CallID: "one", Args: json.RawMessage(`{"scope":"project","path":"missing"}`)}
 	result := store.ContentPart{Type: store.ContentPartToolResult, CallID: "one", Content: `{"error":"not_found"}`}
 	observe := func() bool { return guard.observe([]tool.Call{call}, []store.ContentPart{result}) }
 	for i := range 4 {
@@ -73,7 +73,7 @@ type repeatingFailureClient struct{ requests []provider.Request }
 func TestRepeatedToolFailuresRecognizeMissingTargetAcrossReadTools(t *testing.T) {
 	var guard repeatedToolFailures
 	result := store.ContentPart{Type: store.ContentPartToolResult, CallID: "one", Content: `{"ok":false,"reason":"path_not_found","exists":false}`}
-	for i, name := range []string{tool.FileSearch, tool.FileSlice, tool.FileRead, tool.FileList} {
+	for i, name := range []string{tool.FileSearch, tool.FileSlice, tool.FileList, tool.FileSearch} {
 		call := tool.Call{Name: name, CallID: "one", Args: json.RawMessage(fmt.Sprintf(`{"scope":"project","path":"missing","query":"attempt-%d"}`, i))}
 		if guard.observe([]tool.Call{call}, []store.ContentPart{result}) != (i == 3) {
 			t.Fatalf("switching read tools concealed repeated absence at attempt %d", i+1)
@@ -82,7 +82,7 @@ func TestRepeatedToolFailuresRecognizeMissingTargetAcrossReadTools(t *testing.T)
 			t.Fatal("known missing target should guide recovery from the first attempt")
 		}
 	}
-	call := tool.Call{Name: tool.FileRead, CallID: "one", Args: json.RawMessage(`{"scope":"project","path":"corrected"}`)}
+	call := tool.Call{Name: tool.FileSlice, CallID: "one", Args: json.RawMessage(`{"scope":"project","path":"corrected"}`)}
 	if guard.observe([]tool.Call{call}, []store.ContentPart{result}) || guard.count != 1 {
 		t.Fatal("corrected path must start a new attempt")
 	}
@@ -101,7 +101,7 @@ func TestRepeatedToolFailuresRecognizeMissingTargetAcrossReadTools(t *testing.T)
 			t.Fatal("normal existence result counted as execution failure")
 		}
 	}
-	call.Name = tool.FileRead
+	call.Name = tool.FileSlice
 	result.Ok, result.Content = false, `{"ok":false,"reason":"read_failed"}`
 	if guard.observe([]tool.Call{call}, []store.ContentPart{result}) || guard.missingPath || guard.reminder() != "" {
 		t.Fatal("I/O failure was treated as a missing target")

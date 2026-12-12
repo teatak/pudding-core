@@ -79,12 +79,16 @@ func main() {
 		case "thread/start", "thread/resume":
 			resumed = msg.Method == "thread/resume"
 			result := map[string]any{"thread": map[string]string{"id": thread}}
+			injectedURL := msg.Params.Config.Servers["pudding_host"].URL
+			if len(msg.Params.Config.Servers) > 0 && (len(msg.Params.Config.Servers) != 1 || injectedURL == "") {
+				os.Exit(21)
+			}
 			ephemeral = msg.Params.Ephemeral
 			if ephemeral || msg.Params.Sandbox == "read-only" && msg.Params.ApprovalPolicy == "never" {
 				if ephemeral && resumed || msg.Params.Sandbox != "read-only" || msg.Params.ApprovalPolicy != "never" {
 					os.Exit(9)
 				}
-				hostURL = msg.Params.Config.Servers["pudding"].URL
+				hostURL = injectedURL
 				result["sandbox"] = map[string]any{"type": "readOnly", "networkAccess": false}
 				result["approvalPolicy"] = "never"
 			}
@@ -138,14 +142,17 @@ func main() {
 				if err != nil {
 					panic(err)
 				}
-				text(receipt)
+				if err := host.SubmitReview(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), receipt); err != nil {
+					panic(err)
+				}
 				complete("completed")
 			case strings.HasPrefix(input, "Implementation plan from the planner"):
 				var all string
 				for _, part := range msg.Params.Input {
 					all += part.Text
 				}
-				if !ephemeral || hostURL == "" || continued || msg.Params.Model != "fixture-model" || msg.Params.Effort != "low" || !strings.HasSuffix(input, host.Plan) {
+				revision := strings.HasSuffix(input, host.ReworkPlan)
+				if !ephemeral || hostURL == "" || continued != revision || msg.Params.Model != "fixture-model" || msg.Params.Effort != "low" || !revision && !strings.HasSuffix(input, host.Plan) {
 					os.Exit(10)
 				}
 				usage(100, 100)
@@ -157,7 +164,12 @@ func main() {
 				if strings.Contains(all, "handoff fixture steer") || strings.Contains(all, "handoff fixture revise") || strings.Contains(all, "handoff fixture cancel") {
 					continue // only turn/interrupt may finish these cases
 				}
-				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]string{"type": "agentMessage", "id": "final", "text": receipt}})
+				if receipt != "" {
+					if err := host.SubmitReview(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), receipt); err != nil {
+						panic(err)
+					}
+				}
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]string{"type": "agentMessage", "id": "final", "text": "private executor text"}})
 				complete("completed")
 			case strings.HasPrefix(input, "handoff fixture "):
 				// The API test uses a temporary HOME with a separate .codex profile.
@@ -192,10 +204,21 @@ func main() {
 				text("reviewed new instructions")
 				complete("completed")
 			case strings.HasPrefix(input, "Pudding execution receipt."):
-				if err := host.CheckReadOnly(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN")); err != nil {
-					panic(err)
+				if !planned || !continued || strings.Contains(input, "private executor text") {
+					os.Exit(14)
 				}
-				if !planned || !continued || !strings.Contains(input, `"status":"completed"`) || !strings.Contains(input, "fixture verified") || strings.Contains(input, "private executor text") {
+				if strings.Contains(input, "fixture gap") {
+					answer, err := host.ReviewGap(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), input)
+					if err != nil {
+						panic(err)
+					}
+					if answer != "" {
+						text(answer)
+					}
+					complete("completed")
+					continue
+				}
+				if !strings.Contains(input, `"status":"completed"`) || !strings.Contains(input, "fixture verified") {
 					os.Exit(14)
 				}
 				usage(120, 220)

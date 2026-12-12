@@ -109,6 +109,46 @@ func TestFileWriteAllowsExplicitEmptyContent(t *testing.T) {
 	}
 }
 
+func TestFileSlicePagesLargeSourceAndHashesOnlyOnRequest(t *testing.T) {
+	root := t.TempDir()
+	// A source file over 128 KiB with mixed endings and no final newline.
+	data := strings.Repeat("first\r\nsecond\n", 10000) + "last"
+	writePatchTestFile(t, filepath.Join(root, "large.txt"), data)
+	runner := NewBuiltinRunner()
+	defer runner.Close()
+	read := func(options map[string]any) map[string]any {
+		t.Helper()
+		options["path"], options["scope"] = "large.txt", "project"
+		result := runner.Call(context.Background(), projectContractCall(FileSlice, []string{root}, options))
+		if !result.Ok {
+			t.Fatal(result.Content)
+		}
+		return decodeToolResult(t, result)
+	}
+	first := read(map[string]any{})
+	if first["start"] != float64(1) || first["end"] != float64(200) || first["lines"] != float64(200) ||
+		first["hasMore"] != true || first["nextStart"] != float64(201) || first["truncated"] != false || first["contentHash"] != nil {
+		t.Fatalf("unexpected default page: %v", first)
+	}
+	next := read(map[string]any{"start": first["nextStart"], "end": 1000, "include_hash": true})
+	if next["start"] != first["nextStart"] || next["lines"] != float64(500) || next["nextStart"] != float64(701) ||
+		next["truncated"] != true || next["contentHash"] != patchContentHash([]byte(data)) {
+		t.Fatalf("unexpected capped page: %v", next)
+	}
+	last := read(map[string]any{"start": 20000, "lines": 2})
+	if last["numberedContent"] != "20000: second\n20001: last" || last["hasMore"] != false || last["nextStart"] != nil {
+		t.Fatalf("unexpected last page: %v", last)
+	}
+	tail := read(map[string]any{"origin": "end", "lines": 2, "order": "reverse", "include_hash": true})
+	if tail["hasMore"] != true || tail["nextStart"] != float64(19998) || tail["nextEnd"] != float64(19999) || tail["contentHash"] != next["contentHash"] {
+		t.Fatalf("unexpected reverse page: %v", tail)
+	}
+	prev := read(map[string]any{"start": tail["nextStart"], "end": tail["nextEnd"], "order": "reverse"})
+	if prev["numberedContent"] != "19999: first\n19998: second" {
+		t.Fatalf("reverse continuation skipped or repeated a line: %v", prev)
+	}
+}
+
 func TestFileSliceMetadataMatchesReturnedLines(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
@@ -175,7 +215,7 @@ func TestFileSliceStopsAtRequestedEndBeforeOversizedLine(t *testing.T) {
 	call := Call{Name: FileSlice, ProjectDirs: []string{root}, Args: json.RawMessage(`{"scope":"project","path":"generated.txt","start":1,"end":1}`)}
 	result := runner.Call(context.Background(), call)
 	payload := decodeToolResult(t, result)
-	if !result.Ok || payload["content"] != "wanted" || payload["start"] != float64(1) || payload["end"] != float64(1) || payload["truncated"] != false {
+	if !result.Ok || payload["content"] != "wanted" || payload["start"] != float64(1) || payload["end"] != float64(1) || payload["truncated"] != false || payload["nextStart"] != float64(2) {
 		t.Fatalf("a line outside the requested range broke the slice: %+v", result)
 	}
 	call.Args = json.RawMessage(`{"scope":"project","path":"generated.txt","start":1,"end":2}`)
@@ -206,11 +246,7 @@ func TestFileSliceTailWindowKeepsOrderAndLineNumbers(t *testing.T) {
 			if tc.finalNewline {
 				data += "\n"
 			}
-			path := filepath.Join(t.TempDir(), "log.txt")
-			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			got, err := readLineRangeFromEnd(path, tc.lines, tc.skip)
+			got, err := readLineRangeFromEnd(strings.NewReader(data), tc.lines, tc.skip)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -361,8 +397,9 @@ func TestFileSliceContinuesAfterTruncatedResultWithoutSkippingLines(t *testing.T
 			Name: FileSlice, Args: json.RawMessage(fmt.Sprintf(`{"scope":"project","path":"sample.txt","start":%d,"end":100}`, start)), ProjectDirs: []string{root},
 		})
 		var payload struct {
-			Start, End, Lines int
-			Content           string
+			Start, End, Lines, NextStart int
+			HasMore                      bool
+			Content                      string
 		}
 		if err := json.Unmarshal([]byte(result.Content), &payload); err != nil {
 			t.Fatal(err)
@@ -371,7 +408,13 @@ func TestFileSliceContinuesAfterTruncatedResultWithoutSkippingLines(t *testing.T
 			t.Fatalf("invalid continuation: %+v", payload)
 		}
 		received = append(received, strings.Split(payload.Content, "\n")...)
-		start = payload.End + 1
+		if payload.HasMore != (payload.End < len(lines)) || (payload.HasMore && payload.NextStart != payload.End+1) {
+			t.Fatalf("continuation must follow the last returned line %d, got %d", payload.End, payload.NextStart)
+		}
+		if !payload.HasMore {
+			break
+		}
+		start = payload.NextStart
 	}
 	if strings.Join(received, "\n") != strings.Join(lines, "\n") {
 		t.Fatalf("expected all 100 source lines, received %d", len(received))
@@ -382,12 +425,12 @@ func TestFileWriteVersionConflictAndConcurrentWriters(t *testing.T) {
 	root := t.TempDir()
 	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
 	target := filepath.Join(root, "file.txt")
-	if err := os.WriteFile(target, []byte("original content"), 0600); err != nil {
+	if err := os.WriteFile(target, []byte("original\r\ncontent\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	read := runner.Call(context.Background(), Call{Name: FileRead, ProjectDirs: []string{root}, Args: json.RawMessage(`{"scope":"project","path":"file.txt","max_chars":1}`)})
+	read := runner.Call(context.Background(), Call{Name: FileSlice, ProjectDirs: []string{root}, Args: json.RawMessage(`{"scope":"project","path":"file.txt","lines":1,"include_hash":true}`)})
 	version := decodeToolResult(t, read)["contentHash"]
-	if version != patchContentHash([]byte("original content")) {
+	if version != patchContentHash([]byte("original\r\ncontent\n")) {
 		t.Fatalf("hash was not for full content: %s", read.Content)
 	}
 	write := func(session, content string, hash any) Result {
@@ -458,7 +501,7 @@ func TestFileWriteStagingFailurePreservesDestination(t *testing.T) {
 			expectedHash := ""
 			if existed {
 				writePatchTestFile(t, target, "original content")
-				expectedHash = patchContentHash([]byte("original content"))
+				expectedHash = patchContentHash([]byte("original\r\ncontent\n"))
 			}
 			failure := errors.New("interrupted content transfer")
 			content := io.MultiReader(strings.NewReader("partial replacement"), fileWriteTestReader(func([]byte) (int, error) {

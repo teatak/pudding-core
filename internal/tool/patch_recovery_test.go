@@ -15,10 +15,10 @@ type patchRecoveryPayload struct {
 	Reason   string
 	Hint     string
 	Recovery *struct {
-		Path                string
-		Hunk                int
-		StartLine           int
-		FileLineCount       int
+		Path                    string
+		Hunk                    int
+		StartLine               int
+		FileLineCount           int
 		ExactMatchCount         int
 		Candidates              []patchRecoveryCandidate
 		CandidatesTruncated     bool
@@ -52,6 +52,56 @@ func decodePatchRecovery(t *testing.T, result Result) patchRecoveryPayload {
 		t.Fatalf("error result lost summary metadata: %+v", result)
 	}
 	return payload
+}
+
+func TestFilePatchRecoveryIncompleteLastLine(t *testing.T) {
+	const signature = "func TestGetDailyUsage(t *testing.T) {"
+	const partial = "func TestGetDailyUsage"
+	const block = "}\n\n" + partial
+	for _, tc := range []struct {
+		name, old, actual string
+		start, line       int
+	}{
+		{"block without coordinates", block, signature, 0, 10},
+		{"explicit line", partial, signature, 10, 10},
+		{"single line", "\t76:", "\t76: func(tx *sql.Tx) error {", 0, 12},
+		{"ambiguous prefix", partial, "", 0, 0},
+		{"unrelated prefix context", "missing\n" + partial, "", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			source := "func TestGetDailyUsageOther() {\r\n" + strings.Repeat("// filler\r\n", 6) +
+				"}\r\n\r\n" + signature + "\r\n}\r\n\t76: func(tx *sql.Tx) error {\r\n"
+			path := filepath.Join(root, "api_test.go")
+			writePatchTestFile(t, path, source)
+			other := filepath.Join(root, "other.txt")
+			writePatchTestFile(t, other, "old\n")
+			edit := map[string]any{"path": "api_test.go", "old_text": tc.old, "new_text": "changed"}
+			if tc.start > 0 {
+				edit["start_line"] = tc.start
+			}
+			result := patchTestCall(NewBuiltinRunner(), "session_recovery", root, FilePatch, map[string]any{
+				"files": []map[string]any{{"path": "other.txt", "old_text": "old", "new_text": "new"}, edit},
+			})
+			payload := decodePatchRecovery(t, result)
+			r := payload.Recovery
+			if payload.Reason != "hunk_lines_mismatch" || r.ExactMatchCount != 0 || len(r.Candidates) != 0 {
+				t.Fatalf("partial match counted as exact: %s", result.Content)
+			}
+			if tc.line == 0 {
+				if r.Mismatch != nil || strings.Contains(payload.Hint, "recovery.mismatch.actual") {
+					t.Fatalf("guessed a source line: %s", result.Content)
+				}
+			} else if r.Mismatch == nil || r.Mismatch.Line != tc.line || r.Mismatch.Actual != tc.actual ||
+				r.Mismatch.Expected != tc.old[strings.LastIndex(tc.old, "\n")+1:] || !strings.Contains(payload.Hint, "recovery.mismatch.actual") ||
+				len(r.Context) == 0 || r.Context[0].Line > tc.line || r.Context[len(r.Context)-1].Line < tc.line {
+				t.Fatalf("expected the incomplete line and nearby source: %s", result.Content)
+			}
+			if readPatchTestFile(t, path) != source || readPatchTestFile(t, other) != "old\n" {
+				t.Fatal("incomplete source changed the batch")
+			}
+		})
+	}
 }
 
 func TestFilePatchHunkRecoveryRequiresExplicitCorrection(t *testing.T) {
@@ -121,6 +171,14 @@ func TestFilePatchHunkRecoveryBounds(t *testing.T) {
 		if !utf8.ValidString(text) || strings.ContainsRune(text, utf8.RuneError) || len(text) > 1024+len("...(truncated)") || !strings.HasSuffix(text, "...(truncated)") {
 			t.Fatalf("invalid or unbounded UTF-8 preview: %q", text)
 		}
+	}
+	result = patchTestCall(NewBuiltinRunner(), "session_recovery", root, FilePatch, map[string]any{
+		"path": "notes.txt", "start_line": 4, "old_text": "界", "new_text": "changed",
+	})
+	payload := decodePatchRecovery(t, result)
+	if payload.Recovery.Mismatch == nil || !payload.Recovery.Mismatch.ActualTruncated ||
+		!strings.Contains(payload.Hint, "builtin_file_slice") || strings.Contains(payload.Hint, "recovery.mismatch.actual") {
+		t.Fatalf("a truncated line cannot be reused as source: %s", result.Content)
 	}
 }
 

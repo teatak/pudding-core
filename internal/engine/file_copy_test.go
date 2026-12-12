@@ -170,7 +170,7 @@ func TestCrossScopeCopyApprovalAndUndo(t *testing.T) {
 			if err != nil || string(data) != "hello" {
 				t.Fatal("redo failed")
 			}
-			read := runner.Call(ctx, tool.Call{Name: tool.FileRead, Args: json.RawMessage(`{"scope":"temp","path":"page.html"}`)})
+			read := runner.Call(ctx, tool.Call{Name: tool.FileSlice, Args: json.RawMessage(`{"scope":"temp","path":"page.html"}`)})
 			if !read.Ok {
 				t.Fatal("source changed during undo/redo")
 			}

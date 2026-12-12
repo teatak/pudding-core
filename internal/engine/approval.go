@@ -562,7 +562,9 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 	}
 	if !decision.approved {
 		if flow := currentOrchestration(ctx); flow != nil {
-			flow.denied = true
+			flow.active.mu.Lock()
+			flow.active.handoff.denied = true
+			flow.active.mu.Unlock()
 		}
 		return approvalToolResult(call, false, map[string]any{"ok": false, "status": "denied", "reason": decision.reason}), false
 	}

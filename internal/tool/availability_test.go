@@ -26,7 +26,7 @@ func TestBuiltinDefinitionsFollowRuntimeImplementations(t *testing.T) {
 					t.Errorf("%s availability = %v, want %v", name, HasDefinition(defs, name), tc.want[name])
 				}
 			}
-			if !HasDefinition(defs, FileRead) {
+			if !HasDefinition(defs, FileSlice) {
 				t.Fatal("unrelated core tool hidden")
 			}
 		})

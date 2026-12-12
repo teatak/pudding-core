@@ -1290,7 +1290,7 @@ func TestExternalMCPProjectInstructionsDeferredUntilCodeTool(t *testing.T) {
 		t.Fatalf("non-code tool call should omit projectInstructions: %v", nonCodeCall)
 	}
 
-	codeLookup := post("/agent-mcp/tools", credential, map[string]string{"query": tool.FileRead}, 200)
+	codeLookup := post("/agent-mcp/tools", credential, map[string]string{"query": tool.FileSlice}, 200)
 	if rules, _ := codeLookup["projectInstructions"].(string); !strings.Contains(rules, projectRule) {
 		t.Fatalf("code tool lookup must deliver projectInstructions, got %v", codeLookup)
 	}

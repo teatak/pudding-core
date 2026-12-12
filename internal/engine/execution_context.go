@@ -28,7 +28,6 @@ const (
 	executionUser executionBlockKind = iota
 	executionPlan
 	executionBatch
-	executionReceipt
 	executionSummary
 )
 

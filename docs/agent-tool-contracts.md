@@ -9,7 +9,7 @@
 命令的 `stdout/stderr` 及后台轮询的 `output[].content` 都声明文本展开，保留原始
 JSON、各片段的 stream/offset、进程状态和下一读取位置；关闭开关后仍返回原 JSON。
 
-同一批调用中，相邻且已暴露的内置 `file_read`、`file_slice`、`file_list`、`file_search`
+同一批调用中，相邻且已暴露的内置 `file_slice`、`file_list`、`file_search`
 最多四个并行执行。命令、写入、插件和权限变更仍是顺序边界；每个调用继续通过原有
 授权检查和资源锁。结果按模型发出的顺序存储，取消后保留已分派调用的结果，不再启动后续批次。
 
@@ -261,7 +261,11 @@ Unix 命令使用 POSIX `/bin/sh`，不会自动切换 shell 或改写执行选�
 确实需要替换时显式传入 `overwrite=true`，沿用系统重命名语义，不合并目录。
 默认移动复用 Desktop 文件操作的排他重命名，在 macOS、Linux、Windows 上避免并发目标创建被覆盖。
 
-`file_slice` 读到请求的结束行即停止解析，范围外的超长行不会让有效切片失败。
+`file_slice` 统一按行读取文本，默认从第 1 行读取 200 行，最多 500 行，正文和带行号的
+正文各限 64 KiB，只返回完整行。`truncated` 表示本次请求受上限限制，`hasMore` 表示
+按输出顺序还有后续行。续读时用 `origin=start` 和 `start=nextStart`，倒序还需沿用
+`order=reverse` 并传 `end=nextEnd`。首行过长无法返回时，按提示使用 `file_search` 查找片段。
+读到请求的结束行即停止解析，范围外的超长行不会让有效切片失败。
 从末尾读取时以固定大小的环形窗口保留 `lines + skip` 行，返回原始行号和顺序；
 不为每个新行搬移整个窗口。完整行、大小上限及截断标记保持原有规则。
 
@@ -305,8 +309,12 @@ Unix 命令使用 POSIX `/bin/sh`，不会自动切换 shell 或改写执行选�
 `context_lines` 仍为 0–5，越界返回错误，不静默改写参数。准备补丁时可复用已读的完整
 源行；源文不完整或不熟悉时，读取 `file_slice` 的自然顺序源行，不能将截断预览作为 `old_lines`。
 
-`file_patch` 支持二选一的输入：原有 `files` 数组，或标准 unified diff 字符串 `diff`。
-后者必须包含 `---` / `+++` 文件头和计数完整的 `@@` hunk，接受普通 Git 文本 diff
+`file_patch` 可用单文件 `path`、批量 `files` 或标准 unified diff 字符串 `diff`，三种写法任选一种。
+项目补丁的 `files` 最多 16 项。同一文件的多个 `edit` 按提交顺序合并，基于同一份原文定位，
+只生成一份审批预览。每个文件合并后最多 64 个 hunk。修改范围重叠，或同一路径的多项操作中
+包含创建、整文件替换或删除时，整批拒绝。
+
+`diff` 必须包含 `---` / `+++` 文件头和计数完整的 `@@` hunk，接受普通 Git 文本 diff
 的 `diff --git` / `index` 头；成对去除路径的 `a/`、`b/` 前缀，`/dev/null` 表示新增
 或删除。路径仍受原有授权约束，多目录时使用绝对路径；删除必须精确描述整个源文件。
 输入保留 LF、CRLF 和 `\ No newline at end of file`，上下文匹配也校验换行。
@@ -329,9 +337,12 @@ Unix 命令使用 POSIX `/bin/sh`，不会自动切换 shell 或改写执行选�
 仅坐标数组。严格定位失败且唯一候选的上下文完整、目标明确时，可直接修正行号或开启
 重定位后重试，不强制重读；有歧义、截断或目标不明确时再读取局部源行，不原样重复请求。
 省略行号的失败结果也省略 `recovery.startLine`，不虚构请求位置。
+如果 `old_text` 或 `old_lines` 只写了末行的开头，且能确定位置，`recovery.mismatch` 会给出
+行号和实际原文，`recovery.context` 展示附近内容。半行匹配只用于报错。重试时需补全原文，
+并在替换内容中保留不打算改动的行尾。原文被截断时先读取完整行。
 
 成功结果的 `files[].relocations[]` 记录实际移动或未提供行号而按内容定位的 hunk，包含
-原输入数组中从 1 开始的 `hunk` 和解析后的 `startLine`；提供过行号时才包含
+文件内按合并顺序从 1 开始的 `hunk` 和解析后的 `startLine`。提供过行号时才包含
 `requestedStartLine`。两个坐标都属于修改前文件。
 成功结果的 `files[].lineRanges[]` 从同一份 review diff 派生，描述修改后文件的
 `startLine` 和 `lineCount`。`lineCount=0` 是删除边界，可位于新 EOF 后一行；删除整个
@@ -344,8 +355,8 @@ Unix 命令使用 POSIX `/bin/sh`，不会自动切换 shell 或改写执行选�
 
 ### 整文件覆盖的版本校验
 
-`file_read` 返回原文件字节的 SHA-256 `contentHash`（即使显示正文被截断，也不是截断
-片段的 hash）。`file_write` 覆盖已有项目文件时必须传 `expected_hash`；不传时只能创建
+`file_slice` 仅在传入 `include_hash=true` 时计算并返回整份原文件的 SHA-256
+`contentHash`，包含所有换行符和未显示的内容。`file_write` 覆盖已有项目文件时必须传 `expected_hash`，不传时只能创建
 新文件，已有目标返回 `file_version_required`。内容变化或原文件被删除返回 `file_conflict`，
 不写入、不自动重试，也不把冲突当作权限问题。重新读取并合并修改后才能再次写入。
 成功写入返回新 `contentHash`。仅修改时间变化且内容相同不会产生冲突。

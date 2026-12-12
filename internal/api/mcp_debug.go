@@ -26,7 +26,6 @@ const debugMCPToolCallTool = "pudding_tool_call"
 
 var debugMCPCompactCoreTools = map[string]bool{
 	tool.FileList:        true,
-	tool.FileRead:        true,
 	tool.FileSlice:       true,
 	tool.FileSearch:      true,
 	tool.FilePatch:       true,

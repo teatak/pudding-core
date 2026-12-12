@@ -163,13 +163,18 @@ func (e *Engine) reviewToolCall(ctx context.Context, call tool.Call, risk tool.T
 	review.Cost = usage.Cost
 	// Count reported usage even if the review was interrupted.
 	if !usage.Empty() {
-		e.recordIsolatedUsage(ctx, call.SessionID, call.TurnID, model, usage)
+		// The parent model reviews tool calls even when the executor made them.
+		var role store.TurnUsageRole
+		if !external && currentOrchestration(ctx) != nil {
+			role = store.TurnUsagePlanner
+		}
+		e.recordIsolatedUsage(ctx, call.SessionID, call.TurnID, model, role, usage)
 		input := usage.InputUncachedTokens + usage.InputCachedTokens + usage.CacheCreationTokens
 		output := usage.OutputContentTokens + usage.OutputReasoningTokens
 		review.InputTokens, review.OutputTokens = &input, &output
 	} else if err == nil {
 		// Count the request without creating a zero-token measurement.
-		e.recordIsolatedUsage(ctx, call.SessionID, "", model, usage)
+		e.recordIsolatedUsage(ctx, call.SessionID, "", model, "", usage)
 	}
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):

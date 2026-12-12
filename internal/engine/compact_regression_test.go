@@ -655,7 +655,7 @@ func TestExternalMCPHistoryCooledInUsageAndCompact(t *testing.T) {
 	defer eng.Stop()
 	ctx := context.Background()
 	eng.tools = &recordingToolRunner{defs: []provider.ToolDef{
-		{Name: tool.FileRead, Capability: store.ModeCode},
+		{Name: tool.FileSlice, Capability: store.ModeCode},
 		{Name: tool.HistoryGetMessage, Capability: store.ModeChat},
 	}}
 	mode, lease := store.ModeCode, store.ModeLeaseSession
@@ -675,8 +675,8 @@ func TestExternalMCPHistoryCooledInUsageAndCompact(t *testing.T) {
 		}
 		big := fmt.Sprintf("RAW_EXTERNAL_OUTPUT_%d\n%s", i, strings.Repeat("line ", 4000))
 		parts := []store.ContentPart{
-			{Type: store.ContentPartToolUse, CallID: "c-" + turnID, Name: tool.FileRead, Args: json.RawMessage(`{}`)},
-			{Type: store.ContentPartToolResult, CallID: "c-" + turnID, Name: tool.FileRead, Ok: true, Content: big},
+			{Type: store.ContentPartToolUse, CallID: "c-" + turnID, Name: tool.FileSlice, Args: json.RawMessage(`{}`)},
+			{Type: store.ContentPartToolResult, CallID: "c-" + turnID, Name: tool.FileSlice, Ok: true, Content: big},
 		}
 		status := store.TurnCancelled
 		if i > 0 {
@@ -712,7 +712,7 @@ func TestExternalMCPHistoryCooledInUsageAndCompact(t *testing.T) {
 	}
 	// A cancelled turn has no final text to hand off. Exercise the real
 	// compaction entry point with readback absent from the next model's tools.
-	eng.tools = &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileRead, Capability: store.ModeCode}}}
+	eng.tools = &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode}}}
 	var summaryInput string
 	eng.resolver = registry.Static(compactClientFunc(func(_ context.Context, req provider.Request) (<-chan provider.Chunk, error) {
 		summaryInput = req.Messages[0].Text

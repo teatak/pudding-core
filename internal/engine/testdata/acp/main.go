@@ -203,16 +203,26 @@ func main() {
 				if err != nil {
 					panic(err)
 				}
-				// An ACP tool can complete after the final answer has streamed.
+				// Late text or ACP updates must not replace a submitted review.
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "late-read", "name": "read_file", "status": "in_progress", "rawInput": map[string]string{"path": "notes.txt"}})
-				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": receipt}})
+				if receipt != "" {
+					if err := host.SubmitReview(collaboration.url, collaboration.token, receipt); err != nil {
+						panic(err)
+					}
+				}
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "private executor text"}})
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "late-read", "status": "completed", "rawOutput": "verified"})
 				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 10, "cachedReadTokens": 3, "outputTokens": 7, "thoughtTokens": 5, "totalTokens": 17}})
 				continue
 			}
-			if strings.Contains(text, "Pudding execution receipt.") && mode == "plan" {
-				if err := host.CheckReadOnly(collaboration.url, collaboration.token); err != nil {
-					panic(err)
+			if strings.Contains(text, "Pudding execution receipt.") {
+				if mode != "default" || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
+					os.Exit(17)
+				}
+				if strings.Contains(text, "declined approval") {
+					if err := host.CheckReadOnly(collaboration.url, collaboration.token); err != nil {
+						panic(err)
+					}
 				}
 				if failReview {
 					failReview = false
@@ -222,6 +232,12 @@ func main() {
 				answer := "review failed"
 				if sessionID == planningSession && !strings.Contains(text, "private executor text") {
 					switch {
+					case strings.Contains(text, "fixture gap"):
+						var err error
+						answer, err = host.ReviewGap(collaboration.url, collaboration.token, text)
+						if err != nil {
+							panic(err)
+						}
 					case strings.Contains(text, `"status":"completed"`) && strings.Contains(text, "fixture verified"):
 						answer = "reviewed verified result"
 					case strings.Contains(text, "Only inspect now"):
@@ -248,7 +264,7 @@ func main() {
 				}
 				failReview = strings.Contains(text, "handoff fixture retry")
 				planningSession = sessionID
-				if mode != "default" || !strings.Contains(text, "builtin_exit_plan_mode") || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
+				if mode != "default" || !strings.Contains(text, "builtin_handoff_execution") || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
 					os.Exit(9)
 				}
 				if strings.Contains(text, "handoff fixture direct") {

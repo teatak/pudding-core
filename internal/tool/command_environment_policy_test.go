@@ -145,7 +145,7 @@ func TestTempWorkspaceResourceOwnership(t *testing.T) {
 			t.Fatalf("temp access has no lifecycle lock: %s", raw)
 		}
 	}
-	if UsesSessionArtifacts(Call{Name: FileRead, Args: json.RawMessage(`{"scope":"project"}`)}) {
+	if UsesSessionArtifacts(Call{Name: FileSlice, Args: json.RawMessage(`{"scope":"project"}`)}) {
 		t.Fatal("unrelated project read gained a scratch lock")
 	}
 }

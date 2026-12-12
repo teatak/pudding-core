@@ -52,7 +52,7 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 	externalHost, _ := json.Marshal(map[string]any{"scope": "project", "command": outside, "execution": "host", "host_access_reason": "read report"})
 	for _, tc := range []struct {
 		name, toolName, args, reply, decision string
-		askMode, manual, reject               bool
+		askMode, manual, reject, executor     bool
 	}{
 		{name: "low risk already allowed", args: ordinary},
 		{name: "ask mode stays manual", args: ordinary, askMode: true, manual: true, reject: true},
@@ -69,7 +69,9 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 		{name: "deny then user approves", args: host, reply: "DENY", decision: "deny", manual: true},
 		{name: "uncertain then user denies", args: host, reply: "ASK", decision: "ask", manual: true, reject: true},
 		{name: "malformed", args: host, reply: "ALLOW if safe", decision: "invalid", manual: true, reject: true},
+		{name: "executor review", toolName: tool.FileDelete, args: `{"scope":"project","path":"demo.txt"}`, reply: "ALLOW", decision: "allow", executor: true},
 		{name: "timeout", args: host, decision: "timeout", manual: true, reject: true},
+		{name: "executor review timeout", args: host, decision: "timeout", manual: true, reject: true, executor: true},
 		{name: "partial answer", args: host, reply: "ALLOW", decision: "failed", manual: true, reject: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,8 +106,20 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 			calls := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true, Content: `{"ok":true}`}}
 			eng := New(db, hub, registry.Static(client), db, WithTools(&reviewTestRunner{&approvalDetailsRecordingToolRunner{calls}}))
 			defer eng.Stop()
+			active := newActiveTurn("t", cancel)
+			eng.running["s"] = active
+			flow := &orchestration{active: active}
+			if tc.executor {
+				ctx = context.WithValue(ctx, orchestrationKey{}, flow)
+			}
 			eng.recordUsage(ctx, "s", "t", "mock", "turn-model", 20, provider.UsageInfo{InputUncachedTokens: 10}, 1)
-			eng.running["s"] = newActiveTurn("t", cancel)
+			if tc.executor {
+				if err := db.MarkTurnHandoff(ctx, "t", "worker", "worker-model"); err != nil {
+					t.Fatal(err)
+				}
+				ctx = context.WithValue(ctx, executionKey{}, flow)
+				eng.recordUsage(ctx, "s", "t", "worker", "worker-model", 0, provider.UsageInfo{OutputContentTokens: 3}, 1)
+			}
 			call := tool.Call{SessionID: "s", TurnID: "t", CallID: "test-call", Name: tool.CommandRun, Args: json.RawMessage(tc.args)}
 			if tc.toolName != "" {
 				call.Name = tc.toolName
@@ -209,11 +223,25 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 			if tc.decision != "" {
 				want += 138 // The mock reports usage even when its response is interrupted.
 			}
+			requests := 1 + len(client.requests)
+			if tc.executor {
+				want += 3
+				requests++
+			}
 			if err != nil || usage.LastTurnUsage == nil || usage.CumulativeTotalTokens() != want ||
-				usage.RequestCount != 1+len(client.requests) || usage.LastEstimatedInputTokens != 20 || usage.LastInputTokens() != 10 ||
+				usage.RequestCount != requests || usage.LastEstimatedInputTokens != 20 || usage.LastInputTokens() != 10 ||
 				usage.LastTurnUsage.InputUncachedTokens+usage.LastTurnUsage.InputCachedTokens+
 					usage.LastTurnUsage.OutputContentTokens+usage.LastTurnUsage.OutputReasoningTokens != want {
 				t.Fatalf("approval usage should count once without replacing the last prompt: %+v %v", usage, err)
+			}
+			if tc.executor {
+				wantRoles := []store.TurnRoleUsage{
+					{Role: store.TurnUsagePlanner, Provider: "mock", Model: "turn-model", Tokens: &store.TurnTokenUsage{InputUncachedTokens: 112, InputCachedTokens: 30, OutputContentTokens: 1, OutputReasoningTokens: 5}},
+					{Role: store.TurnUsageExecutor, Provider: "worker", Model: "worker-model", Tokens: &store.TurnTokenUsage{OutputContentTokens: 3}},
+				}
+				if !reflect.DeepEqual(usage.LastTurnRoleUsage, wantRoles) {
+					t.Fatalf("executor approval was not charged to the reviewing planner: %+v", usage.LastTurnRoleUsage)
+				}
 			}
 			turn, err := db.GetConversationTurn(ctx, "s", "t")
 			if err != nil {

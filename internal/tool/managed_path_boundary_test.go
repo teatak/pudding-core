@@ -13,7 +13,7 @@ import (
 
 func TestManagedPathsRejectReservedSymlinkTargets(t *testing.T) {
 	for _, linkParent := range []bool{false, true} {
-		for _, name := range []string{FileRead, FileWrite, FileCopy, MediaRead} {
+		for _, name := range []string{FileSlice, FileWrite, FileCopy, MediaRead} {
 			t.Run(name+map[bool]string{false: "/leaf", true: "/parent"}[linkParent], func(t *testing.T) {
 				homeDir := t.TempDir()
 				scratch, err := home.PrepareCodeScratch(homeDir, "other-session")
@@ -47,7 +47,7 @@ func TestManagedPathsRejectReservedSymlinkTargets(t *testing.T) {
 				}
 				var args any
 				switch name {
-				case FileRead:
+				case FileSlice:
 					args = map[string]any{"scope": "temp", "path": path}
 				case FileWrite:
 					args = map[string]any{"scope": "temp", "path": path, "content": "unauthorized change"}
@@ -126,7 +126,7 @@ func TestManagedPathsCanonicalAliasRemainsReusable(t *testing.T) {
 	t.Cleanup(func() { _ = runner.Close() })
 	read := func(path string) Result {
 		raw, _ := json.Marshal(map[string]string{"scope": "temp", "path": path})
-		return runner.Call(context.Background(), Call{Name: FileRead, Args: raw})
+		return runner.Call(context.Background(), Call{Name: FileSlice, Args: raw})
 	}
 	first := read("link")
 	if !first.Ok {

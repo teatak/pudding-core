@@ -428,7 +428,7 @@ func (e *Engine) generateCompactSummary(ctx context.Context, sessionID, turnID s
 	var usage provider.UsageInfo
 	var usageTurnID string
 	defer func() {
-		e.recordIsolatedUsage(ctx, sessionID, usageTurnID, resolved, usage)
+		e.recordIsolatedUsage(ctx, sessionID, usageTurnID, resolved, turnUsageRole(ctx), usage)
 	}()
 	for {
 		select {

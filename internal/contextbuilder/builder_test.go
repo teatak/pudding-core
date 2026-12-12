@@ -620,7 +620,7 @@ func TestBuildReplaysToolImageAttachmentAsUserMessage(t *testing.T) {
 	if _, err := ms.AppendTurnOutput(ctx, store.AppendTurnOutputInput{
 		TurnID: begin.Turn.ID,
 		Parts: []store.ContentPart{
-			{Type: store.ContentPartToolResult, CallID: "call_image", Name: tool.FileRead, Ok: true, Content: `{"ok":true}`},
+			{Type: store.ContentPartToolResult, CallID: "call_image", Name: tool.FileSlice, Ok: true, Content: `{"ok":true}`},
 			store.AttachmentPart(stored),
 		},
 	}); err != nil {

@@ -961,6 +961,14 @@ export type PendingApproval = z.infer<typeof pendingApproval>;
 
 export const listPendingApprovalsResponse = z.object({ approvals: z.array(pendingApproval) });
 
+const turnTokenUsage = z.object({
+  inputUncachedTokens: z.number(),
+  inputCachedTokens: z.number(),
+  cacheCreationTokens: z.number(),
+  outputContentTokens: z.number(),
+  outputReasoningTokens: z.number(),
+});
+
 export const sessionUsage = z.object({
   sessionID: z.string(),
   contextSource: z.enum(["estimate", "agent"]).optional(),
@@ -977,13 +985,13 @@ export const sessionUsage = z.object({
   autoCompactThresholdTokens: z.number(),
   requestCount: z.number(),
   lastUsageScope: z.enum(["request", "turn"]).optional(),
-  lastTurnUsage: z.object({
-    inputUncachedTokens: z.number(),
-    inputCachedTokens: z.number(),
-    cacheCreationTokens: z.number(),
-    outputContentTokens: z.number(),
-    outputReasoningTokens: z.number(),
-  }).nullable().optional(),
+  lastTurnUsage: turnTokenUsage.nullable().optional(),
+  lastTurnRoleUsage: z.array(z.object({
+    role: z.enum(["planner", "executor", "other"]),
+    provider: z.string(),
+    model: z.string(),
+    tokens: turnTokenUsage.nullable(),
+  })).optional(),
   lastPromptTokens: z.number(),
   lastInputUncachedTokens: z.number(),
   lastInputCachedTokens: z.number(),

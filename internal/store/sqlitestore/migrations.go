@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 76
+	currentSchemaVersion       = 79
 )
 
 var (
@@ -34,9 +34,14 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished workspace migrations 14–16 are consolidated into destination 17.
 // Unpublished Studio migrations 27–29 are consolidated into destination 30.
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
+// Handoff development versions 76 and 77 are sources for a single migration to 79.
 var schemaMigrations = map[int]schemaMigration{
-	76: func(tx *sql.Tx) error {
-		return addTableColumnIfMissing(tx, "sessions", "execution_model", "TEXT NOT NULL DEFAULT 'null'")
+	79: func(tx *sql.Tx) error {
+		if err := addTableColumnIfMissing(tx, "sessions", "execution_model", "TEXT NOT NULL DEFAULT 'null'"); err != nil {
+			return err
+		}
+		_, err := tx.Exec(store.TurnRoleUsageSchema)
+		return err
 	},
 	75: func(tx *sql.Tx) error {
 		return addTableColumnIfMissing(tx, "assistant_task_dispatches", "collect_result", "INTEGER NOT NULL DEFAULT 1")
@@ -729,6 +734,11 @@ func prepareSchemaWithHome(db *sql.DB, path, sourceHome string) error {
 					return err
 				}
 				version = currentSchemaVersion
+			} else if err := validateUnifiedSessionSchema(db, schemaV76Contract); err == nil {
+				if err := setSchemaVersion(db, 76); err != nil {
+					return err
+				}
+				version = 76
 			} else if err := validateUnifiedSessionSchema(db, schemaV75Contract); err == nil {
 				if err := setSchemaVersion(db, 75); err != nil {
 					return err
@@ -879,7 +889,8 @@ func setSchemaVersion(db *sql.DB, version int) error {
 }
 
 func supportedSchemaVersion(version int) bool {
-	return version == baselineSchemaVersion || version == 66 || schemaMigrations[version] != nil || (version >= 33 && version < 47)
+	return version == baselineSchemaVersion || schemaMigrations[version] != nil ||
+		(version >= 33 && version < 47) || version == 66 || version == 76 || version == 77
 }
 
 func runSchemaMigration(db *sql.DB, version int, migration schemaMigration) (err error) {
@@ -1211,10 +1222,18 @@ var schemaV75Contract = func() schemaContract {
 	return out
 }()
 
-var currentSchemaContract = func() schemaContract {
+var schemaV76Contract = func() schemaContract {
 	out := extendSchemaContract(schemaV75Contract, nil)
 	out.tables["sessions"] = append(out.tables["sessions"], "execution_model")
 	out.forbiddenTables = schemaV75Contract.forbiddenTables
+	return out
+}()
+
+var currentSchemaContract = func() schemaContract {
+	out := extendSchemaContract(schemaV76Contract, map[string][]string{
+		"turn_role_usage": {"turn_id", "role", "provider", "model", "input_uncached_tokens", "input_cached_tokens", "cache_creation_tokens", "output_content_tokens", "output_reasoning_tokens"},
+	})
+	out.forbiddenTables = schemaV76Contract.forbiddenTables
 	return out
 }()
 

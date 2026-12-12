@@ -188,7 +188,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 	}
 	defer release()
 	flow := currentOrchestration(ctx)
-	executor := parts.execution
+	executor := parts.execution != nil
 	review := explicit != nil && !executor
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -259,7 +259,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 	} else {
 		e.closeCodexRuntimeLocked(rt)
 		if e.localHostEndpoint != "" {
-			secret = e.registerLocalHost(id, codexruntime.HostName, false)
+			secret = e.registerLocalHost(id, false)
 		}
 		cli, err = codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)
 		if err != nil {
@@ -332,7 +332,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 	if secret != "" {
 		hostTurn.projectRulesDigest = state.ProjectRulesDigest
 		hostTurn.userInstructionsDigest = state.UserInstructionsDigest
-		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, codexruntime.HostName, false)
+		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, false)
 		if err != nil {
 			return fail(err)
 		}
@@ -348,11 +348,6 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		Tool: func(item codexruntime.Item, raw json.RawMessage, complete bool) error {
 			outputMu.Lock()
 			defer outputMu.Unlock()
-			if executor && item.Type == "agentMessage" && complete && item.Text != "" {
-				parts.receipt.Reset()
-				parts.receipt.WriteString(item.Text)
-				return nil
-			}
 			return tools.update(item, raw, complete, ctx.Err() != nil)
 		},
 		Approval: func(approvalCtx context.Context, method string, req codexruntime.Approval) string {
@@ -390,9 +385,6 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 			outputMu.Lock()
 			defer outputMu.Unlock()
 			if executor {
-				if !thought {
-					parts.receipt.WriteString(text)
-				}
 				return nil
 			}
 			if flow != nil && flow.plan != "" {

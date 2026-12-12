@@ -338,6 +338,82 @@ func TestFilePatchSupportsMultipleHunks(t *testing.T) {
 	}
 }
 
+func TestFilePatchMergesRepeatedEditsBeforeApproval(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "notes.txt")
+	const original = "first\nmiddle\nlast\n"
+	writePatchTestFile(t, path, original)
+	writePatchTestFile(t, filepath.Join(root, "other.txt"), "other\n")
+	args, _ := json.Marshal(map[string]any{"files": []map[string]any{
+		{"path": "notes.txt", "old_text": "first", "new_text": "one\ntwo"},
+		{"path": "other.txt", "old_text": "other", "new_text": "changed"},
+		{"path": path, "action": "edit", "hunks": []map[string]any{
+			{"start_line": 3, "relocate": false, "old_lines": []string{"last"}, "new_lines": []string{"end"}},
+		}},
+	}})
+	call := Call{SessionID: "session_a", CallID: "merge", Name: FilePatch, Args: args, ProjectDirs: []string{root}}
+	runner := NewBuiltinRunner()
+	details, err := runner.ApprovalDetails(context.Background(), call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff := details["diff"].(string)
+	if !slices.Equal(details["paths"].([]string), []string{"notes.txt", "other.txt"}) ||
+		strings.Count(diff, "+++ b/notes.txt") != 1 || !strings.Contains(diff, "+one\n+two") || !strings.Contains(diff, "+end") {
+		t.Fatalf("expected one complete preview per target: %+v", details)
+	}
+	if got := readPatchTestFile(t, path); got != original {
+		t.Fatalf("preview wrote changes: %q", got)
+	}
+	if tracking, ok := MutationTrackingForCall(call); !ok || len(tracking.Targets) != 2 {
+		t.Fatalf("expected two tracked files: %+v", tracking)
+	}
+	result := runner.Call(context.Background(), call)
+	if !result.Ok || decodePatchPayload(t, result).FileCount != 2 {
+		t.Fatalf("merged patch failed: %s", result.Content)
+	}
+	if got := readPatchTestFile(t, path); got != "one\ntwo\nmiddle\nend\n" {
+		t.Fatalf("edits must use the same original lines: %q", got)
+	}
+	if got := readPatchTestFile(t, filepath.Join(root, "other.txt")); got != "changed\n" {
+		t.Fatalf("other edit lost: %q", got)
+	}
+}
+
+func TestFilePatchRejectsInvalidRepeatedEdits(t *testing.T) {
+	hunks := make([]map[string]any, patchMaxHunksPerFile)
+	for i := range hunks {
+		hunks[i] = map[string]any{"old_text": "last", "new_text": "end"}
+	}
+	for _, tc := range []struct {
+		name, reason string
+		second       map[string]any
+	}{
+		{"overlap", "hunk_overlap", map[string]any{"old_text": "first\nlast", "new_text": "both"}},
+		{"delete", "duplicate_path", map[string]any{"action": "delete"}},
+		{"replace", "duplicate_path", map[string]any{"action": "replace", "expected_hash": patchContentHash([]byte("first\nlast\n")), "content": "new"}},
+		{"create", "duplicate_path", map[string]any{"action": "create", "content": "new"}},
+		{"combined hunk limit", "too_many_hunks", map[string]any{"hunks": hunks}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "notes.txt")
+			writePatchTestFile(t, path, "first\nlast\n")
+			tc.second["path"] = "notes.txt"
+			result := patchTestCall(NewBuiltinRunner(), "session_a", root, FilePatch, map[string]any{"files": []map[string]any{
+				{"path": "notes.txt", "old_text": "first", "new_text": "changed"},
+				tc.second,
+			}})
+			if result.Ok || decodeToolResult(t, result)["reason"] != tc.reason {
+				t.Fatalf("expected %s: %s", tc.reason, result.Content)
+			}
+			if got := readPatchTestFile(t, path); got != "first\nlast\n" {
+				t.Fatalf("invalid edits changed file: %q", got)
+			}
+		})
+	}
+}
+
 func TestFilePatchHunksUseOriginalLinesAndPreserveLineEndings(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "notes.txt")
@@ -742,7 +818,7 @@ func TestFilePatchReplacementRequiresReadVersion(t *testing.T) {
 			writePatchTestFile(t, path, "original\n")
 			runner := NewBuiltinRunner()
 			defer runner.Close()
-			read := runner.Call(context.Background(), Call{Name: FileRead, ProjectDirs: []string{root}, Args: resultJSON(map[string]any{"scope": "project", "path": path})})
+			read := runner.Call(context.Background(), Call{Name: FileSlice, ProjectDirs: []string{root}, Args: resultJSON(map[string]any{"scope": "project", "path": path, "include_hash": true})})
 			if !read.Ok {
 				t.Fatal(read.Content)
 			}
@@ -1199,7 +1275,7 @@ func TestFilePatchSingleFileShortcutsAndDefaults(t *testing.T) {
 	t.Run("shortcut and scope validation errors", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, args, kind, field, expected string
-			hasOffset                           bool
+			hasOffset                         bool
 		}{
 			{name: "path and files conflict", args: `{"path":"notes.txt","files":[]}`, kind: "conflicting_fields", field: "path"},
 			{name: "hunks and old_text conflict", args: `{"path":"notes.txt","hunks":[{"old_text":"a","new_text":"b"}],"old_text":"a","new_text":"b"}`, kind: "conflicting_fields", field: "hunks"},

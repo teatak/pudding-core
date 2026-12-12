@@ -141,7 +141,11 @@ func TestThreadEnablesHostDiscoveryAndExecution(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &request); err != nil {
 		t.Fatal(err)
 	}
-	names := request.Params.Config["mcp_servers"][HostName].EnabledTools
+	servers := request.Params.Config["mcp_servers"]
+	if len(servers) != 1 {
+		t.Fatalf("unexpected MCP overrides: %v", servers)
+	}
+	names := servers["pudding_host"].EnabledTools
 	slices.Sort(names)
 	if !slices.Equal(names, []string{"discover_tools", "run_tool"}) {
 		t.Fatalf("enabled host tools = %v", names)

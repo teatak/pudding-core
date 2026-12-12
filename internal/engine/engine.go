@@ -154,6 +154,7 @@ type activeTurn struct {
 	done          chan struct{}
 
 	mu              sync.Mutex
+	handoff         handoffState
 	acceptingSteers bool
 	pendingSteers   []pendingSteer
 	steerNotify     chan struct{}
@@ -187,10 +188,17 @@ func (t *activeTurn) notifySteer() {
 func (t *activeTurn) consumeSteers() []pendingSteer {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.takeSteersLocked()
+}
+
+func (t *activeTurn) takeSteersLocked() []pendingSteer {
 	if len(t.pendingSteers) == 0 {
 		return nil
 	}
-	out := append([]pendingSteer(nil), t.pendingSteers...)
+	// Updated user instructions start a fresh scope. A takeover or denial
+	// still applies for the rest of the turn.
+	t.handoff.attempts = 0
+	out := t.pendingSteers
 	t.pendingSteers = nil
 	return out
 }
@@ -198,13 +206,10 @@ func (t *activeTurn) consumeSteers() []pendingSteer {
 func (t *activeTurn) consumeSteersOrSeal() []pendingSteer {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.pendingSteers) > 0 {
-		out := append([]pendingSteer(nil), t.pendingSteers...)
-		t.pendingSteers = nil
-		return out
+	if len(t.pendingSteers) == 0 {
+		t.acceptingSteers = false
 	}
-	t.acceptingSteers = false
-	return nil
+	return t.takeSteersLocked()
 }
 
 func (t *activeTurn) stopAcceptingSteers() {
@@ -446,7 +451,8 @@ type SessionUsageInfo struct {
 	UpdatedAt                       time.Time `json:"updatedAt,omitempty"`
 
 	// A completed conversation turn with reported usage. Nil means its cost is unknown.
-	LastTurnUsage *store.TurnTokenUsage `json:"lastTurnUsage"`
+	LastTurnUsage     *store.TurnTokenUsage `json:"lastTurnUsage"`
+	LastTurnRoleUsage []store.TurnRoleUsage `json:"lastTurnRoleUsage,omitempty"`
 }
 
 func (e *Engine) AudioInputSupported(ctx context.Context, sessionID string) (bool, error) {
@@ -773,6 +779,7 @@ func recordedSessionUsage(stat *store.SessionUsageStat) *SessionUsageInfo {
 	}
 	return &SessionUsageInfo{
 		LastTurnUsage:                   stat.LastTurnUsage,
+		LastTurnRoleUsage:               stat.LastTurnRoleUsage,
 		SessionID:                       stat.SessionID,
 		RequestCount:                    stat.RequestCount,
 		LastUsageScope:                  scope,
@@ -1940,7 +1947,7 @@ func (e *Engine) commitTurnPartsWithStatus(
 	}
 	commitParts := parts.PartsRange(parts.committedParts, upto)
 	if _, err := e.store.AppendTurnOutput(context.Background(), store.AppendTurnOutputInput{
-		Execution:     parts.execution,
+		Execution:     parts.execution != nil,
 		TurnID:        turnID,
 		Parts:         commitParts,
 		ProviderState: store.CloneProviderState(state),
@@ -1983,7 +1990,7 @@ func (e *Engine) buildRoleRequest(ctx context.Context, sessionID string, resolve
 	req.Config = resolved.config
 	req.Tools = defs
 	if planning {
-		req.System += leadInstruction(ctx)
+		req.System += currentOrchestration(ctx).state().leadInstruction()
 	}
 	return req, nil
 }
@@ -2262,12 +2269,8 @@ func (e *Engine) consumeStream(
 				if part == "" {
 					part = provider.PartText
 				}
-				if parts.execution {
-					// The executor's final text is a receipt for the planner. Only
-					// its actual tool calls and results appear in the transcript.
-					if part == provider.PartText {
-						parts.receipt.WriteString(chunk.Delta)
-					}
+				if parts.execution != nil {
+					// Only tool calls cross the executor boundary, including review.
 					continue
 				}
 				if part != provider.PartText && part != provider.PartThought {
@@ -2329,8 +2332,19 @@ func (e *Engine) recordUsage(
 	}
 	in := usageRecord(turnID, providerName, model, usage, requestCount)
 	in.AccountingOnly = execution != nil
+	in.TurnRole = turnUsageRole(ctx)
 	in.EstimatedInputTokens = estimatedInputTokens
 	e.recordUsageInput(ctx, sessionID, in)
+}
+
+func turnUsageRole(ctx context.Context) store.TurnUsageRole {
+	if currentOrchestration(ctx) == nil {
+		return ""
+	}
+	if activeExecution(ctx) != nil {
+		return store.TurnUsageExecutor
+	}
+	return store.TurnUsagePlanner
 }
 
 func usageRecord(turnID, providerName, model string, usage provider.UsageInfo, requestCount int) store.UsageRecordInput {
@@ -2349,9 +2363,10 @@ func usageRecord(turnID, providerName, model string, usage provider.UsageInfo, r
 
 // Summaries and approval reviews use isolated contexts. Charge the session
 // and turn without replacing the live prompt size or its calibration.
-func (e *Engine) recordIsolatedUsage(ctx context.Context, sessionID, turnID string, model *resolvedModel, usage provider.UsageInfo) {
+func (e *Engine) recordIsolatedUsage(ctx context.Context, sessionID, turnID string, model *resolvedModel, role store.TurnUsageRole, usage provider.UsageInfo) {
 	in := usageRecord(turnID, model.providerName, model.model, usage, 1)
 	in.AccountingOnly = true
+	in.TurnRole = role
 	e.recordUsageInput(context.WithoutCancel(ctx), sessionID, in)
 }
 
@@ -2464,16 +2479,17 @@ func (e *Engine) executePendingTools(ctx context.Context, sessionID, turnID stri
 	nextMode := currentMode
 	modeChanged := false
 	contextChanged := false
-	// Reject the whole mixed batch so a direct edit cannot race ahead of its handoff.
-	mixedPlan := flow != nil && !parts.execution && len(calls) > 1 && slices.ContainsFunc(calls, func(c tool.Call) bool {
-		return c.Name == exitPlanTool
+	before := flow.state()
+	// Both transfers must stand alone. Reject the entire batch before any edit.
+	mixedTransfer := flow != nil && len(calls) > 1 && slices.ContainsFunc(calls, func(c tool.Call) bool {
+		return c.Name == handoffExecutionTool || c.Name == submitReviewTool
 	})
 	for index := 0; index < len(calls); {
 		if ctx.Err() != nil {
 			return store.TurnCancelled, "", nextMode, modeChanged
 		}
 		end := index
-		for !mixedPlan && end < len(calls) && end-index < maxParallelFileReads && parallelFileRead(calls[end], allowedTools) {
+		for !mixedTransfer && end < len(calls) && end-index < maxParallelFileReads && parallelFileRead(calls[end], allowedTools) {
 			end++
 		}
 		if end-index > 1 {
@@ -2499,18 +2515,20 @@ func (e *Engine) executePendingTools(ctx context.Context, sessionID, turnID stri
 		var result tool.Result
 		updatedMode, changed := nextMode, false
 		switch {
-		case mixedPlan:
-			result = tool.Result{Content: "No calls in this batch ran. Use direct tools or submit builtin_exit_plan_mode alone."}
+		case mixedTransfer:
+			result = tool.Result{Content: "No calls in this batch ran. Submit the plan or review in a separate call after all other tools finish."}
+		case before.denied && (call.Name == handoffExecutionTool || isPlannerAction(call.Name)):
+			result = tool.Result{Content: approvalDeclined}
+		case parts.execution == nil && call.Name == handoffExecutionTool && !before.canHandoff():
+			result = tool.Result{Content: noMoreHandoffs}
 		case flow != nil && !tool.HasDefinition(allowedTools, call.Name):
 			result = toolNotAllowedResult(call, nextMode)
-		case flow != nil && !parts.execution && call.Name == exitPlanTool:
-			wasDelegated := flow.delegated
+		case flow != nil && parts.execution == nil && call.Name == handoffExecutionTool:
 			result = e.handoffPlan(ctx, flow, call)
-			changed = flow.delegated != wasDelegated
-		case parts.execution && flow.stopReason() != "":
+		case parts.execution != nil && flow.stopReason() != "":
 			result = tool.Result{Content: flow.stopReason()}
 		default:
-			result, updatedMode, changed = e.dispatchToolCall(ctx, sessionID, turnID, nextMode, allowedTools, call)
+			result, updatedMode, changed = e.dispatchToolCall(ctx, nextMode, allowedTools, parts.execution, call)
 		}
 		nextMode = updatedMode
 		modeChanged = modeChanged || nextMode != previousMode
@@ -2527,12 +2545,15 @@ func (e *Engine) executePendingTools(ctx context.Context, sessionID, turnID stri
 	if ctx.Err() != nil {
 		return store.TurnCancelled, "", nextMode, modeChanged
 	}
-	return store.TurnRunning, "", nextMode, modeChanged || contextChanged
+	// Refresh both the planner's tools and instructions on each role change.
+	leadChanged := flow != nil && parts.execution == nil && flow.state() != before
+	return store.TurnRunning, "", nextMode, modeChanged || contextChanged || leadChanged
 }
 
 // dispatchToolCall authorizes and routes one call using the definitions advertised
 // for this request. Both model turns and direct MCP turns use this path.
-func (e *Engine) dispatchToolCall(ctx context.Context, sessionID, turnID string, mode store.AgentMode, allowedTools []provider.ToolDef, call tool.Call) (result tool.Result, nextMode store.AgentMode, contextChanged bool) {
+func (e *Engine) dispatchToolCall(ctx context.Context, mode store.AgentMode, allowedTools []provider.ToolDef, execution *executionReport, call tool.Call) (result tool.Result, nextMode store.AgentMode, contextChanged bool) {
+	sessionID, turnID := call.SessionID, call.TurnID
 	nextMode = mode
 	// Preserve the stored call/result identity while authorizing and executing
 	// legacy calls against the canonical tool definition.
@@ -2584,6 +2605,8 @@ func (e *Engine) dispatchToolCall(ctx context.Context, sessionID, turnID string,
 		}
 	} else if !tool.HasDefinition(allowedTools, call.Name) {
 		result = e.unadvertisedToolResult(ctx, sessionID, nextMode, call)
+	} else if call.Name == submitReviewTool && execution != nil {
+		result = execution.submitReview(call.Args)
 	} else {
 		result = e.executeAllowedTool(ctx, sessionID, turnID, nextMode, call)
 	}
@@ -2596,6 +2619,11 @@ func (e *Engine) dispatchToolCall(ctx context.Context, sessionID, turnID string,
 }
 
 func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID string, mode store.AgentMode, call tool.Call) tool.Result {
+	if flow := currentOrchestration(ctx); flow != nil && activeExecution(ctx) == nil && isPlannerAction(call.Name) {
+		if reason := flow.beginPlannerAction(); reason != "" {
+			return tool.Result{CallID: call.CallID, Name: call.Name, Content: reason}
+		}
+	}
 	if tool.IsSessionTool(call.Name) {
 		return e.executeSessionCollaboration(ctx, sessionID, turnID, mode, call)
 	}
@@ -3335,9 +3363,8 @@ func toolNotAllowedResult(call tool.Call, mode store.AgentMode) tool.Result {
 }
 
 type turnPartAccumulator struct {
-	execution      bool
+	execution      *executionReport // One per plan, shared across executor API steps.
 	nativeCallIDs  map[string]string
-	receipt        strings.Builder
 	parts          []store.ContentPart
 	committedParts int
 	toolPartByKey  map[string]int
@@ -3468,7 +3495,7 @@ func (a *turnPartAccumulator) AppendToolResult(result tool.Result) {
 	if result.CallID == "" && result.Content == "" {
 		return
 	}
-	a.parts = append(a.parts, store.ContentPart{
+	part := store.ContentPart{
 		Type:         store.ContentPartToolResult,
 		CallID:       result.CallID,
 		Name:         result.Name,
@@ -3480,7 +3507,12 @@ func (a *turnPartAccumulator) AppendToolResult(result tool.Result) {
 		SummaryCount: result.SummaryCount,
 		Approval:     result.Approval,
 		Attachments:  store.NormalizeAttachments(result.Attachments),
-	})
+	}
+	a.parts = append(a.parts, part)
+	// Only real host operations count, never a submission or its native MCP wrapper.
+	if a.execution != nil && result.Name != submitReviewTool && strings.HasPrefix(result.Name, "builtin_") {
+		a.execution.Tools = append(a.execution.Tools, toolEvidence(part))
+	}
 }
 
 func (a *turnPartAccumulator) AppendAttachments(attachments []store.Attachment) {

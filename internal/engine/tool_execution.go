@@ -16,7 +16,7 @@ const maxParallelFileReads = 4
 // mutations remain barriers, even when their names suggest a read operation.
 func parallelFileRead(call tool.Call, allowed []provider.ToolDef) bool {
 	switch call.Name {
-	case tool.FileRead, tool.FileSlice, tool.FileSearch, tool.FileList:
+	case tool.FileSlice, tool.FileSearch, tool.FileList:
 		definition, ok := providerToolDefinition(allowed, call.Name)
 		return ok && definition.PluginID == ""
 	default:

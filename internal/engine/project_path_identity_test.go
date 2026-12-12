@@ -117,7 +117,7 @@ func TestDirectoryEntryPointsPreserveTrailingWhitespace(t *testing.T) {
 			defer runner.Close()
 			read := func(path string) (tool.Result, map[string]any) {
 				args, _ := json.Marshal(map[string]any{"scope": "project", "path": filepath.Join(path, "file.txt")})
-				result := runner.Call(ctx, tool.Call{SessionID: "session", Name: tool.FileRead, Args: args, ProjectDirs: roots})
+				result := runner.Call(ctx, tool.Call{SessionID: "session", Name: tool.FileSlice, Args: args, ProjectDirs: roots})
 				var payload map[string]any
 				if err := json.Unmarshal([]byte(result.Content), &payload); err != nil {
 					t.Fatal(err)

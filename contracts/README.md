@@ -145,6 +145,12 @@ without a project binding. Schema 61 migrates assistant-bound project roots to
 conversation consent and unbinds the assistant, deleting only unused project
 records. Future assistant opens never provision or bind a default project.
 
+For `GET /sessions/{id}/turns` and `GET /sessions/{id}/turns/{turnID}`,
+clients can send `Accept: application/json; format=compact-turns`. A single-part
+`tool_result` message may then omit `text` when it exactly matches nonempty
+`parts[0].content`. Restore that value before validating the standard turn
+schema. The default response includes `text`, as do older servers.
+
 `GET /sessions/{id}/turn-outline` returns chronological turn IDs, retry parents,
 timestamps and bounded prompt/answer excerpts (512 characters each). It does not
 return message parts, tool results or file diffs. Clients fold retry attempts into
@@ -785,7 +791,16 @@ completion diagnostics and output descriptors. Foreground processes remain owned
 by the turn and are stopped before its final diff is collected. Explicit
 background processes retain their existing lifetime.
 
-`builtin_file_read` and successful `builtin_file_write` return `contentHash`.
+`builtin_file_slice` reads UTF-8 files by line. The default is 200 lines from
+line 1, with a maximum of 500 lines and 64 KiB per text field. `truncated`
+indicates a limit on the requested slice. `hasMore` reports whether lines
+remain in output order. Continue with `origin=start` and `start=nextStart`,
+preserving `order` and using `end=nextEnd` for reverse reads. When even one
+line cannot fit, follow the search hint instead of retrying the same range.
+
+With `include_hash=true`, the slice also returns the SHA-256 `contentHash`
+of the original file bytes, including all line endings and unshown lines.
+Successful `builtin_file_write` returns the hash of the new contents.
 Replacing an existing project file with `file_write` requires `expected_hash`;
 without it, only creation is allowed. Missing versions report
 `file_version_required`; changed or deleted files report `file_conflict` without
@@ -813,7 +828,7 @@ Binary/rename/mode changes, executable creation and empty-file creation/deletion
 are unsupported in this format.
 
 Project `builtin_file_patch` operations with `action=replace` require an
-`expected_hash` matching the source `file_read.contentHash`. Missing versions
+`expected_hash` matching the source `file_slice.contentHash`. Missing versions
 return `file_version_required`; changed or deleted source files return
 `file_conflict` before approval, with no partial batch writes. Widget replacement
 continues to use `expectedDraftHash`; code rename binds its existing read snapshot.

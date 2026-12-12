@@ -115,19 +115,44 @@ func (orchestrationClient) Stream(ctx context.Context, req provider.Request) (<-
 		}
 	}
 	var chunks []provider.Chunk
-	lead := tool.HasDefinition(req.Tools, "builtin_exit_plan_mode")
+	lead := !tool.HasDefinition(req.Tools, "builtin_submit_review")
+	canHandoff := tool.HasDefinition(req.Tools, "builtin_handoff_execution")
+	if !lead && canHandoff || lead && last.CallID == "" && !canHandoff {
+		return nil, fmt.Errorf("handoff tools must be scoped to their roles")
+	}
+	gap := fixturehost.GapReceipt(input.String())
 	direct := lead && strings.Contains(input.String(), "handoff fixture direct")
-	if lead && !direct {
-		if tool.HasDefinition(req.Tools, tool.FilePatch) != (last.CallID == "") {
+	if !lead && gap != "" {
+		chunks = call("builtin_submit_review", "review", gap)
+	} else if lead && gap != "" && last.CallID != "" {
+		if !tool.HasDefinition(req.Tools, tool.FilePatch) || canHandoff != (last.CallID == "handoff") {
+			return nil, fmt.Errorf("incorrect planner permissions after %q", last.CallID)
+		}
+		switch {
+		case strings.Contains(last.Content, "request revision"):
+			plan, _ := json.Marshal(map[string]string{"plan": fixturehost.ReworkPlan})
+			chunks = call("builtin_handoff_execution", "revision", string(plan))
+		case strings.Contains(last.Content, "fixture gap"):
+			chunks = call(tool.FilePatch, "repair", `{"scope":"project","path":"notes.txt","old_text":"original","new_text":"verified"}`)
+		case last.Name == tool.FilePatch && last.Ok:
+			chunks = call(tool.FileSlice, "verify", `{"scope":"project","path":"notes.txt"}`)
+		case last.Name == tool.FileSlice && last.Ok && strings.Contains(last.Content, "verified"):
+			chunks = []provider.Chunk{{Delta: "planner verified repair"}}
+		default:
+			return nil, fmt.Errorf("unexpected planner repair result %q", last.Content)
+		}
+	} else if lead && !direct {
+		denied := strings.Contains(last.Content, "declined approval")
+		if tool.HasDefinition(req.Tools, tool.FilePatch) == denied || canHandoff == denied {
 			return nil, fmt.Errorf("unexpected edit permission after %q", last.CallID)
 		}
 		if last.CallID == "" {
 			plan, _ := json.Marshal(map[string]string{"plan": fixturehost.Plan})
-			chunks = call("builtin_exit_plan_mode", "handoff", string(plan))
+			chunks = call("builtin_handoff_execution", "handoff", string(plan))
 		} else if last.CallID == "handoff" && !last.Ok && strings.Contains(last.Content, `"status":"blocked"`) {
 			if strings.Contains(input.String(), "Only inspect now") {
 				plan, _ := json.Marshal(map[string]string{"plan": fixturehost.InspectPlan})
-				chunks = call("builtin_exit_plan_mode", "revision", string(plan))
+				chunks = call("builtin_handoff_execution", "revision", string(plan))
 			} else {
 				chunks = []provider.Chunk{{Delta: "reviewed blocker"}}
 			}
@@ -150,14 +175,14 @@ func (orchestrationClient) Stream(ctx context.Context, req provider.Request) (<-
 			}
 			if direct && !last.Ok && strings.Contains(input.String(), "handoff fixture direct-deny") {
 				plan, _ := json.Marshal(map[string]string{"plan": fixturehost.Plan})
-				chunks = call("builtin_exit_plan_mode", "denied-plan", string(plan))
+				chunks = call("builtin_handoff_execution", "denied-plan", string(plan))
 				break
 			}
 			if !last.Ok {
 				return nil, fmt.Errorf("patch failed %s", last.Content)
 			}
-			chunks = call(tool.FileRead, "verify", `{"scope":"project","path":"notes.txt"}`)
-		case tool.FileRead:
+			chunks = call(tool.FileSlice, "verify", `{"scope":"project","path":"notes.txt"}`)
+		case tool.FileSlice:
 			if !last.Ok || !strings.Contains(last.Content, "verified") {
 				return nil, fmt.Errorf("readback failed")
 			}
@@ -169,9 +194,9 @@ func (orchestrationClient) Stream(ctx context.Context, req provider.Request) (<-
 				if last.CallID != "verify" || !ok || !closed {
 					return nil, fmt.Errorf("readback lost its native or verification id")
 				}
-				chunks = []provider.Chunk{{Delta: fmt.Sprintf(`{"status":"completed","summary":"fixture verified","verification":[%q]}`, id)}}
+				chunks = call("builtin_submit_review", "review", fmt.Sprintf(`{"status":"completed","summary":"fixture verified","verification":[%q],"remaining":[]}`, id))
 			}
-		case "builtin_exit_plan_mode":
+		case "builtin_handoff_execution":
 			if !direct || last.Ok || !strings.Contains(last.Content, "declined approval") {
 				return nil, fmt.Errorf("denial bypassed via handoff: %s", last.Content)
 			}
@@ -359,7 +384,9 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		var cases []scenario
 		for _, lead := range sources {
 			for _, worker := range sources {
-				cases = append(cases, scenario{lead, worker, "apply"}, scenario{lead, worker, "direct"})
+				for _, action := range []string{"apply", "direct", "takeover", "rework"} {
+					cases = append(cases, scenario{lead, worker, action})
+				}
 			}
 		}
 		cases = append(cases, scenario{api, cli, "direct-deny"}, scenario{api, cli, "deny"}, scenario{api, cli, "revise"}, scenario{cli, api, "steer"})
@@ -431,7 +458,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 						case ev := <-sub:
 							if ev.Kind == event.TurnTool && ev.Phase == "running" {
 								switch ev.Name {
-								case "builtin_exit_plan_mode":
+								case "builtin_handoff_execution":
 									livePlan = ev.CallID
 								case tool.FilePatch:
 									livePatch = ev.CallID
@@ -488,8 +515,15 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				}
 				want := map[string]string{"direct": "direct verified result", "direct-deny": "direct blocked", "apply": "reviewed verified result", "revise": "reviewed verified result", "deny": "reviewed blocker", "steer": "reviewed new instructions", "queue": "account changed"}[action]
 				applied := action == "apply" || action == "retry" || action == "direct"
+				repair := action == "takeover" || action == "rework"
+				wantReview := `"status":"completed"`
+				if repair {
+					want = "planner verified repair"
+					wantReview = `"status":"blocked"`
+				}
 				var uses, results, patches int
-				var planID, final string
+				var planID, reviewID, final string
+				var reviews, reviewResults int
 				for _, msg := range turn.Messages {
 					if msg.Role == store.RoleAssistant && msg.Kind == store.MessageKindText && msg.Text != "" {
 						final = msg.Text
@@ -499,10 +533,10 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					}
 					for _, p := range msg.Parts {
 						if lead == api && worker == api && action == "apply" &&
-							(p.Name == tool.FilePatch && p.CallID != livePatch || p.Name == "builtin_exit_plan_mode" && p.CallID != livePlan) {
+							(p.Name == tool.FilePatch && p.CallID != livePatch || p.Name == "builtin_handoff_execution" && p.CallID != livePlan) {
 							t.Fatalf("history disagrees with live tool %s: %q", p.Name, p.CallID)
 						}
-						if p.Name == "builtin_exit_plan_mode" {
+						if p.Name == "builtin_handoff_execution" {
 							if p.Type == store.ContentPartToolUse {
 								uses++
 								planID = p.CallID
@@ -511,12 +545,38 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 								results++
 							}
 						}
+						if p.Name == "builtin_submit_review" {
+							if p.Type == store.ContentPartToolUse && p.CallID != "" && p.CallID != planID {
+								reviews++
+								reviewID = p.CallID
+							}
+							if p.Type == store.ContentPartToolResult && p.CallID == reviewID && p.Ok == !repair && strings.Contains(p.Content, wantReview) {
+								reviewResults++
+							}
+						}
 						if p.Name == tool.FilePatch && p.Type == store.ContentPartToolUse {
 							patches++
 						}
 					}
 				}
 				wantPlans := 1
+				wantReviews := 0
+				if action == "apply" || action == "revise" || action == "retry" || repair {
+					wantReviews = 1
+				}
+				if action == "rework" {
+					wantPlans, wantReviews = 2, 2
+				}
+				if repair && !slices.ContainsFunc(store.PlanningMessages(turn.Messages), func(m *store.Message) bool {
+					return slices.ContainsFunc(m.Parts, func(p store.ContentPart) bool {
+						return p.Name == tool.FilePatch && p.Type == store.ContentPartToolResult && p.Ok
+					})
+				}) {
+					t.Fatal("the planner's repair was missing from its own history")
+				}
+				if reviews != wantReviews || reviewResults != wantReviews {
+					t.Fatalf("review submissions=%d results=%d, want %d", reviews, reviewResults, wantReviews)
+				}
 				if action == "direct" {
 					wantPlans = 0
 				}
@@ -531,6 +591,30 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				}
 				if uses != wantPlans || results != wantPlans || final != want || (action == "unfinished" || action == "queue") && patches != 0 {
 					t.Fatalf("uses=%d results=%d edits=%d final=%q", uses, results, patches, final)
+				}
+				if action == "apply" || action == "direct" || action == "direct-deny" || action == "unfinished" {
+					response := req(t, http.MethodGet, server.URL+"/sessions/"+sid+"/usage", nil)
+					usage := decodeJSON[engine.SessionUsageInfo](t, response)
+					if response.StatusCode != http.StatusOK {
+						t.Fatalf("usage endpoint status %d", response.StatusCode)
+					}
+					if action == "apply" {
+						agyUsage := store.TurnTokenUsage{InputUncachedTokens: 7, InputCachedTokens: 3, OutputContentTokens: 2, OutputReasoningTokens: 5}
+						codexPlan := store.TurnTokenUsage{InputUncachedTokens: 132, InputCachedTokens: 44, CacheCreationTokens: 22, OutputContentTokens: 11, OutputReasoningTokens: 11}
+						codexWork := store.TurnTokenUsage{InputUncachedTokens: 60, InputCachedTokens: 20, CacheCreationTokens: 10, OutputContentTokens: 5, OutputReasoningTokens: 5}
+						want := []store.TurnRoleUsage{
+							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: lead.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan}[lead]},
+							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexWork}[worker]},
+						}
+						if !slices.EqualFunc(usage.LastTurnRoleUsage, want, func(a, b store.TurnRoleUsage) bool {
+							return a.Role == b.Role && a.Provider == b.Provider && a.Model == b.Model &&
+								(a.Tokens == nil && b.Tokens == nil || a.Tokens != nil && b.Tokens != nil && *a.Tokens == *b.Tokens)
+						}) {
+							t.Fatalf("role usage %+v, want %+v", usage.LastTurnRoleUsage, want)
+						}
+					} else if len(usage.LastTurnRoleUsage) != 0 {
+						t.Fatalf("unused handoff had role usage: %+v", usage.LastTurnRoleUsage)
+					}
 				}
 				if action == "apply" && lead == worker && lead != api {
 					usage, err := db.SessionUsage(ctx, sid)
@@ -548,10 +632,11 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					}
 				}
 				contents, err := os.ReadFile(file)
-				if err != nil || (applied && (string(contents) != "verified\n" || len(turn.FileChanges) != 1 || patches != 1)) || (!applied && (string(contents) != "original\n" || len(turn.FileChanges) != 0)) {
+				changed := applied || repair
+				if err != nil || (changed && (string(contents) != "verified\n" || len(turn.FileChanges) != 1 || patches != 1)) || (!changed && (string(contents) != "original\n" || len(turn.FileChanges) != 0)) {
 					t.Fatalf("file %q changes %v err %v", contents, turn.FileChanges, err)
 				}
-				if action == "apply" || action == "direct" {
+				if action == "apply" || action == "direct" || repair {
 					replayer := turnfiles.NewReplayer(db)
 					revision := turn.FileChangeRevision
 					for _, step := range []struct {
@@ -1078,6 +1163,9 @@ func TestLocalAgentHostMCP(t *testing.T) {
 			continue
 		}
 		for _, server := range msg.Params.Servers {
+			if server.Name != "pudding_host" {
+				t.Fatalf("ACP host name = %q", server.Name)
+			}
 			for _, env := range server.Env {
 				if env.Name == "PUDDING_MCP_HOST_TOKEN" {
 					secret = env.Value
@@ -1108,6 +1196,9 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	status, initialized := call(secret, "initialize", map[string]any{})
 	if status != http.StatusOK {
 		t.Fatalf("host initialize: %d", status)
+	}
+	if info := initialized["result"].(map[string]any)["serverInfo"].(map[string]any); info["name"] != "pudding_host" {
+		t.Fatalf("host serverInfo = %v", info)
 	}
 	if instructions, _ := initialized["result"].(map[string]any)["instructions"].(string); !strings.Contains(instructions, prompt.SessionLinkInstruction) {
 		t.Fatalf("host initialization omitted conversation links: %s", instructions)
@@ -1255,9 +1346,9 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if result := present("cat.png"); result["isError"] != true {
 		t.Fatal("symlinked session directory delivered a different session's artifact")
 	}
-	// Agents naturally search for "file read" before knowing builtin_file_read.
+	// Agents naturally search for "file read" before knowing builtin_file_slice.
 	// All words must match, while an exact name still selects only that tool.
-	for _, query := range []string{"file read", "BuIlTiN_fIlE_rEaD", "file no-such-operation"} {
+	for _, query := range []string{"file read", "BuIlTiN_fIlE_sLiCe", "file no-such-operation"} {
 		var catalog struct{ Matches []debugMCPTool }
 		if err := json.Unmarshal([]byte(hostText("discover_tools", map[string]string{"query": query})), &catalog); err != nil {
 			t.Fatal(err)
@@ -1270,8 +1361,8 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		}
 		found := false
 		for _, match := range catalog.Matches {
-			found = found || match.Name == tool.FileRead
-			if query == "BuIlTiN_fIlE_rEaD" {
+			found = found || match.Name == tool.FileSlice
+			if query == "BuIlTiN_fIlE_sLiCe" {
 				if !json.Valid(match.InputSchema) {
 					t.Fatalf("exact query omitted the schema: %+v", match)
 				}
@@ -1279,7 +1370,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 				t.Fatalf("keyword discovery returned a verbose definition: %+v", match)
 			}
 		}
-		if !found || (query == "BuIlTiN_fIlE_rEaD" && len(catalog.Matches) != 1) {
+		if !found || (query == "BuIlTiN_fIlE_sLiCe" && len(catalog.Matches) != 1) {
 			t.Fatalf("query %q did not find the required tool: %+v", query, catalog.Matches)
 		}
 	}
@@ -1357,7 +1448,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	if text := hostText("discover_tools", map[string]any{}); !strings.Contains(text, "HOST_RULE_V1") || !strings.Contains(text, "HOST_USER_V1") || !strings.Contains(text, "host-refresh") {
 		t.Fatalf("initial rules or skill catalog missing: %s", text)
 	}
-	batchText := hostText("discover_tools", map[string]any{"queries": []string{tool.FileRead, tool.FileSlice, tool.FileRead}})
+	batchText := hostText("discover_tools", map[string]any{"queries": []string{tool.FileSearch, tool.FileSlice, tool.FileSearch}})
 	var batchCatalog struct {
 		Matches             []debugMCPTool `json:"matches"`
 		ProjectInstructions *string        `json:"projectInstructions"`
@@ -1376,12 +1467,12 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		}
 		batchNames[match.Name] = true
 	}
-	if !batchNames[tool.FileRead] || !batchNames[tool.FileSlice] {
+	if !batchNames[tool.FileSearch] || !batchNames[tool.FileSlice] {
 		t.Fatalf("batch queries missing expected tools: %+v", batchCatalog.Matches)
 	}
 	tooManyQueries := make([]string, 17)
 	for i := range tooManyQueries {
-		tooManyQueries[i] = tool.FileRead
+		tooManyQueries[i] = tool.FileSlice
 	}
 	if status, out := call(secret, "tools/call", map[string]any{"name": "discover_tools", "arguments": map[string]any{"queries": tooManyQueries}}); status != 200 || out["result"].(map[string]any)["isError"] != true {
 		t.Fatalf("expected >16 queries rejected: %d %+v", status, out)
@@ -1397,7 +1488,7 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	}
 	for _, text := range []string{
 		business(tool.FileList, map[string]string{"scope": "project", "path": "."}),
-		hostText("discover_tools", map[string]any{"query": tool.FileRead}),
+		hostText("discover_tools", map[string]any{"query": tool.FileSlice}),
 	} {
 		if strings.Contains(text, "HOST_RULE_V2") || strings.Contains(text, "projectInstructions") || strings.Contains(text, "HOST_SKILL_V2") {
 			t.Fatalf("unchanged instructions repeated: %s", text)
@@ -1503,10 +1594,10 @@ func TestLocalAgentHostMCP(t *testing.T) {
 		t.Fatalf("next turn did not refresh selected instructions: %s", text)
 	}
 	writeUserPrompt("")
-	if text := hostText("discover_tools", map[string]any{"query": tool.FileRead}); !strings.Contains(text, `"userInstructions":""`) || strings.Contains(text, "HOST_USER_V3") {
+	if text := hostText("discover_tools", map[string]any{"query": tool.FileSlice}); !strings.Contains(text, `"userInstructions":""`) || strings.Contains(text, "HOST_USER_V3") {
 		t.Fatalf("clearing pudding.md must deliver an empty userInstructions update once: %s", text)
 	}
-	if text := hostText("discover_tools", map[string]any{"query": tool.FileRead}); strings.Contains(text, "userInstructions") {
+	if text := hostText("discover_tools", map[string]any{"query": tool.FileSlice}); strings.Contains(text, "userInstructions") {
 		t.Fatalf("cleared userInstructions repeated unexpectedly: %s", text)
 	}
 	if text := hostText("discover_tools", map[string]any{}); strings.Contains(text, "userInstructions") || strings.Contains(text, "HOST_USER_V3") {

@@ -12,7 +12,7 @@ func TestReadAndCodeToolsRejectMalformedArguments(t *testing.T) {
 	runner := NewBuiltinRunner()
 	t.Cleanup(func() { _ = runner.Close() })
 	root := t.TempDir()
-	for _, name := range []string{FileList, FileStat, FileRead, FileSlice, FileSearch, CodeSymbols, CodeDefinition, CodeReferences, CodeDiagnostics, CodeRename} {
+	for _, name := range []string{FileList, FileStat, FileSlice, FileSearch, CodeSymbols, CodeDefinition, CodeReferences, CodeDiagnostics, CodeRename} {
 		for _, tc := range []struct{ raw, kind, field string }{
 			{`{"scope":"project","start_line":100}`, "unknown_field", "start_line"},
 			{`{"Scope":"project"}`, "unknown_field", "Scope"},

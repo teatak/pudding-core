@@ -28,7 +28,7 @@ func TestParallelFileReadsPreserveOrderAndBarriers(t *testing.T) {
 			var parts turnPartAccumulator
 			// The fifth read must wait for the first batch. A write separates the
 			// next two reads and must remain a barrier, even for different paths.
-			names := []string{tool.FileRead, tool.FileSlice, tool.FileList, tool.FileSearch, tool.FileRead, tool.FileWrite, tool.FileRead, tool.FileSlice}
+			names := []string{tool.FileSlice, tool.FileSearch, tool.FileList, tool.FileSlice, tool.FileSlice, tool.FileWrite, tool.FileSlice, tool.FileList}
 			for index, name := range names {
 				id := fmt.Sprint(index)
 				releases[id] = make(chan struct{})
@@ -134,12 +134,12 @@ func TestParallelFileReadsPreserveOrderAndBarriers(t *testing.T) {
 }
 
 func TestParallelFileReadsOnlyUseAllowedBuiltins(t *testing.T) {
-	for _, call := range []tool.Call{{Name: tool.CommandRun}, {Name: tool.FileWrite}, {Name: tool.PluginLoad}, {Name: tool.FileRead}} {
+	for _, call := range []tool.Call{{Name: tool.CommandRun}, {Name: tool.FileWrite}, {Name: tool.PluginLoad}, {Name: tool.FileSlice}} {
 		if parallelFileRead(call, nil) {
 			t.Fatalf("unavailable tool admitted: %s", call.Name)
 		}
 	}
-	if parallelFileRead(tool.Call{Name: tool.FileRead}, []provider.ToolDef{{Name: tool.FileRead, PluginID: "custom"}}) {
+	if parallelFileRead(tool.Call{Name: tool.FileSlice}, []provider.ToolDef{{Name: tool.FileSlice, PluginID: "custom"}}) {
 		t.Fatal("plugin tool admitted")
 	}
 }

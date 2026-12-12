@@ -1,6 +1,9 @@
 package tool
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 const (
 	patchRecoveryMaxCandidates = 5
@@ -22,6 +25,7 @@ type patchHunkRecovery struct {
 	NearCandidatesTruncated bool                       `json:"nearCandidatesTruncated,omitempty"`
 	Mismatch                *patchHunkMismatch         `json:"mismatch,omitempty"`
 	Context                 []patchRecoveryContextLine `json:"context"`
+	incompleteLastLine      bool
 }
 
 type patchRecoveryCandidate struct {
@@ -68,15 +72,49 @@ func newPatchHunkError(reason, detail, path string, index int, hunk patchHunkArg
 		}
 	}
 	center := hunk.requestedStartLine() - 1
+	checkLastLine := hunk.oldEndings == nil && count == 0 && len(recovery.NearCandidates) == 0 &&
+		len(oldLines) > 0 && strings.TrimSpace(oldLines[len(oldLines)-1]) != ""
+	if checkLastLine && hunk.StartLine == nil {
+		if start := patchIncompleteBlockStart(lines, oldLines); start >= 0 {
+			center = start
+			mismatchOffset = len(oldLines) - 1
+		}
+	}
 	if mismatchOffset >= 0 {
 		center += mismatchOffset
 		mismatch := &patchHunkMismatch{Line: center + 1}
-		mismatch.Expected, mismatch.ExpectedTruncated = truncateUTF8Bytes(oldLines[mismatchOffset], patchRecoveryLineBytes)
-		mismatch.Actual, mismatch.ActualTruncated = truncateUTF8Bytes(lines[center].text, patchRecoveryLineBytes)
+		expected, actual := oldLines[mismatchOffset], lines[center].text
+		mismatch.Expected, mismatch.ExpectedTruncated = truncateUTF8Bytes(expected, patchRecoveryLineBytes)
+		mismatch.Actual, mismatch.ActualTruncated = truncateUTF8Bytes(actual, patchRecoveryLineBytes)
 		recovery.Mismatch = mismatch
+		if checkLastLine && mismatchOffset == len(oldLines)-1 && strings.HasPrefix(actual, expected) {
+			recovery.incompleteLastLine = true
+			detail = fmt.Sprintf("hunk %d in %s ends partway through line %d. Edits require complete lines.", index+1, path, mismatch.Line)
+		}
 	}
 	recovery.Context = patchRecoveryContext(lines, center)
 	return &patchError{reason: reason, detail: detail, recovery: recovery}
+}
+
+// Called only after whole-line matching failed. A unique prefix can locate
+// the diagnostic, but must never become a candidate for automatic relocation.
+func patchIncompleteBlockStart(lines []patchTextLine, oldLines []string) int {
+	if len(oldLines) > len(lines) {
+		return -1
+	}
+	// Anchor at a line boundary, independent of LF/CRLF and final newline.
+	var source strings.Builder
+	for _, line := range lines {
+		source.WriteByte('\n')
+		source.WriteString(line.text)
+	}
+	block := "\n" + strings.Join(oldLines, "\n")
+	text := source.String()
+	start := strings.Index(text, block)
+	if start < 0 || start != strings.LastIndex(text, block) {
+		return -1
+	}
+	return strings.Count(text[:start], "\n")
 }
 
 func patchRecoveryContext(lines []patchTextLine, center int) []patchRecoveryContextLine {
@@ -91,6 +129,12 @@ func patchRecoveryContext(lines []patchTextLine, center int) []patchRecoveryCont
 }
 
 func (r *patchHunkRecovery) hint() string {
+	if r.incompleteLastLine {
+		if r.Mismatch.ActualTruncated {
+			return fmt.Sprintf("No files were changed. Read the complete line %d with builtin_file_slice (order=natural) before retrying. Do not copy truncated text.", r.Mismatch.Line)
+		}
+		return "No files were changed. If this is the intended location, use the full line in recovery.mismatch.actual for the last line of old_text or old_lines. Preserve any unchanged suffix in new_text or new_lines."
+	}
 	if r.ExactMatchCount == 1 && !r.CandidatesTruncated && len(r.Candidates) == 1 {
 		complete := true
 		for _, line := range r.Candidates[0].Context {

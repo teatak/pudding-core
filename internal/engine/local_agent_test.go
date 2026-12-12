@@ -188,6 +188,14 @@ func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
 	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "original", ClientMessageID: "request", UserMessageID: "message", UserText: "describe the image", UserParts: []store.ContentPart{store.AttachmentPart(image)}}); err != nil {
 		t.Fatal(err)
 	}
+	// A saved handoff from before the tool rename must still reach the planner.
+	const saved = `{"status":"completed","summary":"inspected image"}`
+	if _, err := st.AppendTurnOutput(ctx, store.AppendTurnOutputInput{TurnID: "original", Parts: []store.ContentPart{
+		{Type: store.ContentPartToolUse, Name: "builtin_exit_plan_mode", CallID: "old", Args: json.RawMessage(`{"plan":"Inspect image"}`)},
+		{Type: store.ContentPartToolResult, Name: "builtin_exit_plan_mode", CallID: "old", Ok: true, Content: saved},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	previous := "original"
 	for _, attempt := range []string{"first retry", "second retry"} {
 		if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: previous, Status: store.TurnFailed}); err != nil {
@@ -219,7 +227,7 @@ func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
 			got = append(got, b.Text)
 		}
 	}
-	want := []string{"second retry", "Original request for this retry (inspect saved results before repeating actions):", "data:image/png;base64,aW1hZ2U=", "describe the image", "focus on the bicycle"}
+	want := []string{"second retry", "Original request for this retry (inspect saved results before repeating actions):", "data:image/png;base64,aW1hZ2U=", "describe the image", "Saved execution receipt for this retry:\n" + saved, "focus on the bicycle"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("retry input: got %q, want %q", got, want)
 	}
@@ -901,6 +909,8 @@ func TestLocalAgentHostTools(t *testing.T) {
 	if turn.TurnID != first.TurnID {
 		t.Fatal("host created an extra turn")
 	}
+	// This fixture calls the engine directly without an HTTP MCP transport.
+	e.MarkLocalHostInitialized(secret)
 	for i := 0; i < 2; i++ {
 		reply, err := e.CallLocalHost(ctx, turn, tool.TimeGetCurrent, json.RawMessage(`{"timezone":"UTC"}`))
 		if err != nil || !reply.Result.Ok {
@@ -1018,7 +1028,7 @@ func TestLocalAgentHostTools(t *testing.T) {
 	if !e.LocalHostIsAntigravity(secret) {
 		t.Fatal("antigravity host flag should be true")
 	}
-	codexSecret := e.registerLocalHost("codex", "pudding", false)
+	codexSecret := e.registerLocalHost("codex", false)
 	defer e.revokeLocalHost(codexSecret)
 	if e.LocalHostIsAntigravity(codexSecret) {
 		t.Fatal("non-antigravity host flag should be false")
@@ -1032,31 +1042,40 @@ func TestLocalAgentHostTools(t *testing.T) {
 func TestLocalAgentHostPermissionScope(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	host := &localAgentHost{sessionID: "session", name: "pudding_host_current", turn: &LocalHostTurn{TurnID: "turn", Context: ctx}}
+	host := &localAgentHost{sessionID: "session", antigravity: true, turn: &LocalHostTurn{TurnID: "turn", Context: ctx}}
 	e := &Engine{localHosts: map[string]*localAgentHost{"owned": host}}
-	permission := acp.Permission{ToolCall: acp.Update{Name: "mcp_pudding_host_current_run_tool"}, Options: []acp.PermissionOption{{ID: "one", Kind: "allow_once"}, {ID: "forever", Kind: "allow_always"}}}
+	permission := acp.Permission{ToolCall: acp.Update{Name: "mcp_pudding_host_run_tool"}, Options: []acp.PermissionOption{{ID: "one", Kind: "allow_once"}, {ID: "forever", Kind: "allow_always"}}}
+	if _, ok := e.localHostPermission("session", "turn", "owned", permission); ok {
+		t.Fatal("a matching name without an authenticated MCP connection was accepted")
+	}
+	handoff := context.WithValue(ctx, orchestrationKey{}, &orchestration{})
+	if out := e.requestLocalPermission(handoff, "session", "turn", "owned", permission); out.Outcome != "cancelled" {
+		t.Fatalf("unverified gateway during handoff: %+v", out)
+	}
+	e.MarkLocalHostInitialized("owned")
 	for _, tc := range []struct {
 		name, sid, tid, secret, tool, rawInput string
 		want                                   bool
 	}{
 		{"current gateway", "session", "turn", "owned", permission.ToolCall.Name, "", true},
-		{"catalog", "session", "turn", "owned", "mcp_pudding_host_current_discover_tools", "", true},
-		{"lazy current gateway", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current","ToolName":"run_tool","Arguments":{"tool":"builtin_file_list","arguments":{}}}`, true},
-		{"lazy catalog", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current","ToolName":"discover_tools","Arguments":{}}`, true},
+		{"catalog", "session", "turn", "owned", "mcp_pudding_host_discover_tools", "", true},
+		{"lazy current gateway", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host","ToolName":"run_tool","Arguments":{"tool":"builtin_file_list","arguments":{}}}`, true},
+		{"lazy catalog", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host","ToolName":"discover_tools","Arguments":{}}`, true},
 		{"lazy other server", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_old","ToolName":"run_tool"}`, false},
 		{"lazy external server", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding","ToolName":"run_tool"}`, false},
-		{"lazy other tool", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current","ToolName":"shell"}`, false},
+		{"lazy other tool", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host","ToolName":"shell"}`, false},
 		{"lazy empty input", "session", "turn", "owned", "call_mcp_tool", "", false},
 		{"lazy malformed input", "session", "turn", "owned", "call_mcp_tool", "{bad", false},
-		{"lazy missing fields", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host_current"}`, false},
-		{"lazy lowercase keys", "session", "turn", "owned", "call_mcp_tool", `{"serverName":"pudding_host_current","toolName":"run_tool"}`, false},
-		{"non-mcp call with host payload", "session", "turn", "owned", "run_command", `{"ServerName":"pudding_host_current","ToolName":"run_tool"}`, false},
+		{"lazy missing fields", "session", "turn", "owned", "call_mcp_tool", `{"ServerName":"pudding_host"}`, false},
+		{"lazy lowercase keys", "session", "turn", "owned", "call_mcp_tool", `{"serverName":"pudding_host","toolName":"run_tool"}`, false},
+		{"non-mcp call with host payload", "session", "turn", "owned", "run_command", `{"ServerName":"pudding_host","ToolName":"run_tool"}`, false},
 		{"other session", "other", "turn", "owned", permission.ToolCall.Name, "", false},
 		{"previous turn", "session", "old", "owned", permission.ToolCall.Name, "", false},
 		{"revoked connection", "session", "turn", "revoked", permission.ToolCall.Name, "", false},
 		{"previous server", "session", "turn", "owned", "mcp_pudding_host_old_run_tool", "", false},
+		{"external server", "session", "turn", "owned", "mcp_pudding_run_tool", "", false},
 		{"external session gateway", "session", "turn", "owned", "mcp_pudding_pudding_session_call", "", false},
-		{"other tool", "session", "turn", "owned", "mcp_pudding_host_current_shell", "", false},
+		{"other tool", "session", "turn", "owned", "mcp_pudding_host_shell", "", false},
 		{"native title looks like host", "session", "turn", "owned", "run_command", "", false},
 		{"empty name", "session", "turn", "owned", "", "", false},
 	} {
@@ -1861,9 +1880,12 @@ func TestLocalHostPromptCodeSearchGuidanceScope(t *testing.T) {
 		if err := ms.CreateSession(ctx, &store.Session{ID: tc.id, Provider: acp.Provider, Model: "flash", ProjectID: tc.projectID, ActiveMode: tc.mode}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := e.localHostPrompt(ctx, &LocalHostTurn{SessionID: tc.id, TurnID: "turn-1"}, "pudding_host_test", tc.antigravity)
+		got, err := e.localHostPrompt(ctx, &LocalHostTurn{SessionID: tc.id, TurnID: "turn-1"}, tc.antigravity)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.id, err)
+		}
+		if !strings.Contains(got, "The pudding_host MCP server") {
+			t.Fatalf("%s: host instructions missing the injected server name", tc.id)
 		}
 		hasSearch := strings.Contains(got, "builtin_file_search") && strings.Contains(got, "builtin_code_*")
 		if hasSearch != tc.wantSearch {

@@ -2220,6 +2220,7 @@ type FinishTurnResult struct {
 type UsageRecordInput struct {
 	// AccountingOnly charges session/turn totals without replacing the normal request snapshot.
 	AccountingOnly        bool
+	TurnRole              TurnUsageRole
 	TurnID                string
 	OccurredAt            time.Time
 	Provider              string
@@ -2257,6 +2258,21 @@ type TurnTokenUsage struct {
 	OutputReasoningTokens int `json:"outputReasoningTokens"`
 }
 
+type TurnUsageRole string
+
+const (
+	TurnUsagePlanner  TurnUsageRole = "planner"
+	TurnUsageExecutor TurnUsageRole = "executor"
+	TurnUsageOther    TurnUsageRole = "other"
+)
+
+type TurnRoleUsage struct {
+	Role     TurnUsageRole   `json:"role"`
+	Provider string          `json:"provider"`
+	Model    string          `json:"model"`
+	Tokens   *TurnTokenUsage `json:"tokens"`
+}
+
 type SessionUsageStat struct {
 	ContextUsageInvalidated         bool      `json:"contextUsageInvalidated"`
 	SessionID                       string    `json:"sessionID"`
@@ -2277,7 +2293,8 @@ type SessionUsageStat struct {
 	UpdatedAt                       time.Time `json:"updatedAt"`
 
 	// A completed conversation turn with reported usage. Nil means its cost is unknown.
-	LastTurnUsage *TurnTokenUsage `json:"lastTurnUsage"`
+	LastTurnUsage     *TurnTokenUsage `json:"lastTurnUsage"`
+	LastTurnRoleUsage []TurnRoleUsage `json:"lastTurnRoleUsage,omitempty"`
 }
 
 func (s SessionUsageStat) LastInputTokens() int {
@@ -2560,6 +2577,8 @@ type Store interface {
 	// RecordSessionUsage 把一次 provider request 的原始预估与实测用量写入
 	// session 统计；二者必须来自同一个 provider payload。
 	RecordSessionUsage(ctx context.Context, sessionID string, in UsageRecordInput) (*SessionUsageStat, error)
+	// MarkTurnHandoff records the two model identities at the first accepted handoff.
+	MarkTurnHandoff(ctx context.Context, turnID, executorProvider, executorModel string) error
 	// SessionUsage 返回 session 最近一次与累计 token 用量;无用量时返回零统计。
 	SessionUsage(ctx context.Context, sessionID string) (*SessionUsageStat, error)
 	// RunningTurn 返回 session 当前 running 的 turn,无则 ErrNotFound。

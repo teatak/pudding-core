@@ -95,7 +95,7 @@ func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 		AssistantProject, AssistantTaskDispatch, AssistantTaskList, AssistantTaskSend, AssistantRename, AssistantMemory, AssistantUserName,
 		ScheduledTask, TimeGetCurrent, HistorySearch, HistoryGetMessage, SkillRead, WeatherGet, SetTurnTopic,
 		RequestCapability, SetNextPrompt, PlanUpdate, CommandRun, CommandSession, MediaRead,
-		FileList, FileRead, AttachmentExport, AttachmentPresent, TempWorkspace, FileStat, FileSearch, FileSlice,
+		FileList, AttachmentExport, AttachmentPresent, TempWorkspace, FileStat, FileSearch, FileSlice,
 		FileWrite, FilePatch, FileDelete, FileMove, FileCopy,
 		GitStatus, GitDiff, GitLog, GitStage, GitUnstage, GitCommit,
 		CodeSymbols, CodeDefinition, CodeReferences, CodeDiagnostics, CodeRename,
@@ -150,13 +150,13 @@ func TestFileToolDescriptionsExplainLineSafePatchWorkflow(t *testing.T) {
 	for _, definition := range BuiltinDefinitions() {
 		descriptions[definition.Name] = definition.Description
 	}
-	if !strings.Contains(descriptions[FileRead], "direct line counting is acceptable") || !strings.Contains(descriptions[FileRead], "long, truncated, or unfamiliar files") {
-		t.Fatalf("file read must redirect line-based edits to numbered tools: %q", descriptions[FileRead])
+	if !strings.Contains(descriptions[FileSlice], "nextStart") || !strings.Contains(descriptions[FileSlice], "partial slice") {
+		t.Fatalf("file slice must explain continuation and partial reads: %q", descriptions[FileSlice])
 	}
 	if !strings.Contains(descriptions[FileSlice], "numberedContent") || !strings.Contains(descriptions[FileSlice], "old_lines") {
 		t.Fatalf("file slice must explain how to construct patch hunks: %q", descriptions[FileSlice])
 	}
-	if !strings.Contains(descriptions[FilePatch], "builtin_file_slice.numberedContent") || !strings.Contains(descriptions[FilePatch], "short complete builtin_file_read") || !strings.Contains(descriptions[FilePatch], "fresh numbered slice") {
+	if !strings.Contains(descriptions[FilePatch], "builtin_file_slice.numberedContent") || !strings.Contains(descriptions[FilePatch], "include_hash=true") || !strings.Contains(descriptions[FilePatch], "fresh numbered slice") {
 		t.Fatalf("file patch must explain the line-safe workflow: %q", descriptions[FilePatch])
 	}
 }

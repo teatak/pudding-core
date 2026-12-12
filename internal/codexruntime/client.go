@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -49,8 +50,6 @@ type Client struct {
 	seq       int
 	queued    []message
 }
-
-const HostName = "pudding"
 
 // Open keeps the account helper and the MCP host on separate credentials.
 func Open(ctx context.Context, binary, home, cwd string, token func() (string, error), hostToken string) (*Client, error) {
@@ -327,9 +326,9 @@ func (c *Client) openThread(ctx context.Context, prior, cwd, model, hostURL stri
 		}
 	}
 	if hostURL != "" {
-		req["config"] = map[string]any{"mcp_servers": map[string]any{HostName: map[string]any{
+		req["config"] = map[string]any{"mcp_servers": map[string]any{agenthost.Name: map[string]any{
 			"url": hostURL, "bearer_token_env_var": "PUDDING_MCP_HOST_TOKEN",
-			"enabled_tools": []string{"discover_tools", "run_tool"}, "default_tools_approval_mode": "approve",
+			"enabled_tools": []string{agenthost.DiscoverTools, agenthost.RunTool}, "default_tools_approval_mode": "approve",
 			"required": true, "tool_timeout_sec": 3600,
 		}}}
 	}

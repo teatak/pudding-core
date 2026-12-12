@@ -58,8 +58,8 @@ func TestCloneSessionWithTempAttachmentKeepsIndependentTempFiles(t *testing.T) {
 	if _, err := st.FinishTurn(context.Background(), store.FinishTurnInput{
 		TurnID: "read_temp_turn", Status: store.TurnCompleted,
 		AssistantParts: []store.ContentPart{
-			{Type: store.ContentPartToolUse, CallID: "read_temp", Name: "builtin_file_read", Args: toolArgs},
-			{Type: store.ContentPartToolResult, CallID: "read_temp", Name: "builtin_file_read", Ok: true, Content: strings.Join([]string{uploaded.AttachmentKey, uploaded.URL, toolPath}, "\n")},
+			{Type: store.ContentPartToolUse, CallID: "read_temp", Name: "builtin_file_slice", Args: toolArgs},
+			{Type: store.ContentPartToolResult, CallID: "read_temp", Name: "builtin_file_slice", Ok: true, Content: strings.Join([]string{uploaded.AttachmentKey, uploaded.URL, toolPath}, "\n")},
 			{Type: store.ContentPartText, Text: historyText},
 		},
 	}); err != nil {

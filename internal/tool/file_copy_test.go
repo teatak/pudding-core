@@ -33,7 +33,7 @@ func TestFileCopyAcrossScopes(t *testing.T) {
 			}
 			for _, endpoint := range []map[string]string{{"scope": tc.fromScope, "path": tc.fromPath}, {"scope": tc.toScope, "path": tc.toPath}} {
 				readArgs, _ := json.Marshal(endpoint)
-				read := runner.Call(context.Background(), Call{Name: FileRead, Args: readArgs, ProjectDirs: []string{project, second}})
+				read := runner.Call(context.Background(), Call{Name: FileSlice, Args: readArgs, ProjectDirs: []string{project, second}})
 				if !read.Ok || decodeToolResult(t, read)["content"] != "<h1>hello</h1>" {
 					t.Fatal(read.Content)
 				}

@@ -115,13 +115,11 @@ func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 				if opt.ID != "mode" {
 					continue
 				}
-				hasMode := func(mode string) bool {
-					return slices.ContainsFunc(opt.Options, func(c acp.Choice) bool { return c.Value == mode })
-				}
+				hasDefault := slices.ContainsFunc(opt.Options, func(c acp.Choice) bool { return c.Value == "default" })
 				for i, model := range out.Models {
 					if regularAgyModel(model.ID, model.DisplayName) {
-						out.Models[i].CanPlan = hasMode("default") && hasMode("plan")
-						out.Models[i].CanExecute = hasMode("default")
+						out.Models[i].CanPlan = hasDefault
+						out.Models[i].CanExecute = hasDefault
 					}
 				}
 			}
@@ -155,7 +153,6 @@ type localAgentRuntime struct {
 	client               *acp.Client
 	state                *store.LocalAgentState
 	hostSecret           string
-	hostName             string
 	fullAccess           bool // process startup flags, scoped to this conversation
 	readOnlyProjects     []string
 	sendWorkingDirectory bool // first prompt after restoring an existing agy conversation
@@ -490,9 +487,6 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		r.readOnlyProjects = readOnlyProjects
 		r.sendWorkingDirectory = agentID != ""
 		r.hostSecret = secret
-		if len(servers) > 0 {
-			r.hostName = servers[0].Name
-		}
 		r.state = &state
 		if !executor && agentID == "" && reason != "" {
 			if err := e.store.RecordLocalAgentContext(ctx, id, turnID, store.LocalAgentContext{Reason: reason}); err != nil {
@@ -704,7 +698,7 @@ func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newConte
 				// turn then falls outside localPendingHistory, but its receipt is
 				// still needed to distinguish completed work from a pending plan.
 				for _, part := range message.Parts {
-					if part.Type == store.ContentPartToolResult && part.Name == exitPlanTool {
+					if part.Type == store.ContentPartToolResult && (part.Name == handoffExecutionTool || part.Name == legacyExitPlanTool) {
 						original = append(original, store.TextPart("Saved execution receipt for this retry:\n"+part.Content)...)
 					}
 				}
@@ -835,14 +829,14 @@ func (r *localAgentRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn,
 	}
 	prepCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	var err error
-	if explicit != nil && !parts.execution {
+	if explicit != nil && parts.execution == nil {
 		// Review must use the live planner, never a restored or new conversation.
 		if r.client == nil || !r.client.Alive() {
 			cancel()
 			return failed(errors.New("Antigravity planner is no longer available for review"))
 		}
 		var options []acp.ConfigOption
-		options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", "", "plan")
+		options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", "", "default")
 		if err == nil {
 			err = confirmAgyModel(options, resolved.model)
 		}
@@ -911,7 +905,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: projectDigest, userInstructionsDigest: userDigest,
 	}
 	if r.hostSecret != "" && !answeringQuestion {
-		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, r.hostName, true)
+		hostPrompt, err := e.localHostPrompt(ctx, hostTurn, true)
 		if err != nil {
 			return failed(err)
 		}
@@ -948,7 +942,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			defer active.mu.Unlock()
 			if promptCtx.Err() == nil {
 				active.acceptingSteers = true
-				if parts.execution {
+				if parts.execution != nil {
 					active.checkLocalSteer = nil
 					active.pauseExecutor = stop
 				} else {
@@ -959,7 +953,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		},
 		Steering: active.steerNotify,
 		NextPrompt: func(seal bool) ([]acp.Content, error) {
-			if parts.execution {
+			if parts.execution != nil {
 				if seal {
 					active.stopAcceptingSteers()
 				}
@@ -988,10 +982,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 				if json.Unmarshal(update.Content, &content) != nil || content.Type != "text" {
 					return
 				}
-				if parts.execution {
-					if update.SessionUpdate == "agent_message_chunk" {
-						parts.receipt.WriteString(content.Text)
-					}
+				if parts.execution != nil {
 					return
 				}
 				part := provider.PartText
@@ -1012,10 +1003,6 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 				}
 				call, exists := calls[update.ToolCallID]
 				if !exists {
-					// A late update to an existing tool may follow the final receipt.
-					if parts.execution && update.SessionUpdate == "tool_call" {
-						parts.receipt.Reset()
-					}
 					name := update.Name
 					if name == "" {
 						name = update.Title
@@ -1029,7 +1016,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 					}
 					callID := "acp:" + update.ToolCallID
 					if flow != nil && name != "ask_question" {
-						callID = fmt.Sprintf("acp:%t:%d:%s", parts.execution, len(flow.plans), update.ToolCallID)
+						callID = fmt.Sprintf("acp:%t:%d:%s", parts.execution != nil, len(flow.plans), update.ToolCallID)
 					}
 					call = tool.Call{CallID: callID, Name: "antigravity." + name, Args: args}
 					calls[update.ToolCallID] = call
@@ -1074,12 +1061,9 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 
 			}
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
-			if flow != nil && !isLocalHostGatewayCall(r.hostName, p.ToolCall) {
-				return acp.Outcome{Outcome: "cancelled"}
-			}
 			return e.requestLocalPermission(permissionCtx, id, turnID, r.hostSecret, p)
 		}, Elicit: func(formCtx context.Context, form acp.FormRequest) (acp.FormResponse, error) {
-			if parts.execution {
+			if parts.execution != nil {
 				return acp.FormResponse{Action: "cancel"}, nil
 			}
 			// A fast agent can request a form before Prompt calls Ready.
@@ -1148,7 +1132,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		e.commitLocalHostRules(r.hostSecret, hostTurn)
 		r.state.GuideDigests = hostTurn.guideDigests
 	}
-	if !parts.execution {
+	if parts.execution == nil {
 		if saveErr := e.store.PutLocalAgentState(context.Background(), r.state); saveErr != nil {
 			return failed(saveErr)
 		}

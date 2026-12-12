@@ -447,14 +447,14 @@ func TestBuiltinFileSkillWriteRead(t *testing.T) {
 	}
 
 	read := runner.Call(context.Background(), Call{
-		Name: FileRead,
-		Args: json.RawMessage(`{"scope":"skill","path":"demo/SKILL.md"}`),
+		Name: FileSlice,
+		Args: json.RawMessage(`{"scope":"skill","path":"demo/SKILL.md","include_hash":true}`),
 	})
 	if !read.Ok {
 		t.Fatalf("read should succeed: %+v", read)
 	}
 	payload := decodeToolResult(t, read)
-	if payload["content"] != "hello\nworld\n" {
+	if payload["content"] != "hello\nworld" || payload["contentHash"] != patchContentHash([]byte("hello\nworld\n")) {
 		t.Fatalf("unexpected content: %+v", payload)
 	}
 }
@@ -464,7 +464,7 @@ func TestFileMissingTargetsRemainUnavailableUntilCreated(t *testing.T) {
 		for _, operation := range []struct {
 			name      string
 			recursive bool
-		}{{FileRead, false}, {FileSlice, false}, {FileSearch, false}, {FileList, false}, {FileList, true}} {
+		}{{FileSlice, false}, {FileSearch, false}, {FileList, false}, {FileList, true}} {
 			t.Run(fmt.Sprintf("%s/%s/recursive=%t", scope, operation.name, operation.recursive), func(t *testing.T) {
 				homeDir := t.TempDir()
 				root := filepath.Join(homeDir, "skills")
@@ -597,7 +597,7 @@ func TestBuiltinFilePluginScopeIsReadOnlyAndHidesRuntimeFiles(t *testing.T) {
 	runner := NewBuiltinRunner(WithHomeDir(home))
 
 	read := runner.Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"plugin","path":"example/plugin.yaml"}`),
 	})
 	if !read.Ok || !strings.Contains(read.Content, "Example") {
@@ -611,7 +611,7 @@ func TestBuiltinFilePluginScopeIsReadOnlyAndHidesRuntimeFiles(t *testing.T) {
 		t.Fatalf("hidden App file leaked from list: %+v", list)
 	}
 	hidden := runner.Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"plugin","path":"example/.pudding-mcp-overrides.yaml"}`),
 	})
 	if hidden.Ok {
@@ -698,7 +698,7 @@ func TestBuiltinFileTempScopeHidesCodeScratch(t *testing.T) {
 		t.Fatalf("temp list exposed code scratch: %+v", list)
 	}
 	read := runner.Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":".code/sess_other/secret.txt"}`),
 	})
 	if read.Ok || strings.Contains(read.Content, "private session data") {
@@ -816,7 +816,7 @@ func TestBuiltinFileProjectScopeReadWrite(t *testing.T) {
 	}
 
 	read := runner.Call(context.Background(), Call{
-		Name:        FileRead,
+		Name:        FileSlice,
 		Args:        json.RawMessage(`{"scope":"project","path":"` + filepath.ToSlash(notePath) + `"}`),
 		ProjectDirs: []string{root},
 	})
@@ -939,7 +939,7 @@ func TestBuiltinFileProjectRejectsOutsideRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := NewBuiltinRunner(WithHomeDir(t.TempDir())).Call(context.Background(), Call{
-		Name:        FileRead,
+		Name:        FileSlice,
 		Args:        json.RawMessage(`{"scope":"project","path":"` + filepath.ToSlash(outside) + `"}`),
 		ProjectDirs: []string{root},
 	})
@@ -963,7 +963,7 @@ func TestBuiltinFileProjectSharedTempHint(t *testing.T) {
 		name string
 		args map[string]any
 	}{
-		{name: FileRead, args: map[string]any{"scope": "project", "path": "/tmp/pudding-file-hint-test.txt"}},
+		{name: FileSlice, args: map[string]any{"scope": "project", "path": "/tmp/pudding-file-hint-test.txt"}},
 		{name: FileWrite, args: map[string]any{"scope": "project", "path": "/tmp/pudding-file-hint-test.txt", "content": "x"}},
 	} {
 		raw, _ := json.Marshal(tc.args)
@@ -1038,7 +1038,7 @@ func TestBuiltinFileReadOnlyRootsStrictScopeAndSymlinkBoundary(t *testing.T) {
 	}
 
 	// Single-root relative project reads and root listing remain untouched.
-	if res := call(FileRead, map[string]any{"scope": "project", "path": "readme.txt"}); !res.Ok {
+	if res := call(FileSlice, map[string]any{"scope": "project", "path": "readme.txt"}); !res.Ok {
 		t.Fatalf("relative project read regressed: %+v", res)
 	}
 	if res := call(FileList, map[string]any{"scope": "project", "path": "."}); !res.Ok || strings.Contains(res.Content, ".system") {
@@ -1046,8 +1046,8 @@ func TestBuiltinFileReadOnlyRootsStrictScopeAndSymlinkBoundary(t *testing.T) {
 	}
 
 	// Read-only file tools can inspect current account skills/.system directly.
-	if res := call(FileRead, map[string]any{"scope": "project", "path": skillFile}); !res.Ok || !strings.Contains(res.Content, "openai-docs") {
-		t.Fatalf("file_read on system skill failed: %+v", res)
+	if res := call(FileSlice, map[string]any{"scope": "project", "path": skillFile}); !res.Ok || !strings.Contains(res.Content, "openai-docs") {
+		t.Fatalf("file_slice on system skill failed: %+v", res)
 	}
 	if res := call(FileSlice, map[string]any{"scope": "project", "path": skillFile, "start": 1, "end": 10}); !res.Ok || !strings.Contains(res.Content, "line two") {
 		t.Fatalf("file_slice on system skill failed: %+v", res)
@@ -1104,7 +1104,7 @@ func TestBuiltinFileReadOnlyRootsStrictScopeAndSymlinkBoundary(t *testing.T) {
 		escapeFile,
 		filepath.Join(escapeDir, "secret.txt"),
 	} {
-		for _, name := range []string{FileRead, FileSlice, FileStat} {
+		for _, name := range []string{FileSlice, FileStat} {
 			res := call(name, map[string]any{"scope": "project", "path": denied})
 			if res.Ok || decodeToolResult(t, res)["reason"] != "path_not_authorized" {
 				t.Fatalf("%s must reject %q: %+v", name, denied, res)
@@ -1126,7 +1126,7 @@ func TestBuiltinFileReadOnlyRootsStrictScopeAndSymlinkBoundary(t *testing.T) {
 	}
 	raw, _ := json.Marshal(map[string]any{"scope": "project", "path": symlinkTarget})
 	res := runner.Call(context.Background(), Call{
-		Name:          FileRead,
+		Name:          FileSlice,
 		Args:          raw,
 		ProjectDirs:   []string{project},
 		ReadOnlyRoots: []ReadOnlyRoot{{Root: filepath.Join(symlinkHome, "skills", ".system"), BoundaryDir: symlinkHome}},
@@ -1142,7 +1142,7 @@ func TestBuiltinFileReadOnlyRootsStrictScopeAndSymlinkBoundary(t *testing.T) {
 		t.Fatalf("expected outside path risk for shell cat of skill: %+v ok=%v", risk, ok)
 	}
 	failure, failed := CommandBoundaryFailure(Call{Name: CommandRun, Args: cmdRaw, ProjectDirs: []string{project}, ReadOnlyRoots: roRoots}, risk)
-	if !failed || !strings.Contains(failure.Content, FileRead) || strings.Contains(failure.Content, `"projectDirs"`) {
+	if !failed || !strings.Contains(failure.Content, FileSlice) || strings.Contains(failure.Content, `"projectDirs"`) {
 		t.Fatalf("expected file-read redirect without projectDirs suggestion, got: %s", failure.Content)
 	}
 }
@@ -1239,25 +1239,23 @@ func TestBuiltinFileStatSearchAndSlice(t *testing.T) {
 	}
 }
 
-func TestBuiltinFileReadRejectsLargeText(t *testing.T) {
+func TestBuiltinFileSliceExplainsLineTooLargeToRender(t *testing.T) {
 	home := t.TempDir()
 	tempDir := filepath.Join(home, "temp")
 	if err := os.MkdirAll(tempDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tempDir, "large.txt"), []byte(strings.Repeat("x", maxFileReadWholeBytes+1)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tempDir, "large.txt"), []byte(strings.Repeat("x", (128<<10)+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res := NewBuiltinRunner(WithHomeDir(home)).Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"large.txt"}`),
 	})
-	if res.Ok {
-		t.Fatalf("large read should fail with guidance: %+v", res)
-	}
 	payload := decodeToolResult(t, res)
-	if payload["reason"] != "file_too_large" || payload["hint"] == "" {
-		t.Fatalf("unexpected large read payload: %+v", payload)
+	if !res.Ok || payload["lines"] != float64(0) || payload["hasMore"] != true || payload["truncated"] != true ||
+		payload["nextStart"] != nil || !strings.Contains(fmt.Sprint(payload["hint"]), FileSearch) {
+		t.Fatalf("an oversized single line should direct the caller to search without a retry loop: %v", payload)
 	}
 }
 
@@ -1420,7 +1418,7 @@ func TestBuiltinFileSearchContextLinesRangeAndRecovery(t *testing.T) {
 	}
 }
 
-func TestBuiltinFileReadAllowsUTF8RuneAcrossProbeBoundary(t *testing.T) {
+func TestBuiltinFileSliceAllowsUTF8RuneAcrossProbeBoundary(t *testing.T) {
 	home := t.TempDir()
 	tempDir := filepath.Join(home, "temp")
 	if err := os.MkdirAll(tempDir, 0o700); err != nil {
@@ -1431,19 +1429,19 @@ func TestBuiltinFileReadAllowsUTF8RuneAcrossProbeBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := NewBuiltinRunner(WithHomeDir(home)).Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"boundary.md"}`),
 	})
 	if !res.Ok {
 		t.Fatalf("utf-8 boundary read should succeed: %+v", res)
 	}
 	payload := decodeToolResult(t, res)
-	if payload["content"] != content {
+	if payload["content"] != strings.TrimSuffix(content, "\n") {
 		t.Fatalf("unexpected boundary content: %+v", payload)
 	}
 }
 
-func TestBuiltinFileReadTreatsTypeScriptAsTextDespiteSystemMIME(t *testing.T) {
+func TestBuiltinFileSliceTreatsTypeScriptAsTextDespiteSystemMIME(t *testing.T) {
 	if err := mime.AddExtensionType(".ts", "video/mp2t"); err != nil {
 		t.Fatal(err)
 	}
@@ -1456,35 +1454,35 @@ func TestBuiltinFileReadTreatsTypeScriptAsTextDespiteSystemMIME(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tempDir, "example.ts"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tempDir, "binary.ts"), []byte{'T', 'S', 0, 1}, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
 
 	textResult := runner.Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"example.ts"}`),
 	})
 	if !textResult.Ok {
 		t.Fatalf("TypeScript text should be readable: %+v", textResult)
 	}
-	if payload := decodeToolResult(t, textResult); payload["content"] != content {
+	if payload := decodeToolResult(t, textResult); payload["content"] != strings.TrimSuffix(content, "\n") {
 		t.Fatalf("unexpected TypeScript content: %+v", payload)
 	}
 
-	binaryResult := runner.Call(context.Background(), Call{
-		Name: FileRead,
-		Args: json.RawMessage(`{"scope":"temp","path":"binary.ts"}`),
-	})
-	if binaryResult.Ok {
-		t.Fatalf("binary data with a TypeScript extension should fail: %+v", binaryResult)
-	}
-	if payload := decodeToolResult(t, binaryResult); payload["reason"] != "binary_file" {
-		t.Fatalf("unexpected binary TypeScript result: %+v", payload)
+	for _, data := range []string{"TS\x00\x01", strings.Repeat("x", 512) + "\x00"} {
+		if err := os.WriteFile(filepath.Join(tempDir, "binary.ts"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		binaryResult := runner.Call(context.Background(), Call{
+			Name: FileSlice,
+			Args: json.RawMessage(`{"scope":"temp","path":"binary.ts"}`),
+		})
+		if binaryResult.Ok || decodeToolResult(t, binaryResult)["reason"] != "binary_file" {
+			t.Fatalf("binary data with a TypeScript extension should fail: %+v", binaryResult)
+		}
 	}
 }
 
-func TestBuiltinFileReadTreatsUTF8SVGAsText(t *testing.T) {
+func TestBuiltinFileSliceTreatsUTF8SVGAsText(t *testing.T) {
 	root := t.TempDir()
 	content := "<svg xmlns=\"http://www.w3.org/2000/svg\">\n  <path d=\"M0 0h1v1H0z\"/>\n</svg>\n"
 	if err := os.WriteFile(filepath.Join(root, "icon.svg"), []byte(content), 0o600); err != nil {
@@ -1496,14 +1494,14 @@ func TestBuiltinFileReadTreatsUTF8SVGAsText(t *testing.T) {
 	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
 
 	read := runner.Call(context.Background(), Call{
-		Name:        FileRead,
+		Name:        FileSlice,
 		Args:        json.RawMessage(`{"scope":"project","path":"icon.svg"}`),
 		ProjectDirs: []string{root},
 	})
 	if !read.Ok {
 		t.Fatalf("UTF-8 SVG read should succeed: %+v", read)
 	}
-	if payload := decodeToolResult(t, read); payload["content"] != content {
+	if payload := decodeToolResult(t, read); payload["content"] != strings.TrimSuffix(content, "\n") {
 		t.Fatalf("unexpected SVG content: %+v", payload)
 	}
 
@@ -1520,7 +1518,7 @@ func TestBuiltinFileReadTreatsUTF8SVGAsText(t *testing.T) {
 	}
 
 	binary := runner.Call(context.Background(), Call{
-		Name:        FileRead,
+		Name:        FileSlice,
 		Args:        json.RawMessage(`{"scope":"project","path":"binary.svg"}`),
 		ProjectDirs: []string{root},
 	})
@@ -1532,18 +1530,18 @@ func TestBuiltinFileReadTreatsUTF8SVGAsText(t *testing.T) {
 	}
 }
 
-func TestBuiltinFileReadRejectsBinaryBeforeLargeHint(t *testing.T) {
+func TestBuiltinFileSliceRejectsLargeAudio(t *testing.T) {
 	home := t.TempDir()
 	tempDir := filepath.Join(home, "temp")
 	if err := os.MkdirAll(tempDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	data := append([]byte{0, 1, 2, 3}, []byte(strings.Repeat("x", maxFileReadWholeBytes+1))...)
+	data := append([]byte{0, 1, 2, 3}, []byte(strings.Repeat("x", (128<<10)+1))...)
 	if err := os.WriteFile(filepath.Join(tempDir, "large.wav"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res := NewBuiltinRunner(WithHomeDir(home)).Call(context.Background(), Call{
-		Name: FileRead,
+		Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"large.wav"}`),
 	})
 	if res.Ok {
@@ -1568,19 +1566,17 @@ func TestBuiltinTextReadersRejectImageWithMediaHint(t *testing.T) {
 	}
 
 	runner := NewBuiltinRunner(WithHomeDir(home))
-	for _, name := range []string{FileRead, FileSlice} {
-		res := runner.Call(context.Background(), Call{
-			SessionID: "sess_img",
-			Name:      name,
-			Args:      json.RawMessage(`{"scope":"temp","path":"image.png"}`),
-		})
-		if res.Ok || len(res.Attachments) != 0 || len(res.ContextAttachments) != 0 {
-			t.Fatalf("%s should reject image without routing it: %+v", name, res)
-		}
-		payload := decodeToolResult(t, res)
-		if payload["reason"] != "unsupported_media" || payload["recommendedTool"] != MediaRead {
-			t.Fatalf("%s should recommend media_read: %+v", name, payload)
-		}
+	res := runner.Call(context.Background(), Call{
+		SessionID: "sess_img",
+		Name:      FileSlice,
+		Args:      json.RawMessage(`{"scope":"temp","path":"image.png"}`),
+	})
+	if res.Ok || len(res.Attachments) != 0 || len(res.ContextAttachments) != 0 {
+		t.Fatalf("file slice should reject image without routing it: %+v", res)
+	}
+	payload := decodeToolResult(t, res)
+	if payload["reason"] != "unsupported_media" || payload["recommendedTool"] != MediaRead {
+		t.Fatalf("file slice should recommend media_read: %+v", payload)
 	}
 }
 

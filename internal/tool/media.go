@@ -267,9 +267,9 @@ func unsupportedMediaResult(out Result, mimeType, source string) Result {
 	if mimeType == "image/svg+xml" {
 		if source == mediaSourceFile {
 			payload["detail"] = "SVG visual input is not supported; read its UTF-8 source instead"
-			payload["recommendedTool"] = FileRead
+			payload["recommendedTool"] = FileSlice
 		} else {
-			payload["detail"] = "SVG attachment visual input is not supported; no text-file path is available for builtin_file_read"
+			payload["detail"] = "SVG attachment visual input is not supported; no text-file path is available for builtin_file_slice"
 		}
 	}
 	out.Ok = false

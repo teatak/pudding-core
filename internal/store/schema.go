@@ -20,4 +20,7 @@ var AgyConversationSchema string
 //go:embed turn_usage.sql
 var TurnUsageSchema string
 
-var SchemaSQL = baseSchemaSQL + "\n" + ExternalAgentSchema + "\n" + LocalAgentSchema + "\n" + AgyConversationSchema + "\n" + TurnUsageSchema
+//go:embed turn_role_usage.sql
+var TurnRoleUsageSchema string
+
+var SchemaSQL = baseSchemaSQL + "\n" + ExternalAgentSchema + "\n" + LocalAgentSchema + "\n" + AgyConversationSchema + "\n" + TurnUsageSchema + "\n" + TurnRoleUsageSchema

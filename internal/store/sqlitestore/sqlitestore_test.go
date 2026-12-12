@@ -2528,6 +2528,57 @@ func TestSessionUsageRecordAndQuery(t *testing.T) {
 	}
 }
 
+func TestSessionUsageHandoffSurvivesReopen(t *testing.T) {
+	ctx := t.Context()
+	st, path := openTestStore(t)
+	const sid, tid = "handoff", "reported"
+	createTestSession(t, st, sid)
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: tid, UserMessageID: "u", ClientMessageID: "c",
+		UserText: "verify the change", Provider: "lead", Model: "planner"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSessionUsage(ctx, sid, store.UsageRecordInput{
+		TurnID: tid, TurnRole: store.TurnUsagePlanner, Provider: "lead", Model: "planner",
+		InputUncachedTokens: 22000, InputCachedTokens: 20000, CacheCreationTokens: 2000, OutputContentTokens: 5000, OutputReasoningTokens: 3000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkTurnHandoff(ctx, tid, "worker", "executor"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSessionUsage(ctx, sid, store.UsageRecordInput{
+		TurnID: tid, TurnRole: store.TurnUsageExecutor, Provider: "worker", Model: "executor", AccountingOnly: true,
+		InputUncachedTokens: 29000, InputCachedTokens: 60000, CacheCreationTokens: 1000, OutputContentTokens: 8000, OutputReasoningTokens: 2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: tid, Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err := reopened.SessionUsage(ctx, sid)
+	wantTotal := store.TurnTokenUsage{InputUncachedTokens: 51000, InputCachedTokens: 80000, CacheCreationTokens: 3000, OutputContentTokens: 13000, OutputReasoningTokens: 5000}
+	if err != nil || got.LastTurnUsage == nil || *got.LastTurnUsage != wantTotal || len(got.LastTurnRoleUsage) != 2 ||
+		got.CumulativeTotalTokens() != 152000 || got.RequestCount != 2 {
+		t.Fatalf("reopened turn usage: %+v, %v", got, err)
+	}
+	planner, executor := got.LastTurnRoleUsage[0], got.LastTurnRoleUsage[1]
+	wantPlan := store.TurnTokenUsage{InputUncachedTokens: 22000, InputCachedTokens: 20000, CacheCreationTokens: 2000, OutputContentTokens: 5000, OutputReasoningTokens: 3000}
+	wantExec := store.TurnTokenUsage{InputUncachedTokens: 29000, InputCachedTokens: 60000, CacheCreationTokens: 1000, OutputContentTokens: 8000, OutputReasoningTokens: 2000}
+	if planner.Role != store.TurnUsagePlanner || planner.Provider != "lead" || planner.Model != "planner" || planner.Tokens == nil || *planner.Tokens != wantPlan ||
+		executor.Role != store.TurnUsageExecutor || executor.Provider != "worker" || executor.Model != "executor" || executor.Tokens == nil || *executor.Tokens != wantExec {
+		t.Fatalf("reopened role usage: planner %+v, executor %+v", planner, executor)
+	}
+}
+
 func strptr(s string) *string { return &s }
 
 func messageLabels(messages []*store.Message) []string {

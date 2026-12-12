@@ -13,7 +13,7 @@ import (
 )
 
 func TestFileTextToolsRejectFIFOWithoutBlocking(t *testing.T) {
-	for _, tool := range []string{FileRead, FileSlice, FileSearch, FileWrite} {
+	for _, tool := range []string{FileSlice, FileSearch, FileWrite} {
 		t.Run(tool, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "pipe.txt")

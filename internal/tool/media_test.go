@@ -218,7 +218,7 @@ func TestBuiltinMediaReadRejectsUnsupportedAndAmbiguousInputs(t *testing.T) {
 			if res.Ok || decodeToolResult(t, res)["reason"] != tc.reason {
 				t.Fatalf("unexpected result: %+v", res)
 			}
-			if tc.name == "SVG visual" && decodeToolResult(t, res)["recommendedTool"] != FileRead {
+			if tc.name == "SVG visual" && decodeToolResult(t, res)["recommendedTool"] != FileSlice {
 				t.Fatalf("SVG should recommend text read: %+v", res)
 			}
 		})
@@ -320,7 +320,7 @@ func TestBuiltinMediaReadDoesNotRecommendFileReadForSVGAttachment(t *testing.T) 
 	})
 	payload := decodeToolResult(t, res)
 	if res.Ok || payload["reason"] != "unsupported_media" || payload["recommendedTool"] != nil {
-		t.Fatalf("SVG attachment should fail without an unusable file_read recommendation: %+v", res)
+		t.Fatalf("SVG attachment should fail without an unusable file_slice recommendation: %+v", res)
 	}
 }
 

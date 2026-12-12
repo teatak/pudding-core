@@ -13,17 +13,18 @@ import (
 	"sync"
 
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/prompt"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
 )
 
-// A secret authorizes one owned ACP connection, never the daemon's general API.
+// A secret authorizes one owned MCP connection, never the daemon's general API.
 // Its active turn is replaced only after the previous prompt and tools finish.
 type localAgentHost struct {
 	sessionID   string
-	name        string
 	antigravity bool
+	initialized bool           // authenticated MCP initialize, protected by Engine.localMu
 	turn        *LocalHostTurn // protected by Engine.localMu
 
 	projectRulesDigest     string // protected by Engine.localMu
@@ -48,7 +49,7 @@ type LocalHostTurn struct {
 
 // Resolve live instructions before the model runs, so refreshing them does not
 // require a catalog round trip. Tool discovery and schemas remain on demand.
-func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostName string, antigravity bool) (string, error) {
+func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, antigravity bool) (string, error) {
 	sess, err := e.store.GetSession(ctx, turn.SessionID)
 	if err != nil {
 		return "", err
@@ -91,21 +92,26 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, hostN
 	}
 	// Keep the active role next to the task, after the generic tool catalog guidance.
 	var roleGuidance string
-	if currentOrchestration(ctx) != nil {
+	if flow := currentOrchestration(ctx); flow != nil {
 		const hostTools = `
-Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). Native tools are read-only. Use these supplied forms directly without discovery: builtin_file_list or builtin_file_read with {"scope":"project","path":"..."} (list "." for roots).`
+Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). Native tools are read-only. Use these supplied forms directly without discovery: builtin_file_list or builtin_file_slice with {"scope":"project","path":"..."} (list "." for roots). Locate text with builtin_file_search using query. Slices use 1-based start/end. If preview_only, read missing lines with a smaller range before following nextStart. Request include_hash=true for whole-file replacement.`
 		const editTools = ` For builtin_file_patch pass {"path":"...","old_text":"...","new_text":"..."} with exact whole lines, or {"files":[...]} for a batch of such edits. Encode newlines once. Batch missing schemas in one discover_tools call with queries.`
 		if activeExecution(ctx) != nil {
 			toolGuidance = ""
 			codeToolGuidance = hostTools + editTools + " Cite verification IDs in tool replies."
-			roleGuidance = executionInstruction
+			roleGuidance = executionInstruction + `
+Use run_tool({"tool":"builtin_submit_review","arguments":{...}}) with the fields above. End this prompt immediately after submission, including a blocked or failed result.`
 		} else {
+			s := flow.state()
 			codeToolGuidance = hostTools
-			if !reviewing(ctx) {
-				codeToolGuidance += " Only use the following for small direct edits." + editTools
+			if !s.denied {
+				codeToolGuidance += editTools
 			}
-			roleGuidance = leadInstruction(ctx) + `
-To hand off call run_tool({"tool":"builtin_exit_plan_mode","arguments":{"plan":"...Markdown..."}}) directly, never native exit_plan_mode. Once accepted, end this prompt immediately. Pudding returns the receipt here.`
+			roleGuidance = s.leadInstruction()
+			if s.canHandoff() {
+				roleGuidance += `
+To hand off call run_tool({"tool":"builtin_handoff_execution","arguments":{"plan":"...Markdown..."}}) directly, never native exit_plan_mode. Once accepted, end this prompt immediately. Pudding returns the receipt here.`
+			}
 		}
 	}
 	current, err := json.Marshal(contextPayload)
@@ -117,7 +123,7 @@ To hand off call run_tool({"tool":"builtin_exit_plan_mode","arguments":{"plan":"
 		"Current projectInstructions and userInstructions (from <home>/pudding.md, lower priority than system/tool rules) are supplied initially and whenever they change (omitted when unchanged); Skill and plugin instructions are supplied on first use and when changed. Keep earlier instructions for active plugins when omitted. "+
 		"%s%s Use discover_tools when needed: keywords return short summaries; query the selected exact tool names for complete inputSchemas before run_tool. If results are truncated, narrow the query before concluding a tool is unavailable. Set includeInstructions:false to skip unchanged instructions; call discover_tools with no query after context compaction to recover the catalog and latest rules. "+
 		"Reuse schemas already in context across calls and turns; query again if a tool is unavailable or its arguments are rejected. Call run_tool directly when you already know the required schema. Pudding manages connection and Turn IDs; do not connect/begin/end manually. Read refreshed instructions in tool results. "+
-		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server. "+prompt.SessionLinkInstruction+"%s\n\nCurrent Pudding context:\n%s", hostName, toolGuidance, codeToolGuidance, roleGuidance, current), nil
+		"Pudding tools on other servers that require a binding ID are for external chats connected by invitation. Use this conversation's host server. "+prompt.SessionLinkInstruction+"%s\n\nCurrent Pudding context:\n%s", agenthost.Name, toolGuidance, codeToolGuidance, roleGuidance, current), nil
 }
 
 // IncludeGuide compares the selected document, not the load operation's status or account metadata.
@@ -222,18 +228,17 @@ func (e *Engine) newLocalHost(id string) (string, []acp.MCPServer, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	name := store.NewID("pudding_host")
-	secret := e.registerLocalHost(id, name, true)
-	return secret, []acp.MCPServer{{Name: name, Command: executable, Args: []string{"mcp", "--host"}, Env: []acp.EnvVar{{Name: "PUDDING_MCP_HOST_URL", Value: e.localHostEndpoint}, {Name: "PUDDING_MCP_HOST_TOKEN", Value: secret}}}}, nil
+	secret := e.registerLocalHost(id, true)
+	return secret, []acp.MCPServer{{Name: agenthost.Name, Command: executable, Args: []string{"mcp", "--host"}, Env: []acp.EnvVar{{Name: "PUDDING_MCP_HOST_URL", Value: e.localHostEndpoint}, {Name: "PUDDING_MCP_HOST_TOKEN", Value: secret}}}}, nil
 }
-func (e *Engine) registerLocalHost(id, name string, antigravity bool) string {
+func (e *Engine) registerLocalHost(id string, antigravity bool) string {
 	secret := rand.Text()
 
 	e.localMu.Lock()
 	if e.localHosts == nil {
 		e.localHosts = map[string]*localAgentHost{}
 	}
-	e.localHosts[secret] = &localAgentHost{sessionID: id, name: name, antigravity: antigravity}
+	e.localHosts[secret] = &localAgentHost{sessionID: id, antigravity: antigravity}
 	e.localMu.Unlock()
 	return secret
 }
@@ -247,6 +252,17 @@ func (e *Engine) HasLocalHost(secret string) bool {
 	defer e.localMu.Unlock()
 	return secret != "" && e.localHosts[secret] != nil
 }
+
+// Antigravity can prefer a configured server with the same name. Only skip
+// its gateway confirmation if our injected server actually connected.
+func (e *Engine) MarkLocalHostInitialized(secret string) {
+	e.localMu.Lock()
+	defer e.localMu.Unlock()
+	if host := e.localHosts[secret]; host != nil {
+		host.initialized = true
+	}
+}
+
 func (e *Engine) LocalHostIsAntigravity(secret string) bool {
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
@@ -308,9 +324,11 @@ func (e *Engine) CallLocalHost(ctx context.Context, turn *LocalHostTurn, name st
 			if flow.plan != "" {
 				return ExternalToolReply{}, errors.New("plan already accepted, end the prompt now")
 			}
-			if name == exitPlanTool {
+			if name == handoffExecutionTool {
 				return e.submitLocalPlan(flow, turn, args)
 			}
+		} else if turn.parts.execution.Status != "" {
+			return ExternalToolReply{}, errors.New("review already submitted, end the prompt now")
 		} else if reason := flow.stopReason(); reason != "" {
 			return ExternalToolReply{}, errors.New(reason)
 		}

@@ -75,7 +75,7 @@ func (f *repeatedToolFailures) reminder() string {
 
 func missingReadTarget(call tool.Call, result store.ContentPart) (any, bool) {
 	switch call.Name {
-	case tool.FileRead, tool.FileSlice, tool.FileSearch, tool.FileList:
+	case tool.FileSlice, tool.FileSearch, tool.FileList:
 	default:
 		return nil, false
 	}

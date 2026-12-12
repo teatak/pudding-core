@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/prompt"
 )
@@ -23,8 +24,8 @@ func localHostTools(antigravity bool) []debugMCPTool {
 		runDescription += ` In Code mode, to show a generated image from an authorized project or temp path in chat, call builtin_attachment_present once with {"scope":"project"|"temp","path":"<path>"}. Pudding displays it in chat; omit its local path and Markdown image from your reply.`
 	}
 	return []debugMCPTool{
-		{Name: "discover_tools", Description: "Discover tools, plugins and Skills on demand. Search text in query or queries returns matching tool names and short descriptions. An exact tool name returns its full description and inputSchema; queries can request up to 16 names at once. When a schema is missing, query the exact name before using run_tool. Omit query and queries for the catalog and full active instructions, including after compaction (set includeInstructions:false to list the catalog while skipping unchanged instructions). Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
-		{Name: "run_tool", Description: runDescription, InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
+		{Name: agenthost.DiscoverTools, Description: "Discover tools, plugins and Skills on demand. Search text in query or queries returns matching tool names and short descriptions. An exact tool name returns its full description and inputSchema; queries can request up to 16 names at once. When a schema is missing, query the exact name before using run_tool. Omit query and queries for the catalog and full active instructions, including after compaction (set includeInstructions:false to list the catalog while skipping unchanged instructions). Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
+		{Name: agenthost.RunTool, Description: runDescription, InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
 	}
 }
 
@@ -56,7 +57,8 @@ func (s *Server) serveLocalAgentMCP(w http.ResponseWriter, r *http.Request) {
 	var result any
 	switch request.Method {
 	case "initialize":
-		result = map[string]any{"protocolVersion": debugMCPProtocolVersion, "serverInfo": map[string]string{"name": "pudding", "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": "Pudding supplies new or changed instructions; call discover_tools without arguments to recover all active instructions after compaction. Discover tools and missing schemas with discover_tools only when needed; reuse known schemas and execute with run_tool. No per-turn catalog call is required. The host owns the conversation and Turn. Do not connect or begin/end turns. " + prompt.SessionLinkInstruction}
+		s.engine.MarkLocalHostInitialized(secret)
+		result = map[string]any{"protocolVersion": debugMCPProtocolVersion, "serverInfo": map[string]string{"name": agenthost.Name, "version": "1"}, "capabilities": map[string]any{"tools": map[string]any{}}, "instructions": "Pudding supplies new or changed instructions; call discover_tools without arguments to recover all active instructions after compaction. Discover tools and missing schemas with discover_tools only when needed; reuse known schemas and execute with run_tool. No per-turn catalog call is required. The host owns the conversation and Turn. Do not connect or begin/end turns. " + prompt.SessionLinkInstruction}
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
@@ -87,7 +89,7 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		args = json.RawMessage(`{}`)
 	}
 	if !debugMCPObject(args) {
-		return nil, errors.New(`arguments must be an object. Example: discover_tools({"query":"builtin_file_read"}) or run_tool({"tool":"builtin_file_read","arguments":{"path":"README.md"}})`)
+		return nil, errors.New(`arguments must be an object. Example: discover_tools({"query":"builtin_file_slice"}) or run_tool({"tool":"builtin_file_slice","arguments":{"scope":"project","path":"README.md"}})`)
 	}
 	var (
 		queries             []string
@@ -96,7 +98,7 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		toolArgs            json.RawMessage
 	)
 	switch name {
-	case "discover_tools":
+	case agenthost.DiscoverTools:
 		var in struct {
 			Query               string   `json:"query"`
 			Queries             []string `json:"queries"`
@@ -105,14 +107,14 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		decode := json.NewDecoder(bytes.NewReader(args))
 		decode.DisallowUnknownFields()
 		if err := decode.Decode(&in); err != nil {
-			return nil, fmt.Errorf("invalid arguments for discover_tools: %w. Allowed properties: query (optional string), queries (optional array of strings), includeInstructions (optional boolean). Example: discover_tools({\"query\":\"builtin_file_read\"})", err)
+			return nil, fmt.Errorf("invalid arguments for discover_tools: %w. Allowed properties: query (optional string), queries (optional array of strings), includeInstructions (optional boolean). Example: discover_tools({\"query\":\"builtin_file_slice\"})", err)
 		}
 		if len(in.Queries) > maxAgentCatalogQueries {
 			return nil, fmt.Errorf("invalid arguments for discover_tools: queries accepts at most %d items", maxAgentCatalogQueries)
 		}
 		queries = normalizeCatalogQueries(in.Query, in.Queries)
 		includeInstructions = in.IncludeInstructions
-	case "run_tool":
+	case agenthost.RunTool:
 		var in struct {
 			Tool      string          `json:"tool"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -120,10 +122,10 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 		decode := json.NewDecoder(bytes.NewReader(args))
 		decode.DisallowUnknownFields()
 		if err := decode.Decode(&in); err != nil {
-			return nil, fmt.Errorf("invalid arguments for run_tool: %w. Required properties: tool (string), arguments (object). Example: run_tool({\"tool\":\"builtin_file_read\",\"arguments\":{\"path\":\"README.md\"}})", err)
+			return nil, fmt.Errorf("invalid arguments for run_tool: %w. Required properties: tool (string), arguments (object). Example: run_tool({\"tool\":\"builtin_file_slice\",\"arguments\":{\"scope\":\"project\",\"path\":\"README.md\"}})", err)
 		}
 		if in.Tool == "" || !debugMCPObject(in.Arguments) {
-			return nil, errors.New(`tool must be a nonempty name and arguments an object. Example: {"tool":"builtin_file_read","arguments":{"path":"README.md"}}. Query discover_tools for the tool's exact schema.`)
+			return nil, errors.New(`tool must be a nonempty name and arguments an object. Example: {"tool":"builtin_file_slice","arguments":{"scope":"project","path":"README.md"}}. Query discover_tools for the tool's exact schema.`)
 		}
 		toolName = in.Tool
 		toolArgs = in.Arguments
@@ -143,7 +145,7 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 	if err != nil {
 		return nil, err
 	}
-	if name == "discover_tools" {
+	if name == agenthost.DiscoverTools {
 		catalog, err := s.sessionToolCatalog(callCtx, sess, turn.TurnID, s.engine.LocalHostMode(turn, sess.ActiveMode), queries, false)
 		if err != nil {
 			return nil, err

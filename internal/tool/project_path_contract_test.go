@@ -24,7 +24,7 @@ func TestProjectPathContractRejectsRelativeMultiRootTargetsWithoutWrites(t *test
 		name string
 		args map[string]any
 	}{
-		{FileRead, map[string]any{"scope": " project ", "path": "same.txt"}},
+		{FileSlice, map[string]any{"scope": " project ", "path": "same.txt", "include_hash": true}},
 		{FileWrite, map[string]any{"scope": "project", "path": "same.txt", "content": "changed"}},
 		{FileStat, map[string]any{"scope": "project", "path": "same.txt"}},
 		{FileSearch, map[string]any{"scope": "project", "path": ".", "query": "second"}},
@@ -70,12 +70,15 @@ func TestProjectPathContractRejectsRelativeMultiRootTargetsWithoutWrites(t *test
 	if entries, err := os.ReadDir(first); err != nil || len(entries) != 0 {
 		t.Fatalf("rejected calls wrote into the first root: entries=%v err=%v", entries, err)
 	}
-	before := runner.Call(context.Background(), projectContractCall(FileRead, []string{first, second}, map[string]any{"scope": "project", "path": secondFile}))
+	before := runner.Call(context.Background(), projectContractCall(FileSlice, []string{first, second}, map[string]any{"scope": "project", "path": secondFile, "include_hash": true}))
+	if !before.Ok || decodeToolResult(t, before)["contentHash"] != patchContentHash([]byte("second")) {
+		t.Fatalf("expected version from the second root: %s", before.Content)
+	}
 	write := runner.Call(context.Background(), projectContractCall(FileWrite, []string{first, second}, map[string]any{"scope": " project ", "path": secondFile, "content": "explicit second", "expected_hash": decodeToolResult(t, before)["contentHash"]}))
 	if !write.Ok || decodeToolResult(t, write)["scope"] != "project" {
 		t.Fatalf("explicit second-root write failed: %+v", write)
 	}
-	read := runner.Call(context.Background(), projectContractCall(FileRead, []string{first, second}, map[string]any{"scope": "project", "path": secondFile}))
+	read := runner.Call(context.Background(), projectContractCall(FileSlice, []string{first, second}, map[string]any{"scope": "project", "path": secondFile}))
 	if !read.Ok || decodeToolResult(t, read)["content"] != "explicit second" {
 		t.Fatalf("read and write did not select the same target: %+v", read)
 	}
@@ -94,7 +97,7 @@ func TestProjectPathContractSeparatesScopeExistenceAndAuthorization(t *testing.T
 		{" project ", "missing.txt", "path_not_found"},
 		{"project", filepath.Join(outside, "missing.txt"), "path_not_authorized"},
 	} {
-		result := runner.Call(context.Background(), projectContractCall(FileRead, []string{root}, map[string]any{"scope": test.scope, "path": test.path}))
+		result := runner.Call(context.Background(), projectContractCall(FileSlice, []string{root}, map[string]any{"scope": test.scope, "path": test.path}))
 		if result.Ok || decodeToolResult(t, result)["reason"] != test.reason {
 			t.Fatalf("scope=%q path=%q: %+v", test.scope, test.path, result)
 		}

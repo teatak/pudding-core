@@ -117,8 +117,9 @@ func TestFileToolsPreserveFilenameWhitespace(t *testing.T) {
 			runner := NewBuiltinRunner()
 			defer runner.Close()
 			for _, path := range []string{name, selected} {
-				read := runner.Call(context.Background(), projectContractCall(FileRead, []string{root}, map[string]any{"scope": "project", "path": path}))
-				if !read.Ok || decodeToolResult(t, read)["content"] != "selected\n" {
+				read := runner.Call(context.Background(), projectContractCall(FileSlice, []string{root}, map[string]any{"scope": "project", "path": path, "include_hash": true}))
+				payload := decodeToolResult(t, read)
+				if !read.Ok || payload["content"] != "selected" || payload["contentHash"] != patchContentHash([]byte("selected\n")) {
 					t.Fatalf("read changed file identity: %s", read.Content)
 				}
 			}

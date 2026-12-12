@@ -48,7 +48,7 @@ The read records a registered skill reference, not a frozen copy of the body. Ea
 
 ## Available Tools
 
-- Use `builtin_file_list` and `builtin_file_read` with `scope="skill"` to inspect global user Skills; pass `path="."` to list the root.
+- Use `builtin_file_list` and `builtin_file_slice` with `scope="skill"` to inspect global user Skills; pass `path="."` to list the root.
 - Use `builtin_file_write` with `scope="skill"` to create files.
 - Use `builtin_file_write` with `scope="skill"` to replace an existing Skill file after reading its current contents.
 - Use `builtin_file_delete` and `builtin_file_move` with `scope="skill"` only when the requested change requires them.

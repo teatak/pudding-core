@@ -69,11 +69,16 @@ func MutationTrackingForCall(call Call) (ProjectMutationTracking, bool) {
 			return ProjectMutationTracking{}, false
 		}
 		targets := make([]string, 0, len(args.Files))
+		seen := make(map[string]bool, len(args.Files))
 		for _, file := range args.Files {
 			target, ok := resolveMutationEntryTarget(call.ProjectDirs, file.Path, true)
 			if !ok {
 				return ProjectMutationTracking{}, false
 			}
+			if seen[target] {
+				continue
+			}
+			seen[target] = true
 			targets = append(targets, target)
 		}
 		return structuredMutationTracking(targets)

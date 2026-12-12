@@ -2034,12 +2034,37 @@ func (s *Store) RecordSessionUsage(ctx context.Context, sessionID string, in sto
 			output_content_tokens=output_content_tokens+excluded.output_content_tokens,
 			output_reasoning_tokens=output_reasoning_tokens+excluded.output_reasoning_tokens`,
 			in.TurnID, inputUncached, inputCached, cacheCreation, outputContent, outputReasoning)
+		if err != nil || in.TurnRole == "" {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO turn_role_usage(
+			turn_id,role,provider,model,input_uncached_tokens,input_cached_tokens,cache_creation_tokens,output_content_tokens,output_reasoning_tokens
+		) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(turn_id,role) DO UPDATE SET
+			input_uncached_tokens=coalesce(input_uncached_tokens,0)+excluded.input_uncached_tokens,
+			input_cached_tokens=coalesce(input_cached_tokens,0)+excluded.input_cached_tokens,
+			cache_creation_tokens=coalesce(cache_creation_tokens,0)+excluded.cache_creation_tokens,
+			output_content_tokens=coalesce(output_content_tokens,0)+excluded.output_content_tokens,
+			output_reasoning_tokens=coalesce(output_reasoning_tokens,0)+excluded.output_reasoning_tokens`,
+			in.TurnID, in.TurnRole, in.Provider, in.Model, inputUncached, inputCached, cacheCreation, outputContent, outputReasoning)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return s.SessionUsage(ctx, sessionID)
+}
+
+func (s *Store) MarkTurnHandoff(ctx context.Context, turnID, executorProvider, executorModel string) error {
+	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// The turn stores the planner selection frozen at admission. An identity
+		// can exist before its first report, leaving all five counts NULL.
+		_, err := tx.ExecContext(ctx, `INSERT INTO turn_role_usage(turn_id,role,provider,model)
+			SELECT id,?,provider,model FROM turns WHERE id=?
+			UNION ALL SELECT ?,?,?,?
+			ON CONFLICT(turn_id,role) DO NOTHING`,
+			store.TurnUsagePlanner, turnID, turnID, store.TurnUsageExecutor, executorProvider, executorModel)
+		return err
+	})
 }
 
 func (s *Store) SessionUsage(ctx context.Context, sessionID string) (*store.SessionUsageStat, error) {
@@ -2052,26 +2077,36 @@ func (s *Store) SessionUsage(ctx context.Context, sessionID string) (*store.Sess
 		stat, err = sessionUsageTx(ctx, tx, sessionID)
 		if errors.Is(err, sql.ErrNoRows) {
 			stat = &store.SessionUsageStat{SessionID: sessionID}
+		} else if err != nil {
+			return err
+		}
+		// Pick the conversation turn before inspecting its usage. A standalone
+		// compaction has no user/system input, and a finished turn with no
+		// report must not inherit the preceding turn's cost.
+		var turnID string
+		var hasUsage, handedOff bool
+		var usage store.TurnTokenUsage
+		err = tx.QueryRowContext(ctx, `SELECT t.id,u.turn_id IS NOT NULL,
+			EXISTS(SELECT 1 FROM turn_role_usage r WHERE r.turn_id=t.id AND r.role='executor'),
+			coalesce(u.input_uncached_tokens,0),coalesce(u.input_cached_tokens,0),coalesce(u.cache_creation_tokens,0),
+			coalesce(u.output_content_tokens,0),coalesce(u.output_reasoning_tokens,0)
+			FROM turns t LEFT JOIN turn_usage u ON u.turn_id=t.id
+			WHERE t.session_id=? AND t.status!='running'
+				AND EXISTS(SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.turn_id=t.id AND m.role IN ('user','system'))
+			ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`, sessionID).Scan(
+			&turnID, &hasUsage, &handedOff, &usage.InputUncachedTokens, &usage.InputCachedTokens, &usage.CacheCreationTokens,
+			&usage.OutputContentTokens, &usage.OutputReasoningTokens)
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		// A standalone compaction has no user/system input. A finished turn
-		// without a usage report must not inherit the preceding turn's cost.
-		var usage store.TurnTokenUsage
-		err = tx.QueryRowContext(ctx, `SELECT input_uncached_tokens,input_cached_tokens,cache_creation_tokens,
-				output_content_tokens,output_reasoning_tokens FROM turn_usage WHERE turn_id=(
-			SELECT t.id FROM turns t WHERE t.session_id=? AND t.status!='running'
-				AND EXISTS(SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.turn_id=t.id AND m.role IN ('user','system'))
-			ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1)`, sessionID).Scan(
-			&usage.InputUncachedTokens, &usage.InputCachedTokens, &usage.CacheCreationTokens,
-			&usage.OutputContentTokens, &usage.OutputReasoningTokens)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err == nil {
+		if hasUsage {
 			stat.LastTurnUsage = &usage
+		}
+		if handedOff {
+			stat.LastTurnRoleUsage, err = turnRoleUsageTx(ctx, tx, turnID, usage)
 		}
 		return err
 	})
@@ -2079,6 +2114,46 @@ func (s *Store) SessionUsage(ctx context.Context, sessionID string) (*store.Sess
 		return nil, err
 	}
 	return stat, nil
+}
+
+func turnRoleUsageTx(ctx context.Context, tx *sql.Tx, turnID string, unassigned store.TurnTokenUsage) ([]store.TurnRoleUsage, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT role,provider,model,input_uncached_tokens IS NOT NULL,
+		coalesce(input_uncached_tokens,0),coalesce(input_cached_tokens,0),coalesce(cache_creation_tokens,0),
+		coalesce(output_content_tokens,0),coalesce(output_reasoning_tokens,0)
+		FROM turn_role_usage WHERE turn_id=? ORDER BY role='executor'`, turnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.TurnRoleUsage
+	for rows.Next() {
+		var role store.TurnRoleUsage
+		var tokens store.TurnTokenUsage
+		var reported bool
+		if err := rows.Scan(&role.Role, &role.Provider, &role.Model, &reported,
+			&tokens.InputUncachedTokens, &tokens.InputCachedTokens, &tokens.CacheCreationTokens,
+			&tokens.OutputContentTokens, &tokens.OutputReasoningTokens); err != nil {
+			return nil, err
+		}
+		if reported {
+			role.Tokens = &tokens
+		}
+		out = append(out, role)
+		// Role counts are written in the same transaction as the turn total.
+		// The difference is the exact reported usage without a role.
+		unassigned.InputUncachedTokens -= tokens.InputUncachedTokens
+		unassigned.InputCachedTokens -= tokens.InputCachedTokens
+		unassigned.CacheCreationTokens -= tokens.CacheCreationTokens
+		unassigned.OutputContentTokens -= tokens.OutputContentTokens
+		unassigned.OutputReasoningTokens -= tokens.OutputReasoningTokens
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if unassigned != (store.TurnTokenUsage{}) {
+		out = append(out, store.TurnRoleUsage{Role: store.TurnUsageOther, Tokens: &unassigned})
+	}
+	return out, nil
 }
 
 func (s *Store) RunningTurn(ctx context.Context, sessionID string) (*store.Turn, error) {

@@ -588,14 +588,14 @@ func commandBoundaryProjectDetail(hasTemp, hasReadOnly, hasOther bool) string {
 	case hasTemp && !hasReadOnly && !hasOther:
 		return "command references the shared system temp directory (/tmp) outside the sandbox; use $TMPDIR for command-local temporary files, or call " + TempWorkspace + `(action="open") for temporary files reused by later tools instead of requesting /tmp access. Request /tmp with ` + RequestCapability + " only if the user explicitly asked to access an existing file there"
 	case hasReadOnly && !hasTemp && !hasOther:
-		return "command references built-in read-only files outside the authorized project directories; read them directly with " + FileRead + ", " + FileSlice + ", " + FileList + ", or " + FileSearch + ` (scope="project") instead of requesting directory access with ` + RequestCapability
+		return "command references built-in read-only files outside the authorized project directories; read them directly with " + FileSlice + ", " + FileList + ", or " + FileSearch + ` (scope="project") instead of requesting directory access with ` + RequestCapability
 	case hasTemp || hasReadOnly:
 		var parts []string
 		if hasTemp {
 			parts = append(parts, "replace temporary /tmp paths with $TMPDIR (within one command) or "+TempWorkspace+`(action="open") (shared across tools)`)
 		}
 		if hasReadOnly {
-			parts = append(parts, "read built-in read-only files directly with "+FileRead+", "+FileSlice+", "+FileList+", or "+FileSearch+` (scope="project")`)
+			parts = append(parts, "read built-in read-only files directly with "+FileSlice+", "+FileList+", or "+FileSearch+` (scope="project")`)
 		}
 		if hasOther {
 			parts = append(parts, "request only the remaining directories with "+RequestCapability+" before retrying inside the sandbox")

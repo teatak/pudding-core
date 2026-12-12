@@ -74,11 +74,11 @@ func testWidgetFileScopeReadsAndPatchesOneDraftFile(t *testing.T, unified bool) 
 	if len(entries) != 2 {
 		t.Fatalf("list included private draft files: %s", list.Content)
 	}
-	read := runner.Call(context.Background(), call(FileRead, "read", map[string]any{"scope": "widget", "widget_id": id, "path": "src/App.tsx"}))
+	read := runner.Call(context.Background(), call(FileSlice, "read", map[string]any{"scope": "widget", "widget_id": id, "path": "src/App.tsx"}))
 	if !read.Ok {
 		t.Fatalf("read: %s", read.Content)
 	}
-	if payload := decodeToolResult(t, read); payload["content"] != source || payload["draftHash"] != draft.DraftHash {
+	if payload := decodeToolResult(t, read); payload["content"] != strings.TrimSuffix(source, "\n") || payload["draftHash"] != draft.DraftHash {
 		t.Fatalf("read payload: %v", payload)
 	}
 	for _, name := range []string{FileStat, FileSlice} {
@@ -89,7 +89,7 @@ func testWidgetFileScopeReadsAndPatchesOneDraftFile(t *testing.T, unified bool) 
 		}
 	}
 	for _, path := range []string{".base", "fixtures/old.json", "../draft/.base", "/etc/passwd"} {
-		res := runner.Call(context.Background(), call(FileRead, "blocked", map[string]any{"scope": "widget", "widget_id": id, "path": path}))
+		res := runner.Call(context.Background(), call(FileSlice, "blocked", map[string]any{"scope": "widget", "widget_id": id, "path": path}))
 		if res.Ok {
 			t.Fatalf("read %q should fail", path)
 		}
@@ -164,7 +164,7 @@ func testWidgetFileScopeReadsAndPatchesOneDraftFile(t *testing.T, unified bool) 
 	if _, err := runner.ApprovalDetails(context.Background(), call(FilePatch, "fixture", patchArgs)); err == nil {
 		t.Fatal("fixture patch should fail")
 	}
-	chat := call(FileRead, "chat", map[string]any{"scope": "widget", "widget_id": id, "path": "widget.json"})
+	chat := call(FileSlice, "chat", map[string]any{"scope": "widget", "widget_id": id, "path": "widget.json"})
 	chat.Mode = store.ModeChat
 	if runner.Call(context.Background(), chat).Ok {
 		t.Fatal("Chat mode should not access widget scope")

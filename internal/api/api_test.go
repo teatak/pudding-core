@@ -3274,6 +3274,48 @@ func TestListTurnsPagination(t *testing.T) {
 	}
 }
 
+func TestCompactTurnResponses(t *testing.T) {
+	srv, st := newTestServer(t)
+	ctx := context.Background()
+	if err := st.CreateSession(ctx, &store.Session{ID: "compact", Provider: "mock", Model: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "compact", TurnID: "turn", UserMessageID: "user", ClientMessageID: "input", UserText: "read"}); err != nil {
+		t.Fatal(err)
+	}
+	const output = "unique-tool-output"
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "turn", Status: store.TurnCompleted, AssistantParts: []store.ContentPart{
+		{Type: store.ContentPartToolUse, Name: "read", CallID: "call", Args: json.RawMessage(`{}`)},
+		{Type: store.ContentPartToolResult, Name: "read", CallID: "call", Ok: true, Content: output},
+		{Type: store.ContentPartText, Text: "done"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/turns?limit=5", "/turns/turn"} {
+		for _, accept := range []string{"application/json; format=compact-turns", "application/json"} {
+			r, err := http.NewRequest(http.MethodGet, srv.URL+"/sessions/compact"+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Header.Set("Authorization", "Bearer "+testToken)
+			r.Header.Set("Accept", accept)
+			resp, err := srv.Client().Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := decodeJSON[json.RawMessage](t, resp)
+			want := 1
+			if accept == "application/json" {
+				want = 2
+			}
+			if resp.StatusCode != http.StatusOK || bytes.Count(body, []byte(output)) != want ||
+				!bytes.Contains(body, []byte(`"content":"unique-tool-output"`)) || !bytes.Contains(body, []byte(`"text":"read"`)) {
+				t.Fatalf("%s %s: %s", path, accept, body)
+			}
+		}
+	}
+}
+
 func TestGetTurn(t *testing.T) {
 	srv, st := newTestServer(t)
 	if err := st.CreateSession(context.Background(), &store.Session{ID: "sess_1", Provider: "mock", Model: "mock"}); err != nil {
@@ -3888,11 +3930,38 @@ func TestGetSessionUsage(t *testing.T) {
 		t.Fatalf("measured context missing from response: %+v", got)
 	}
 	want := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 20, CacheCreationTokens: 30, OutputContentTokens: 40, OutputReasoningTokens: 50}
-	if got.LastTurnUsage == nil || *got.LastTurnUsage != want {
-		t.Fatalf("unexpected turn total: %+v", got.LastTurnUsage)
+	if got.LastTurnUsage == nil || *got.LastTurnUsage != want || len(got.LastTurnRoleUsage) != 0 {
+		t.Fatalf("unexpected ordinary turn usage: %+v", got)
 	}
 	if got.InputCalibrationSamples != 1 || got.InputCalibrationFactor != 0.6 || got.ContextEstimatedTokens >= got.ContextRawEstimatedTokens {
 		t.Fatalf("unexpected calibrated estimate: %+v", got)
+	}
+
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: sess.ID, TurnID: "handoff", Provider: "mock", Model: "m1", UserMessageID: "handoff-message", ClientMessageID: "handoff-send", UserText: "implement the plan"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkTurnHandoff(ctx, "handoff", "mock", "m2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSessionUsage(ctx, sess.ID, store.UsageRecordInput{
+		TurnID: "handoff", TurnRole: store.TurnUsageExecutor, Provider: "mock", Model: "m2",
+		AccountingOnly: true, InputCachedTokens: 200, OutputReasoningTokens: 15,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "handoff", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	got = decodeJSON[engine.SessionUsageInfo](t, req(t, http.MethodGet, srv.URL+"/sessions/"+sess.ID+"/usage", nil))
+	want = store.TurnTokenUsage{InputCachedTokens: 200, OutputReasoningTokens: 15}
+	if got.LastTurnUsage == nil || *got.LastTurnUsage != want || got.CumulativeTotalTokens != 365 ||
+		got.ContextUsedTokens == nil || *got.ContextUsedTokens != 150 || len(got.LastTurnRoleUsage) != 2 {
+		t.Fatalf("unexpected handoff usage: %+v", got)
+	}
+	planner, executor := got.LastTurnRoleUsage[0], got.LastTurnRoleUsage[1]
+	if planner.Role != store.TurnUsagePlanner || planner.Provider != "mock" || planner.Model != "m1" || planner.Tokens != nil ||
+		executor.Role != store.TurnUsageExecutor || executor.Provider != "mock" || executor.Model != "m2" || executor.Tokens == nil || *executor.Tokens != want {
+		t.Fatalf("unexpected handoff roles: %+v", got.LastTurnRoleUsage)
 	}
 }
 

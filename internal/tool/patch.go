@@ -364,7 +364,7 @@ func validateFilePatchArgs(args filePatchArgs) *toolArgumentError {
 		}
 		action := strings.TrimSpace(file.Action)
 		if file.ExpectedHash != "" && (action != "replace" || len(file.ExpectedHash) != 64 || strings.Trim(file.ExpectedHash, "0123456789abcdef") != "") {
-			return &toolArgumentError{kind: "invalid_value", field: fieldPrefix + ".expected_hash", detail: "expected_hash is supported only for replace and must be the SHA-256 contentHash returned by file_read", hint: "Read the file and pass its contentHash for a whole-file replacement."}
+			return &toolArgumentError{kind: "invalid_value", field: fieldPrefix + ".expected_hash", detail: "expected_hash is supported only for replace and must be the SHA-256 contentHash from builtin_file_slice with include_hash=true", hint: "Use builtin_file_slice with include_hash=true and pass its contentHash for a whole-file replacement."}
 		}
 		switch action {
 		case "create", "replace":
@@ -431,23 +431,18 @@ func preparePatch(call Call, args filePatchArgs) (*preparedPatch, error) {
 		CreatedAt: time.Now(),
 	}
 	patch.ExpiresAt = patch.CreatedAt.Add(patchPreparedTTL)
-	seen := make(map[string]bool, len(args.Files))
+	files, root, err := resolvePatchFiles(call, args)
+	if err != nil {
+		return nil, err
+	}
+	patch.ProjectRoot = root
 	totalBytes := 0
 	var diffs strings.Builder
-	for _, requested := range args.Files {
-		file, root, err := preparePatchFile(call.ProjectDirs, requested)
+	for _, requested := range files {
+		file, err := preparePatchFile(requested)
 		if err != nil {
 			return nil, err
 		}
-		if patch.ProjectRoot == "" {
-			patch.ProjectRoot = root
-		} else if filepath.Clean(patch.ProjectRoot) != filepath.Clean(root) {
-			return nil, newPatchError("cross_root_patch", "all patch files must be inside the same authorized project root")
-		}
-		if seen[file.Target] {
-			return nil, newPatchError("duplicate_path", "patch contains the same file more than once: "+file.Path)
-		}
-		seen[file.Target] = true
 		if file.Existed && !file.Delete && file.OldText == file.NewText {
 			continue
 		}
@@ -477,45 +472,73 @@ func preparePatch(call Call, args filePatchArgs) (*preparedPatch, error) {
 	return patch, nil
 }
 
-func preparePatchFile(projectDirs []string, requested patchFileArg) (preparedPatchFile, string, error) {
-	path := requested.Path
-	if strings.TrimSpace(path) == "" {
-		return preparedPatchFile{}, "", newPatchError("path_required", "patch file path is required")
+type resolvedPatchFile struct {
+	patchFileArg
+	target string
+}
+
+// Resolve every path before grouping so aliases share one source snapshot and
+// one approval diff. All hunks still refer to the original file.
+func resolvePatchFiles(call Call, args filePatchArgs) ([]resolvedPatchFile, string, error) {
+	files := make([]resolvedPatchFile, 0, len(args.Files))
+	seen := make(map[string]int, len(args.Files))
+	var projectRoot string
+	for _, requested := range args.Files {
+		root, target, rel, err := resolveProjectEntryPath(call.ProjectDirs, requested.Path, false, true)
+		if err != nil {
+			return nil, "", &patchError{reason: patchPathReason(err), detail: err.Error(), path: err}
+		}
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return nil, "", newPatchError("project_root_unavailable", err.Error())
+		}
+		if projectRoot == "" {
+			projectRoot = resolvedRoot
+		} else if filepath.Clean(projectRoot) != filepath.Clean(resolvedRoot) {
+			return nil, "", newPatchError("cross_root_patch", "all patch files must be inside the same authorized project root")
+		}
+		if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+			target = filepath.Join(resolvedRoot, filepath.FromSlash(rel))
+		}
+		requested.Path = filepath.ToSlash(rel)
+		requested.Action = strings.TrimSpace(requested.Action)
+		if i, ok := seen[target]; ok {
+			if call.Name != FilePatch || args.Diff != nil || files[i].Action != "edit" || requested.Action != "edit" {
+				return nil, "", newPatchError("duplicate_path", "only files[] edit entries can share a path: "+requested.Path)
+			}
+			files[i].Hunks = append(files[i].Hunks, requested.Hunks...)
+			continue
+		}
+		seen[target] = len(files)
+		files = append(files, resolvedPatchFile{patchFileArg: requested, target: target})
 	}
-	action := strings.TrimSpace(requested.Action)
+	return files, projectRoot, nil
+}
+
+func preparePatchFile(requested resolvedPatchFile) (preparedPatchFile, error) {
 	if len(requested.Hunks) > patchMaxHunksPerFile {
-		return preparedPatchFile{}, "", newPatchLimitError("too_many_hunks", "patch files support at most 64 hunks: "+path, "hunks", "hunks", int64(len(requested.Hunks)), patchMaxHunksPerFile)
+		return preparedPatchFile{}, newPatchLimitError("too_many_hunks", "patch files support at most 64 hunks: "+requested.Path, "hunks", "hunks", int64(len(requested.Hunks)), patchMaxHunksPerFile)
 	}
-	root, target, rel, err := resolveProjectEntryPath(projectDirs, path, false, true)
-	if err != nil {
-		return preparedPatchFile{}, "", &patchError{reason: patchPathReason(err), detail: err.Error(), path: err}
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return preparedPatchFile{}, "", newPatchError("project_root_unavailable", err.Error())
-	}
-	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
-		target = filepath.Join(resolvedRoot, filepath.FromSlash(rel))
-	}
-	file := preparedPatchFile{Path: filepath.ToSlash(rel), Target: target, Delete: action == "delete", NewText: "", Mode: 0o600}
+	target, action := requested.target, requested.Action
+	file := preparedPatchFile{Path: requested.Path, Target: target, Delete: action == "delete", Mode: 0o600}
 	info, statErr := os.Lstat(target)
 	switch {
 	case statErr == nil:
 		if info.Mode()&os.ModeSymlink != 0 {
-			return preparedPatchFile{}, "", newPatchError("symlink_unsupported", "patches do not support symlink files: "+file.Path)
+			return preparedPatchFile{}, newPatchError("symlink_unsupported", "patches do not support symlink files: "+file.Path)
 		}
 		if !info.Mode().IsRegular() {
-			return preparedPatchFile{}, "", newPatchError("regular_file_required", "patch path must be a regular file: "+file.Path)
+			return preparedPatchFile{}, newPatchError("regular_file_required", "patch path must be a regular file: "+file.Path)
 		}
 		if info.Size() > patchMaxFileBytes {
-			return preparedPatchFile{}, "", newPatchLimitError("file_too_large", "patch files must not exceed 512 KiB: "+file.Path, "source_file_bytes", "bytes", info.Size(), patchMaxFileBytes)
+			return preparedPatchFile{}, newPatchLimitError("file_too_large", "patch files must not exceed 512 KiB: "+file.Path, "source_file_bytes", "bytes", info.Size(), patchMaxFileBytes)
 		}
 		data, err := os.ReadFile(target)
 		if err != nil {
-			return preparedPatchFile{}, "", newPatchError("read_failed", err.Error())
+			return preparedPatchFile{}, newPatchError("read_failed", err.Error())
 		}
 		if !isToolText(data) {
-			return preparedPatchFile{}, "", newPatchError("binary_file", "patches support UTF-8 text files only: "+file.Path)
+			return preparedPatchFile{}, newPatchError("binary_file", "patches support UTF-8 text files only: "+file.Path)
 		}
 		file.Existed = true
 		file.OldText = string(data)
@@ -523,38 +546,38 @@ func preparePatchFile(projectDirs []string, requested patchFileArg) (preparedPat
 		file.Mode = info.Mode().Perm()
 		if action == "replace" {
 			if requested.ExpectedHash == "" {
-				return preparedPatchFile{}, "", newPatchError("file_version_required", "Read the file and pass its contentHash as expected_hash before replacing: "+file.Path)
+				return preparedPatchFile{}, newPatchError("file_version_required", "Use builtin_file_slice with include_hash=true and pass its contentHash as expected_hash before replacing: "+file.Path)
 			}
 			if file.OldHash != requested.ExpectedHash {
-				return preparedPatchFile{}, "", newPatchError("file_conflict", "The file changed since it was read; reread and merge your changes before retrying: "+file.Path)
+				return preparedPatchFile{}, newPatchError("file_conflict", "The file changed since it was read; reread and merge your changes before retrying: "+file.Path)
 			}
 		}
 		if action == "create" {
-			return preparedPatchFile{}, "", newPatchError("file_exists", "cannot create an existing file: "+file.Path)
+			return preparedPatchFile{}, newPatchError("file_exists", "cannot create an existing file: "+file.Path)
 		}
 	case errors.Is(statErr, os.ErrNotExist):
 		if action == "replace" && requested.ExpectedHash != "" {
-			return preparedPatchFile{}, "", newPatchError("file_conflict", "The file was removed since it was read: "+file.Path)
+			return preparedPatchFile{}, newPatchError("file_conflict", "The file was removed since it was read: "+file.Path)
 		}
 		if action == "delete" {
-			return preparedPatchFile{}, "", newPatchError("file_not_found", "cannot delete a missing file: "+file.Path)
+			return preparedPatchFile{}, newPatchError("file_not_found", "cannot delete a missing file: "+file.Path)
 		}
 		if action != "create" {
-			return preparedPatchFile{}, "", newPatchError("file_not_found", "action="+action+" requires an existing file: "+file.Path)
+			return preparedPatchFile{}, newPatchError("file_not_found", "action="+action+" requires an existing file: "+file.Path)
 		}
 		file.OldHash = patchContentHash(nil)
 	default:
-		return preparedPatchFile{}, "", newPatchError("stat_failed", statErr.Error())
+		return preparedPatchFile{}, newPatchError("stat_failed", statErr.Error())
 	}
 	if action == "delete" {
 		if requested.deleteContent != nil && file.OldText != *requested.deleteContent {
-			return preparedPatchFile{}, "", newPatchError("hunk_lines_mismatch", "delete diff does not match the complete current file: "+file.Path)
+			return preparedPatchFile{}, newPatchError("hunk_lines_mismatch", "delete diff does not match the complete current file: "+file.Path)
 		}
 		file.Operation = "delete"
 	} else if action == "edit" {
 		next, relocations, err := applyPatchHunks(file.OldText, file.Path, requested.Hunks)
 		if err != nil {
-			return preparedPatchFile{}, "", err
+			return preparedPatchFile{}, err
 		}
 		file.NewText = next
 		file.Relocations = relocations
@@ -562,10 +585,10 @@ func preparePatchFile(projectDirs []string, requested patchFileArg) (preparedPat
 	} else {
 		file.NewText = *requested.Content
 		if len(file.NewText) > patchMaxFileBytes {
-			return preparedPatchFile{}, "", newPatchLimitError("file_too_large", "patched file text must not exceed 512 KiB: "+file.Path, "destination_file_bytes", "bytes", int64(len(file.NewText)), patchMaxFileBytes)
+			return preparedPatchFile{}, newPatchLimitError("file_too_large", "patched file text must not exceed 512 KiB: "+file.Path, "destination_file_bytes", "bytes", int64(len(file.NewText)), patchMaxFileBytes)
 		}
 		if !isToolText([]byte(file.NewText)) {
-			return preparedPatchFile{}, "", newPatchError("binary_file", "patched file content must be UTF-8 text without NUL bytes: "+file.Path)
+			return preparedPatchFile{}, newPatchError("binary_file", "patched file content must be UTF-8 text without NUL bytes: "+file.Path)
 		}
 		if action == "replace" {
 			file.Operation = "update"
@@ -573,7 +596,7 @@ func preparePatchFile(projectDirs []string, requested patchFileArg) (preparedPat
 			file.Operation = "create"
 		}
 	}
-	return file, resolvedRoot, nil
+	return file, nil
 }
 
 type patchTextLine struct {

@@ -120,7 +120,7 @@ func (e *Engine) localExecutionSnapshot(ctx context.Context, s *store.Session) (
 // Called under the host's output mutex. Acknowledge receipt to MCP immediately,
 // but keep the visible tool open until the execution result is known.
 func (e *Engine) submitLocalPlan(o *orchestration, turn *LocalHostTurn, args json.RawMessage) (ExternalToolReply, error) {
-	call := tool.Call{SessionID: turn.SessionID, TurnID: turn.TurnID, CallID: store.NewID("call"), Name: exitPlanTool, Args: args}
+	call := tool.Call{SessionID: turn.SessionID, TurnID: turn.TurnID, CallID: store.NewID("call"), Name: handoffExecutionTool, Args: args}
 	plan, err := o.acceptPlan(call)
 	if err != nil {
 		return ExternalToolReply{}, err
@@ -181,7 +181,7 @@ func (e *Engine) runHostedTurn(ctx context.Context, t hostedTurn) (store.TurnSta
 		if err != nil {
 			return store.TurnFailed, err.Error(), mode
 		}
-		input = append(store.TextPart("Pudding execution receipt. Apply any new user guidance below. Check the evidence here first, then investigate only unresolved items.\n"+result.Content), more...)
+		input = append(store.TextPart("Pudding execution receipt. Apply any new user guidance below.\n"+result.Content), more...)
 	}
 }
 
@@ -200,14 +200,9 @@ func (e *Engine) executeHostedPlan(ctx context.Context, o *orchestration, sid, t
 	}
 	input = append(input, store.TextPart("Implementation plan from the planner\n\n"+plan)...)
 	work := &resolvedModel{providerName: m.Provider, model: m.Model, config: m.Config, mode: store.ModeCode}
-	parts := &turnPartAccumulator{execution: true}
-	status, detail, _ := o.executor.prompt(ctx, e, hostedTurn{sid, tid, work, parts, o.active}, input)
 	var report executionReport
-	for _, p := range parts.parts {
-		if p.Type == store.ContentPartToolResult && strings.HasPrefix(p.Name, "builtin_") {
-			report.Tools = append(report.Tools, toolEvidence(p))
-		}
-	}
+	parts := &turnPartAccumulator{execution: &report}
+	status, detail, _ := o.executor.prompt(ctx, e, hostedTurn{sid, tid, work, parts, o.active}, input)
 	// A steering interrupt ends the prompt, but the executor keeps its
 	// thread. A revised plan should add only the new user guidance.
 	if status == store.TurnCompleted || status == store.TurnCancelled {
@@ -220,9 +215,8 @@ func (e *Engine) executeHostedPlan(ctx context.Context, o *orchestration, sid, t
 	if status != store.TurnCompleted || ctx.Err() != nil {
 		return report, fmt.Errorf("%s %s: %s", m.Provider, status, detail)
 	}
-	raw := strings.TrimSpace(parts.receipt.String())
-	if raw == "" {
-		return report, errors.New("executor returned no verification report")
+	if report.Status == "" {
+		return report, errMissingReview
 	}
-	return parseExecutionReport(raw, report.Tools), nil
+	return report, nil
 }

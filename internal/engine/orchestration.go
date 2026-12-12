@@ -16,40 +16,54 @@ import (
 	"github.com/teatak/pudding-core/internal/tool"
 )
 
-const exitPlanTool = "builtin_exit_plan_mode"
+const (
+	handoffExecutionTool = "builtin_handoff_execution"
+	submitReviewTool     = "builtin_submit_review"
+	legacyExitPlanTool   = "builtin_exit_plan_mode" // Saved turns only.
+	maxHandoffs          = 2                        // Initial execution and one targeted revision per user request.
+)
+
+var errMissingReview = errors.New("executor ended without calling builtin_submit_review. Check recorded work before retrying")
 
 const planningInstruction = `
 
 You are the planning model in Handoff Mode. Honor explicit assignments. Choose before exploring.
 - Answer questions, reviews and plan-only requests yourself. Handle a small, clear edit and its quick check yourself. If work grows, hand off the remainder.
 - For substantial implementation, coordinated changes or multiple edit/check stages, the executor does all edits and tests, even if one patch could cover them.
-For a handoff, use reliable context first. If the approach, scope and checks are clear, call builtin_exit_plan_mode now, even when filenames are unknown. Leave listing and reading edit targets to the executor.
-If a decision depends on an unknown project rule or behavior, check the relevant contract or call path yourself first. For example, if a directory listing reveals a spec that settles the question, read that spec alone. Follow further evidence only if it could change the decision. Once resolved, call builtin_exit_plan_mode.`
+For a handoff, use reliable context first. If the approach, scope and checks are clear, call builtin_handoff_execution now, even when filenames are unknown. Leave listing and reading edit targets to the executor.
+If a decision depends on an unknown project rule or behavior, check the relevant contract or call path yourself first. For example, if a directory listing reveals a spec that settles the question, read that spec alone. Follow further evidence only if it could change the decision. Once resolved, call builtin_handoff_execution.`
 
 const reviewInstruction = `
 
-Review the receipt against each requirement and the latest guidance. A read is not a test. If a completed receipt covers the request, answer now without re-reading files. Inspect only missing, partial or contradictory evidence. For a blocked or failed receipt, resolve the gap or state what remains unverified.
-This phase is read-only by design. Do not search for editing tools. Call builtin_exit_plan_mode again only for a specific missing fix or check, never just to summarize or resubmit old verification IDs. Respect denials, stop for user decisions and never repeat completed work or an unchanged failed plan.`
+Check the receipt against each requirement and the latest user guidance. A complete receipt can suffice for wording or cosmetic changes.
+For behavior changes, independently inspect the final diff or source and relevant test assertions, even when tests passed. Start with builtin_git_diff or builtin_file_slice. Trace alternate entry points and edge cases, especially where permissions or saved state could change.
+Investigate missing or conflicting evidence. Reuse passing checks and run targeted tests only as needed. Distinguish inspection from testing. Resolve gaps or report what remains unverified.
+Stop for user decisions and never repeat completed work or an unchanged failed plan.`
 
 const handoffInstruction = `
-Call builtin_exit_plan_mode alone to hand off. The executor gets this turn's user instructions but no prior chat. Give a concise, self-contained Markdown plan with key findings and their sources, decisions, constraints, prior progress, targets, steps, checks and stop conditions. Give lookup steps for remaining implementation details. Do not copy file contents or logs. A plan grants no permissions. Never bypass a denial. Only report verified results.`
+Call builtin_handoff_execution alone to hand off. The executor gets this turn's user instructions but no prior chat. Give a concise, self-contained Markdown plan with key findings and their sources, decisions, constraints, prior progress, targets, steps, checks and stop conditions. Give lookup steps for remaining implementation details. Do not copy file contents or logs. A plan grants no permissions. Never bypass a denial. Only report verified results.`
 
-func reviewing(ctx context.Context) bool {
-	flow := currentOrchestration(ctx)
-	return flow != nil && flow.delegated
-}
-
-func leadInstruction(ctx context.Context) string {
-	if reviewing(ctx) {
-		return reviewInstruction + handoffInstruction
+func (s handoffState) leadInstruction() string {
+	switch {
+	case s.denied:
+		return "\n\n" + approvalDeclined
+	case !s.delegated:
+		return planningInstruction + handoffInstruction
+	case !s.canHandoff():
+		return reviewInstruction + "\n" + noMoreHandoffs
+	case s.attempts == 0:
+		return reviewInstruction + `
+Account for the new user guidance. You may hand off substantial remaining work with a revised plan. Editing or running a command yourself takes over the rest of this turn.` + handoffInstruction
+	default:
+		return reviewInstruction + `
+Fix small gaps yourself and verify them. For substantial remaining work you may request one targeted revision before editing or running any command yourself. Explain the gap, new evidence and required checks. Once you edit or run a command, finish the turn yourself.` + handoffInstruction
 	}
-	return planningInstruction + handoffInstruction
 }
 
 const executionInstruction = `
 
 You are the execution model. Carry out only the supplied plan within the user's request, using the available tools. Preserve unrelated work and follow project instructions. Show progress with builtin_plan_update when available. Reuse the planner's findings, check actual edit sites and correct small local discrepancies. If evidence invalidates a key decision, the goal must change, permission is denied, or a required check cannot run, stop and explain the blocker. Do not delegate.
-Return only one JSON object to the planner. Replace the example values with your results.
+Finish by calling builtin_submit_review alone, even for a blocker or error. Do not send a text receipt. Example arguments:
 {"status":"completed","summary":"Updated search.ts and verified cancellation with tests.","verification":["<verification ID>"],"remaining":[]}
 Use "completed" only when verified, "blocked" for a decision, or "failed" for an execution error. Write summary as one string linking requirements, changed paths and check outcomes. In verification list only exact ID strings from tool replies for checks after the final edit or reads after each file's last change. If a command lacks verificationStatus "passed", also supply a post-edit read, diff or other passing check. List gaps, skipped checks and deviations in remaining. Do not include private reasoning.`
 
@@ -121,25 +135,38 @@ func (e *Engine) configureExecution(ctx context.Context, s *store.Session, lead 
 	return nil
 }
 
+func isPlannerAction(name string) bool {
+	switch name {
+	case tool.FileWrite, tool.FilePatch, tool.FileDelete, tool.FileMove, tool.FileCopy, tool.CodeRename,
+		tool.CommandRun, tool.CommandSession, tool.GitStage, tool.GitUnstage, tool.GitCommit:
+		return true
+	}
+	return false
+}
+
 func planningTools(ctx context.Context, defs []provider.ToolDef) []provider.ToolDef {
-	direct := !reviewing(ctx)
-	out := []provider.ToolDef{{
-		Name: exitPlanTool, Capability: store.ModeCode,
-		Description: "Submit the complete Markdown plan alone before multi-stage edits. Resolve key decisions first. Delegate detailed inspection, edits and checks to the executor.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"plan":{"type":"string","minLength":1}},"required":["plan"],"additionalProperties":false}`),
-	}}
+	s := currentOrchestration(ctx).state()
+	var out []provider.ToolDef
+	if s.canHandoff() {
+		out = append(out, provider.ToolDef{
+			Name: handoffExecutionTool, Capability: store.ModeCode,
+			Description: "Submit the complete Markdown plan alone before multi-stage edits. Resolve key decisions first. Delegate detailed inspection, edits and checks to the executor.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"plan":{"type":"string","minLength":1}},"required":["plan"],"additionalProperties":false}`),
+		})
+	}
 	var directTools []provider.ToolDef
 	for _, d := range defs {
 		if d.PluginID != "" {
 			continue
 		}
-		switch d.Name {
-		case tool.FileWrite, tool.FilePatch, tool.FileDelete, tool.FileMove, tool.FileCopy, tool.CodeRename,
-			tool.CommandRun, tool.CommandSession, tool.GitStage, tool.GitUnstage, tool.GitCommit:
-			if direct {
+		if isPlannerAction(d.Name) {
+			if !s.denied {
 				directTools = append(directTools, d)
 			}
-		case tool.FileList, tool.FileRead, tool.FileSearch, tool.FileStat, tool.FileSlice, tool.MediaRead,
+			continue
+		}
+		switch d.Name {
+		case tool.FileList, tool.FileSearch, tool.FileStat, tool.FileSlice, tool.MediaRead,
 			tool.CodeSymbols, tool.CodeDefinition, tool.CodeReferences, tool.CodeDiagnostics,
 			tool.GitStatus, tool.GitDiff, tool.GitLog, tool.TimeGetCurrent, tool.WebSearch, tool.WebFetch,
 			tool.HistoryGetMessage, tool.HistorySearch, tool.SkillRead, tool.RequestUserInput, tool.SetTurnTopic, tool.SetNextPrompt:
@@ -150,7 +177,18 @@ func planningTools(ctx context.Context, defs []provider.ToolDef) []provider.Tool
 }
 
 func executionTools(defs []provider.ToolDef) []provider.ToolDef {
-	var out []provider.ToolDef
+	out := []provider.ToolDef{{
+		Name: submitReviewTool, Capability: store.ModeCode,
+		Description: "Submit your results to the planner and end execution. Call alone. Cite only verification IDs returned by checks in this execution. Use empty lists when appropriate.",
+		InputSchema: json.RawMessage(`{
+			"type":"object","properties":{
+				"status":{"type":"string","enum":["completed","blocked","failed"]},
+				"summary":{"type":"string","minLength":1},
+				"verification":{"type":"array","items":{"type":"string"}},
+				"remaining":{"type":"array","items":{"type":"string"}}
+			},"required":["status","summary","verification","remaining"],"additionalProperties":false
+		}`),
+	}}
 	for _, d := range defs {
 		if d.PluginID != "" || tool.IsPluginAPITool(d.Name) || tool.IsRequestCapability(d.Name) ||
 			tool.IsSubtaskTool(d.Name) || tool.IsSessionTool(d.Name) || tool.IsAssistantTool(d.Name) ||
@@ -158,7 +196,7 @@ func executionTools(defs []provider.ToolDef) []provider.ToolDef {
 			continue
 		}
 		switch d.Name {
-		case exitPlanTool, tool.PluginLoad, tool.PluginUnload, tool.PluginSave, tool.HistoryGetMessage, tool.HistorySearch,
+		case handoffExecutionTool, legacyExitPlanTool, submitReviewTool, tool.PluginLoad, tool.PluginUnload, tool.PluginSave, tool.HistoryGetMessage, tool.HistorySearch,
 			tool.SetNextPrompt, tool.SetTurnTopic, tool.RequestUserInput:
 			continue
 		}
@@ -188,18 +226,61 @@ type orchestration struct {
 	userCount     int
 	nativeCallIDs map[string]string // transcript ID to executor API ID
 	plans         map[string]bool
-	delegated     bool
-	denied        bool
 }
 
-func (o *orchestration) stopReason() string {
-	if o.denied {
-		return "The user declined approval. Stop and report the blocked operation. Do not retry via other tools."
+// Guarded by activeTurn.mu. Host tool discovery can run alongside the turn.
+type handoffState struct {
+	delegated bool // Once per turn for usage attribution.
+	attempts  int  // Accepted executions since the latest user guidance.
+	takenOver bool
+	denied    bool
+}
+
+func (s handoffState) canHandoff() bool {
+	return !s.denied && !s.takenOver && s.attempts < maxHandoffs
+}
+
+func (o *orchestration) state() handoffState {
+	if o == nil {
+		return handoffState{}
 	}
 	o.active.mu.Lock()
 	defer o.active.mu.Unlock()
-	if len(o.active.pendingSteers) > 0 {
+	return o.active.handoff
+}
+
+const (
+	approvalDeclined = "The user declined approval. Stop and report the blocked operation. Do not retry via other tools."
+	noMoreHandoffs   = "No more handoffs. If work remains, fix and verify only the outstanding items yourself. If you cannot finish, report the specific blocker."
+)
+
+func (t *activeTurn) stopReasonLocked() string {
+	if t.handoff.denied {
+		return approvalDeclined
+	}
+	if len(t.pendingSteers) > 0 {
 		return "Execution paused for updated user guidance."
+	}
+	return ""
+}
+
+func (o *orchestration) stopReason() string {
+	o.active.mu.Lock()
+	defer o.active.mu.Unlock()
+	return o.active.stopReasonLocked()
+}
+
+// A review read leaves the revision available. The first edit or command
+// commits the planner to finishing, even if the action subsequently fails.
+func (o *orchestration) beginPlannerAction() string {
+	t := o.active
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if reason := t.stopReasonLocked(); reason != "" {
+		return reason
+	}
+	if t.handoff.delegated {
+		t.handoff.takenOver = true
 	}
 	return ""
 }
@@ -207,10 +288,15 @@ func (o *orchestration) stopReason() string {
 func (o *orchestration) acceptPlan(call tool.Call) (string, error) {
 	var args map[string]string
 	if json.Unmarshal(call.Args, &args) != nil || len(args) != 1 || strings.TrimSpace(args["plan"]) == "" {
-		return "", errors.New("call builtin_exit_plan_mode alone with a complete, nonempty Markdown plan")
+		return "", errors.New("call builtin_handoff_execution alone with a complete, nonempty Markdown plan")
 	}
-	if reason := o.stopReason(); reason != "" {
+	o.active.mu.Lock()
+	defer o.active.mu.Unlock()
+	if reason := o.active.stopReasonLocked(); reason != "" {
 		return "", errors.New(reason)
+	}
+	if !o.active.handoff.canHandoff() {
+		return "", errors.New(noMoreHandoffs)
 	}
 	plan := args["plan"]
 	if o.plans[plan] {
@@ -232,15 +318,21 @@ func (e *Engine) handoffPlan(ctx context.Context, o *orchestration, call tool.Ca
 }
 
 func (e *Engine) runAcceptedPlan(ctx context.Context, o *orchestration, call tool.Call, plan string) tool.Result {
-	// After the first handoff, only the executor can make changes in this turn.
-	o.delegated = true
 	// Local prompts seal steering when they end. API loops accept guidance
 	// between tool calls, including immediately after a hosted executor.
 	o.active.mu.Lock()
+	first := !o.active.handoff.delegated
+	o.active.handoff.delegated = true
+	o.active.handoff.attempts++
 	accepting := o.active.acceptingSteers
 	o.active.checkLocalSteer = nil
 	o.active.acceptingSteers = ctx.Err() == nil
 	o.active.mu.Unlock()
+	if first {
+		if err := e.store.MarkTurnHandoff(context.WithoutCancel(ctx), call.TurnID, o.model.Provider, o.model.Model); err != nil {
+			slog.WarnContext(ctx, "engine: record turn handoff failed", "turnID", call.TurnID, "err", err)
+		}
+	}
 	report, err := e.executePlan(context.WithValue(ctx, executionKey{}, o), o, call.SessionID, call.TurnID, plan)
 	o.active.mu.Lock()
 	o.active.acceptingSteers = accepting && ctx.Err() == nil
@@ -271,7 +363,7 @@ type executionReport struct {
 	Status       string              `json:"status"`
 	Summary      string              `json:"summary"`
 	Verification []string            `json:"verification,omitempty"`
-	Remaining    json.RawMessage     `json:"remaining,omitempty"`
+	Remaining    []string            `json:"remaining,omitempty"`
 	Tools        []executionEvidence `json:"tools,omitempty"`
 }
 
@@ -286,6 +378,7 @@ type executionEvidence struct {
 	Files              []struct {
 		Path string `json:"path"`
 	} `json:"files,omitempty"`
+	cwd         string // resolved command working directory
 	projectRoot string // for matching relative patch paths to absolute project reads
 	Path        string `json:"path,omitempty"`
 	From        string `json:"from,omitempty"`
@@ -314,14 +407,16 @@ func toolEvidence(result store.ContentPart) executionEvidence {
 			}
 		}
 	case tool.CommandRun, tool.CommandSession, tool.FilePatch, tool.CodeRename, tool.FileWrite, tool.FileDelete,
-		tool.FileCopy, tool.FileMove, tool.FileRead, tool.FileSlice:
+		tool.FileCopy, tool.FileMove, tool.FileSlice:
 		// Only keep the small set of fields needed for review, never a full diff or raw logs.
 		var data struct {
 			executionEvidence
+			CWD         string `json:"cwd"`
 			ProjectRoot string `json:"projectRoot"`
 		}
 		if json.Unmarshal([]byte(result.Content), &data) == nil {
 			evidence = data.executionEvidence
+			evidence.cwd = data.CWD
 			evidence.projectRoot = data.ProjectRoot
 		}
 	}
@@ -339,7 +434,7 @@ func (report executionReport) reviewTools() []executionEvidence {
 	var out []executionEvidence
 	for _, ev := range report.Tools {
 		switch ev.Name {
-		case tool.PlanUpdate, tool.FileList, tool.FileSearch, tool.FileStat, tool.FileRead, tool.FileSlice,
+		case tool.PlanUpdate, tool.FileList, tool.FileSearch, tool.FileStat, tool.FileSlice,
 			tool.CodeSymbols, tool.CodeDefinition, tool.CodeReferences:
 			if ev.OK && !cited[ev.CallID] {
 				continue
@@ -350,14 +445,15 @@ func (report executionReport) reviewTools() []executionEvidence {
 	return out
 }
 
-func parseExecutionReport(raw string, evidence []executionEvidence) executionReport {
-	payload := strings.TrimSpace(raw)
-	// Some models introduce the final JSON block with a progress sentence.
-	// Only accept a single terminal block and still verify every cited call.
-	if intro, block, ok := strings.Cut(payload, "```json"); ok && (intro == "" || strings.HasSuffix(intro, "\n")) &&
-		!strings.Contains(intro, "```") && strings.HasSuffix(block, "```") {
-		payload = strings.TrimSuffix(block, "```")
-	}
+// The executor gets a short acknowledgement. The planner receives the full
+// checked receipt as the result of its original handoff call.
+func (report *executionReport) submitReview(args json.RawMessage) tool.Result {
+	*report = parseExecutionReport(args, report.Tools)
+	// Keep both tool results consistent, including when evidence is missing.
+	return tool.Result{Ok: report.Status == "completed", Content: string(mustJSON(map[string]string{"status": report.Status}))}
+}
+
+func parseExecutionReport(args json.RawMessage, evidence []executionEvidence) executionReport {
 	invalid := func(reason string) executionReport {
 		return executionReport{
 			Status: "failed", Tools: evidence,
@@ -366,13 +462,13 @@ func parseExecutionReport(raw string, evidence []executionEvidence) executionRep
 	}
 	// Normalize model output here. Only host records can supply tool results.
 	var input struct {
-		Status       string          `json:"status"`
-		Summary      any             `json:"summary"`
-		Verification []any           `json:"verification"`
-		Remaining    json.RawMessage `json:"remaining"`
+		Status       string   `json:"status"`
+		Summary      any      `json:"summary"`
+		Verification []any    `json:"verification"`
+		Remaining    []string `json:"remaining"`
 	}
-	if err := json.Unmarshal([]byte(payload), &input); err != nil {
-		return invalid("expected a JSON object with status, summary and a verification list")
+	if err := json.Unmarshal(args, &input); err != nil {
+		return invalid("expected status, summary, verification IDs and a list of remaining items")
 	}
 	summary, _ := input.Summary.(string)
 	if lines, ok := input.Summary.([]any); ok {
@@ -417,7 +513,7 @@ func parseExecutionReport(raw string, evidence []executionEvidence) executionRep
 // their receipts. A successful edit is still not evidence of a later check.
 func CanVerifyExecution(name string, ok bool) bool {
 	switch name {
-	case tool.FileRead, tool.FileSlice, tool.CommandRun, tool.CommandSession, tool.CodeDiagnostics, tool.GitDiff:
+	case tool.FileSlice, tool.CommandRun, tool.CommandSession, tool.CodeDiagnostics, tool.GitDiff:
 		return ok
 	}
 	return false
@@ -453,12 +549,13 @@ func (report executionReport) verified() bool {
 	}
 	// A cited call must be valid. At least one must also verify the final state.
 	valid := make(map[string]bool)
-	pendingChecks := make(map[string]bool)
+	type commandCheck struct{ cwd, command string }
+	pendingChecks := make(map[commandCheck]bool)
 	for i, ev := range report.Tools {
 		ok := CanVerifyExecution(ev.Name, ev.OK)
 		final := i > lastMutation
 		switch ev.Name {
-		case tool.FileRead, tool.FileSlice:
+		case tool.FileSlice:
 			// A move or copy can also replace an entire directory.
 			for path := ev.Path; path != ""; path = filepath.Dir(path) {
 				if lastEdit[path] > i {
@@ -476,11 +573,12 @@ func (report executionReport) verified() bool {
 		case tool.CommandRun, tool.CommandSession:
 			ok = ok && !ev.Running && ev.ExitCode != nil && *ev.ExitCode == 0
 			if ev.VerificationStatus != "" {
+				check := commandCheck{ev.cwd, ev.Command}
 				ok = ok && ev.VerificationStatus == "passed"
 				if ok {
-					delete(pendingChecks, ev.Command)
+					delete(pendingChecks, check)
 				} else {
-					pendingChecks[ev.Command] = true
+					pendingChecks[check] = true
 				}
 			}
 			ok = ok && final
@@ -582,7 +680,7 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 			return report, nil
 		}
 		logger := slog.With("requestKind", "execution", "sessionID", sid, "turnID", tid, "provider", m.Provider, "model", m.Model)
-		parts := &turnPartAccumulator{execution: true, nativeCallIDs: o.nativeCallIDs}
+		parts := &turnPartAccumulator{execution: &report, nativeCallIDs: o.nativeCallIDs}
 		ch, err := client.Stream(provider.WithRequestLogger(ctx, logger), prepared.request)
 		if err != nil {
 			return report, err
@@ -592,14 +690,7 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 			return report, errors.New(detail)
 		}
 		if finish == provider.FinishStop || finish == "" {
-			raw := strings.TrimSpace(parts.receipt.String())
-			if raw == "" {
-				return report, errors.New("executor returned no verification report")
-			}
-			response := parseExecutionReport(raw, report.Tools)
-			o.history = append(history, executionText(executionReceipt, provider.RoleAssistant, raw))
-			o.userCount = len(users)
-			return response, nil
+			return report, errMissingReview
 		}
 		if finish != provider.FinishToolCalls {
 			return report, fmt.Errorf("execution interrupted: %s", finish)
@@ -609,12 +700,6 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 		}
 		calls, offset := parts.PendingToolCalls(), len(parts.parts)
 		status, detail, _, _ = e.executePendingTools(ctx, sid, tid, store.ModeCode, defs, parts)
-		for _, result := range parts.parts[offset:] {
-			if result.Type != store.ContentPartToolResult {
-				continue
-			}
-			report.Tools = append(report.Tools, toolEvidence(result))
-		}
 		if status != store.TurnRunning {
 			return report, errors.New(detail)
 		}
@@ -627,6 +712,9 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 		messages := requestMessagesWithTurnParts(nil, parts.Parts(), continuations, sid, tid, e.attachmentHome, m.Config, false)
 		history = append(history, executionBlock{kind: executionBatch, messages: messages})
 		o.history, o.userCount = history, len(users)
+		if report.Status != "" {
+			return report, nil
+		}
 		if failures.observe(calls, parts.parts[offset:]) {
 			return report, errors.New("execution tools failed repeatedly without progress")
 		}
