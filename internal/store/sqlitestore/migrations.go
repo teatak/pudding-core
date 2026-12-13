@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 79
+	currentSchemaVersion       = 80
 )
 
 var (
@@ -36,6 +36,9 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 // Handoff development versions 76 and 77 are sources for a single migration to 79.
 var schemaMigrations = map[int]schemaMigration{
+	80: func(tx *sql.Tx) error {
+		return addTableColumnIfMissing(tx, "sessions", "approval_model", "TEXT NOT NULL DEFAULT 'null'")
+	},
 	79: func(tx *sql.Tx) error {
 		if err := addTableColumnIfMissing(tx, "sessions", "execution_model", "TEXT NOT NULL DEFAULT 'null'"); err != nil {
 			return err
@@ -1233,6 +1236,7 @@ var currentSchemaContract = func() schemaContract {
 	out := extendSchemaContract(schemaV76Contract, map[string][]string{
 		"turn_role_usage": {"turn_id", "role", "provider", "model", "input_uncached_tokens", "input_cached_tokens", "cache_creation_tokens", "output_content_tokens", "output_reasoning_tokens"},
 	})
+	out.tables["sessions"] = append(out.tables["sessions"], "approval_model")
 	out.forbiddenTables = schemaV76Contract.forbiddenTables
 	return out
 }()

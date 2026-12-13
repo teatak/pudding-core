@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -40,5 +41,58 @@ func TestCreateSessionRequestReplay(t *testing.T) {
 		if r.StatusCode != http.StatusBadRequest {
 			t.Fatalf("key %q: %s", key, r.Status)
 		}
+	}
+}
+
+func TestSessionApprovalModel(t *testing.T) {
+	srv, _ := newTestServer(t)
+	request := func(source, method, path, body string, want int) store.Session {
+		t.Helper()
+		r, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+testToken)
+		if source == "remote" {
+			r.Header.Set(engine.RequestSourceHeader, source)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want {
+			resp.Body.Close()
+			t.Fatalf("%s %s: %s", method, path, resp.Status)
+		}
+		if want >= 400 {
+			resp.Body.Close()
+			return store.Session{}
+		}
+		return decodeJSON[store.Session](t, resp)
+	}
+	const create = `{"provider":"mock","model":"main","approvalModel":{"provider":"other","model":"review"}}`
+	request("remote", "POST", "/sessions", create, 403)
+	s := request("desktop", "POST", "/sessions", create, 201)
+	if s.ApprovalModel == nil || s.ApprovalModel.Enabled || s.ApprovalModel.Provider != "other" || s.ApprovalModel.Model != "review" || s.ApprovalMode != store.ApprovalAuto {
+		t.Fatalf("create: %+v", s)
+	}
+	path := "/sessions/" + s.ID
+	const change = `{"approvalModel":{"enabled":true,"provider":"local_agent:codex","model":"custom"}}`
+	const follow = `{"approvalModel":{"enabled":true}}`
+	request("remote", "PATCH", path, change, 403)
+	request("desktop", "PATCH", path, `{"approvalModel":{"provider":"mock"}}`, 400)
+	request("desktop", "PATCH", path, change, 200)
+	request("remote", "PATCH", path, follow, 403)
+	s = request("desktop", "PATCH", path, `{"model":"new-main"}`, 200)
+	if s.Model != "new-main" || s.ApprovalModel == nil || !s.ApprovalModel.Enabled || s.ApprovalModel.Provider != "local_agent:codex" || s.ApprovalModel.Model != "custom" {
+		t.Fatalf("independent models: %+v", s)
+	}
+	s = request("desktop", "PATCH", path, `{"approvalModel":{"enabled":false,"provider":"local_agent:codex","model":"custom"}}`, 200)
+	if s.ApprovalModel == nil || s.ApprovalModel.Enabled || s.ApprovalModel.Model != "custom" {
+		t.Fatalf("remember disabled reviewer: %+v", s)
+	}
+	request("desktop", "PATCH", path, follow, 200)
+	if s := request("desktop", "GET", path, "", 200); s.ApprovalModel == nil || *s.ApprovalModel != (store.ApprovalModel{Enabled: true}) || s.Model != "new-main" {
+		t.Fatalf("follow session: %+v", s)
 	}
 }

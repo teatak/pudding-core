@@ -19,6 +19,7 @@ import (
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
+	"github.com/teatak/pudding-core/internal/tool"
 )
 
 func TestCleanCommitMessage(t *testing.T) {
@@ -109,13 +110,34 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 	if err != nil || text != "ASK" || usage.InputUncachedTokens != 12 || usage.InputCachedTokens != 4 || usage.CacheCreationTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 1 || usage.Cost != nil {
 		t.Fatalf("codex review: %q %+v %v", text, usage, err)
 	}
-	external := eng.externalToolReviewer(ctx, &store.Session{Provider: codexaccount.Provider, Model: "fixture-model"})
+	external := eng.resolveToolReviewer(ctx, codexaccount.Provider, "fixture-model")
 	if external == nil || external.localAccountID != "original" {
 		t.Fatalf("missing external review account: %+v", external)
 	}
 	mcpCtx := context.WithValue(context.Background(), externalReviewerKey{}, external)
 	if _, err := eng.localReview(mcpCtx, &resolvedModel{providerName: acp.Provider, model: "flash"}, toolReviewInstruction, &usage); !errors.Is(err, ErrLocalAgentDesktop) {
 		t.Fatalf("review accepted an unrelated local model: %v", err)
+	}
+	// A turn using an API provider can delegate just the review to either CLI.
+	parent := &resolvedModel{providerName: "api", model: "main", config: provider.ModelConfig{ConversationSource: "desktop"}}
+	if err := db.CreateSession(ctx, &store.Session{ID: "s", Provider: "api", Model: "main", ActiveMode: store.ModeCode}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "s", TurnID: "t", UserMessageID: "u", ClientMessageID: "c", UserText: "Run tests", Mode: store.ModeCode}); err != nil {
+		t.Fatal(err)
+	}
+	call := tool.Call{SessionID: "s", TurnID: "t", Name: tool.CommandRun}
+	for _, tc := range []struct{ provider, model, decision string }{
+		{acp.Provider, "flash", "allow"},
+		{codexaccount.Provider, "fixture-model", "ask"},
+	} {
+		reviewer := &store.ApprovalModel{Enabled: true, Provider: tc.provider, Model: tc.model}
+		for _, origin := range []context.Context{context.WithValue(ctx, parentTurnModelKey{}, parent), mcpCtx} {
+			got := eng.reviewToolCall(origin, call, tool.ToolRisk{Class: tool.RiskClassCommand}, map[string]any{"command": "go test ./..."}, reviewer)
+			if got == nil || got.Decision != tc.decision || got.Model != tc.model || got.InputTokens == nil {
+				t.Fatalf("configured reviewer %s: %+v", tc.provider, got)
+			}
+		}
 	}
 	setAccount("other")
 	if _, err := eng.localReview(mcpCtx, external, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {

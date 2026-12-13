@@ -53,7 +53,17 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name, toolName, args, reply, decision string
 		askMode, manual, reject, executor     bool
+		aiOff                                 bool
+		reviewer                              string
 	}{
+		{name: "default skips AI even with a turn model", aiOff: true, args: host, reply: "ALLOW", manual: true, reject: true},
+		{name: "disabled skips remembered reviewer", aiOff: true, reviewer: "safety", args: host, reply: "ALLOW", manual: true, reject: true},
+		{name: "default still allows low risk", aiOff: true, args: ordinary},
+		{name: "configured reviewer", reviewer: "safety", args: host, reply: "ALLOW", decision: "allow"},
+		{name: "configured reviewer for executor", reviewer: "safety", args: host, reply: "ASK", decision: "ask", executor: true, manual: true, reject: true},
+		{name: "unavailable stays manual", reviewer: "retired", args: host, manual: true, reject: true},
+		{name: "configured reviewer cannot approve directory", reviewer: "safety", args: string(external), manual: true, reject: true},
+		{name: "manual mode skips configured reviewer", reviewer: "safety", args: host, askMode: true, manual: true, reject: true},
 		{name: "low risk already allowed", args: ordinary},
 		{name: "ask mode stays manual", args: ordinary, askMode: true, manual: true, reject: true},
 		{name: "directory stays manual", args: string(external), manual: true, reject: true},
@@ -86,7 +96,13 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 			if tc.askMode {
 				mode = store.ApprovalAsk
 			}
-			if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p", Provider: "mock", Model: "session-model", ActiveMode: store.ModeCode, ApprovalMode: mode}); err != nil {
+			session := &store.Session{ID: "s", ProjectID: "p", Provider: "mock", Model: "session-model", ActiveMode: store.ModeCode, ApprovalMode: mode}
+			if tc.reviewer != "" {
+				session.ApprovalModel = &store.ApprovalModel{Enabled: !tc.aiOff, Provider: "reviews", Model: tc.reviewer}
+			} else if !tc.aiOff {
+				session.ApprovalModel = &store.ApprovalModel{Enabled: true}
+			}
+			if err := db.CreateSession(ctx, session); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "s", TurnID: "t", UserMessageID: "u", ClientMessageID: "c", UserText: "Run project tests", Mode: store.ModeCode}); err != nil {
@@ -104,7 +120,18 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 			events, unsubscribe := hub.Subscribe("s")
 			defer unsubscribe()
 			calls := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true, Content: `{"ok":true}`}}
-			eng := New(db, hub, registry.Static(client), db, WithTools(&reviewTestRunner{&approvalDetailsRecordingToolRunner{calls}}))
+			wantReviewer, wantProvider := "turn-model", "mock"
+			if tc.reviewer != "" {
+				if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "reviews", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "safety"}, {ID: "retired", Unavailable: true}}}); err != nil {
+					t.Fatal(err)
+				}
+				wantReviewer, wantProvider = tc.reviewer, "reviews"
+			}
+			resolver := mapResolver{wantProvider: client}
+			if tc.decision == "" {
+				resolver["mock"], resolver["reviews"] = client, client
+			}
+			eng := New(db, hub, resolver, db, WithTools(&reviewTestRunner{&approvalDetailsRecordingToolRunner{calls}}))
 			defer eng.Stop()
 			active := newActiveTurn("t", cancel)
 			eng.running["s"] = active
@@ -198,7 +225,7 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 					t.Fatalf("reviews=%d", len(client.requests))
 				}
 				req := client.requests[0]
-				if req.Model != "turn-model" || len(req.Tools) != 0 || len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "Run project tests") {
+				if req.Model != wantReviewer || len(req.Tools) != 0 || len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "Run project tests") {
 					t.Fatalf("wrong reviewer input: %+v", req)
 				}
 				var envelope struct {
@@ -234,13 +261,30 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 					usage.LastTurnUsage.OutputContentTokens+usage.LastTurnUsage.OutputReasoningTokens != want {
 				t.Fatalf("approval usage should count once without replacing the last prompt: %+v %v", usage, err)
 			}
+			if wantProvider == "reviews" && tc.decision != "" {
+				stats, err := db.UsageHourlyStats(ctx, time.Time{}, time.Time{})
+				var reviewRequests, reviewTokens int
+				for _, stat := range stats {
+					if stat.Model == wantReviewer {
+						reviewRequests += stat.RequestCount
+						reviewTokens += stat.TotalTokens()
+					}
+				}
+				if err != nil || reviewRequests != 1 || reviewTokens != 138 {
+					t.Fatalf("wrong reviewer usage: %v %v", stats, err)
+				}
+			}
 			if tc.executor {
 				wantRoles := []store.TurnRoleUsage{
 					{Role: store.TurnUsagePlanner, Provider: "mock", Model: "turn-model", Tokens: &store.TurnTokenUsage{InputUncachedTokens: 112, InputCachedTokens: 30, OutputContentTokens: 1, OutputReasoningTokens: 5}},
 					{Role: store.TurnUsageExecutor, Provider: "worker", Model: "worker-model", Tokens: &store.TurnTokenUsage{OutputContentTokens: 3}},
 				}
+				if wantProvider == "reviews" {
+					wantRoles[0].Tokens = &store.TurnTokenUsage{InputUncachedTokens: 10}
+					wantRoles = append(wantRoles, store.TurnRoleUsage{Role: store.TurnUsageOther, Tokens: &store.TurnTokenUsage{InputUncachedTokens: 102, InputCachedTokens: 30, OutputContentTokens: 1, OutputReasoningTokens: 5}})
+				}
 				if !reflect.DeepEqual(usage.LastTurnRoleUsage, wantRoles) {
-					t.Fatalf("executor approval was not charged to the reviewing planner: %+v", usage.LastTurnRoleUsage)
+					t.Fatalf("incorrect role usage after review: %+v", usage.LastTurnRoleUsage)
 				}
 			}
 			turn, err := db.GetConversationTurn(ctx, "s", "t")
@@ -255,7 +299,7 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 					}
 				}
 			}
-			if result == nil || !reflect.DeepEqual(result.Approval, final.Approval) || strings.Contains(result.Content, "turn-model") {
+			if result == nil || !reflect.DeepEqual(result.Approval, final.Approval) || strings.Contains(result.Content, "turn-model") || strings.Contains(result.Content, "safety") {
 				t.Fatalf("history=%+v event=%+v", result, final.Approval)
 			}
 			a := result.Approval
@@ -275,7 +319,7 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 				return
 			}
 			r := a.Review
-			if r == nil || r.Decision != tc.decision || r.Model != "turn-model" || r.DurationMS < 0 || r.Cost == nil || *r.Cost != cost || r.InputTokens == nil || *r.InputTokens != 132 || r.OutputTokens == nil || *r.OutputTokens != 6 {
+			if r == nil || r.Decision != tc.decision || r.Model != wantReviewer || r.DurationMS < 0 || r.Cost == nil || *r.Cost != cost || r.InputTokens == nil || *r.InputTokens != 132 || r.OutputTokens == nil || *r.OutputTokens != 6 {
 				t.Fatalf("wrong review: %+v", r)
 			}
 		})
@@ -286,21 +330,31 @@ func TestExternalMCPToolReview(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, reply string
 		mode               store.ApprovalMode
+		reviewer           *store.ApprovalModel
 	}{
-		{"allow once", "selected", "ALLOW", store.ApprovalAuto},
-		{"ask user", "selected", "ASK", store.ApprovalAuto},
-		{"manual mode", "selected", "", store.ApprovalAsk},
-		{"no selection", "", "", store.ApprovalAuto},
-		{"unavailable selection", "retired", "", store.ApprovalAuto},
+		{"off by default", "selected", "", store.ApprovalAuto, nil},
+		{"disabled reviewer", "selected", "", store.ApprovalAuto, &store.ApprovalModel{Provider: "mock", Model: "safety"}},
+		{"allow once", "selected", "ALLOW", store.ApprovalAuto, &store.ApprovalModel{Enabled: true}},
+		{"ask user", "selected", "ASK", store.ApprovalAuto, &store.ApprovalModel{Enabled: true}},
+		{"manual mode", "selected", "", store.ApprovalAsk, &store.ApprovalModel{Enabled: true}},
+		{"no selection", "", "", store.ApprovalAuto, &store.ApprovalModel{Enabled: true}},
+		{"unavailable selection", "retired", "", store.ApprovalAuto, &store.ApprovalModel{Enabled: true}},
+		{"dedicated reviewer", "selected", "ALLOW", store.ApprovalAuto, &store.ApprovalModel{Enabled: true, Provider: "mock", Model: "safety"}},
+		{"dedicated reviewer without session model", "", "ASK", store.ApprovalAuto, &store.ApprovalModel{Enabled: true, Provider: "mock", Model: "safety"}},
+		{"no fallback to selected", "selected", "", store.ApprovalAuto, &store.ApprovalModel{Enabled: true, Provider: "mock", Model: "retired"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			db := storetest.New(t)
 			if err := db.PutProviderProfile(ctx, &store.ProviderProfile{
-				ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "selected"}, {ID: "retired", Unavailable: true}},
+				ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "selected"}, {ID: "safety"}, {ID: "retired", Unavailable: true}},
 			}); err != nil {
 				t.Fatal(err)
+			}
+			wantReviewer := tc.model
+			if tc.reviewer != nil && tc.reviewer.Model != "" {
+				wantReviewer = tc.reviewer.Model
 			}
 			if err := db.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{t.TempDir()}}); err != nil {
 				t.Fatal(err)
@@ -309,7 +363,7 @@ func TestExternalMCPToolReview(t *testing.T) {
 			if tc.model == "" {
 				profile = ""
 			}
-			if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p", Provider: profile, Model: tc.model, ActiveMode: store.ModeCode, ApprovalMode: tc.mode}); err != nil {
+			if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p", Provider: profile, Model: tc.model, ActiveMode: store.ModeCode, ApprovalMode: tc.mode, ApprovalModel: tc.reviewer}); err != nil {
 				t.Fatal(err)
 			}
 			client := &commandReviewClient{reply: provider.Chunk{Part: provider.PartText, Delta: tc.reply, Done: true, Finish: provider.FinishStop}}
@@ -400,7 +454,7 @@ func TestExternalMCPToolReview(t *testing.T) {
 				ExternalTask string
 				UserMessages []string
 			}
-			if req.Model != "selected" || len(req.Tools) != 0 || len(req.Messages) != 1 || json.Unmarshal([]byte(req.Messages[0].Text), &payload) != nil ||
+			if req.Model != wantReviewer || approval.Review.Model != wantReviewer || len(req.Tools) != 0 || len(req.Messages) != 1 || json.Unmarshal([]byte(req.Messages[0].Text), &payload) != nil ||
 				payload.Tool != name || payload.ExternalTask != "MCP client · User authorized publishing" || !reflect.DeepEqual(payload.UserMessages, wantMessages) {
 				t.Fatalf("incorrect attribution or model: %+v", req)
 			}

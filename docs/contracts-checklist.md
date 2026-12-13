@@ -40,7 +40,7 @@ SSE 帧格式:lifecycle 事件带 `id: <seq>`;`event: <kind>`;`data: <Event JSON
 
 | 实体 | Go | TS | 字段 |
 | --- | --- | --- | --- |
-| Session | `store.Session` | `session` | id, title, provider, model, approvalMode(ask/auto/full), activeMode(chat/work/code), modeLease, projectID?, createdAt, updatedAt, running(读取时派生), backgroundProcessCount(读取时派生) |
+| Session | `store.Session` | `session` | id, title, provider, model, approvalMode(ask/auto/full), approvalModel?, activeMode(chat/work/code), modeLease, projectID?, createdAt, updatedAt, running(读取时派生), backgroundProcessCount(读取时派生) |
 | Project | `store.Project` | `project` | id, name, rootDirs, createdAt, updatedAt |
 | ConversationTurn | `store.ConversationTurn` | `conversationTurn` | id, sessionID, clientMessageID, retryOfTurnID?, status, provider?, model?, mode?, error?, createdAt, updatedAt, messages[], fileChanges[] |
 | TurnFileChange | `store.TurnFileChange` | `turnFileChange` | id, sessionID, turnID, rootPath, kind(added/modified/deleted/renamed), originalPath?, path, additions, deletions, binary, tooLarge, oldSize, newSize, oldContent?, newContent? |
@@ -60,12 +60,12 @@ web 契约 `providerProfile.protocol` 与设置表单下拉;不在枚举内的 p
 
 | 端点 | 请求 | 响应 | 错误 |
 | --- | --- | --- | --- |
-| `POST /sessions` | `{title?, clientRequestID?, approvalMode?, projectID?, provider, model}，创建待接入 Agent 的空会话时可用 `externalAgent: true` 代替模型参数` | 201 Session | — |
+| `POST /sessions` | `{title?, clientRequestID?, approvalMode?, approvalModel?, projectID?, provider, model}，创建待接入 Agent 的空会话时可用 `externalAgent: true` 代替模型参数` | 201 Session | — |
 | `GET /sessions` | — | `{sessions: []}`，普通／归档列表仅返回主会话 | — |
 | `GET /sessions/{id}/children` | — | `{children: [{session,status,latestTurnID?,pendingApprovals,resultCollected,summary?}]}`，包括最新重试轮次 | 404 |
 | `POST /sessions/{id}/collaboration/stop` | — | 204；取消子会话运行／排队输入，保留主会话与历史 | 400 / 404 |
 | `GET /sessions/{id}` | — | Session | 404 |
-| `PATCH /sessions/{id}` | `{title?, provider?, model?, projectID?, approvalMode?, activeMode?, modeLease?}` | Session | 404 |
+| `PATCH /sessions/{id}` | `{title?, provider?, model?, projectID?, approvalMode?, approvalModel?, activeMode?, modeLease?}` | Session | 404 |
 | `DELETE /sessions/{id}` | — | 204 | 404 |
 | `POST /sessions/{id}/submit` | `{clientMessageID, text}` | 202 `{turnID, userMessageID}`;重复 200 `{duplicate, turnID, userMessageID}` | 400 / 404 / 409 `turn_running` |
 | `POST /sessions/{id}/turns/{turnID}/steer` | `{clientMessageID, text?, parts[]}` | 202 `{turnID, userMessageID}`;重复 200 `{duplicate, turnID, userMessageID}` | 400 / 404 / 409 `turn_not_active` |
@@ -160,7 +160,7 @@ executable。cwd 必须位于当前 Project/turn grant 授权目录中;前台默
 可清空输入。输入和下拉选择均读回确认；`delivered:true,effect:"unverified"` 只说明
 操作交付，不代表业务成功。完整浏览器契约见 [contracts/README.md](../contracts/README.md)。
 会话的 `ask | auto | full` 决定命令审批方式。`auto` 先执行原有静态规则和已有授权检查。
-只有仍待确认的[工具调用](code-cli-sandbox-design.md#5-审批规则)才交给当前模型审核。目录和 Computer Use 的 App 授权仍需人工确认。
+AI 审批默认关闭。在 `auto` 模式下，桌面端可传 `approvalModel: {enabled: true}` 让本轮模型审核仍待确认的[工具调用](code-cli-sandbox-design.md#5-审批规则)，也可同时指定 `provider` 和 `model`。PATCH 省略该对象时保留原设置。目录和 Computer Use 的 App 授权仍需人工确认。
 转交人工时，`approval.requested.payload.modelReview` 携带模型意见。最终决定记录在同一
 `callID` 的 `turn.tool.approval` 与 `tool_result.approval`，不拼入给模型的工具输出。
 `review.cost` 仅记录服务商返回的金额，未提供时省略。审批记录不作为后续授权依据。

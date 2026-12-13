@@ -41,9 +41,16 @@ export type SaveAssistantInput = z.infer<typeof saveAssistantRequest>;
 
 export const approvalMode = z.enum(["ask", "auto", "full"]);
 export type ApprovalMode = z.infer<typeof approvalMode>;
+export const approvalModel = z.object({
+  enabled: z.boolean().default(false),
+  provider: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+}).strict().refine(value => Boolean(value.provider) === Boolean(value.model));
+export type ApprovalModel = z.infer<typeof approvalModel>;
 
 const createSessionFields = z.object({
   approvalMode: approvalMode.optional(),
+  approvalModel: approvalModel.optional(),
   clientRequestID: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/).optional(),
   title: z.string().optional(),
   projectID: z.string().optional(),
@@ -98,6 +105,7 @@ export const patchScheduledTaskRequest = z.object({ revision: z.number(), name: 
 export const session = z.object({
   executionModel: executionModel.optional(),
   approvalMode,
+  approvalModel: approvalModel.optional(),
   assistantTaskActive: z.boolean().optional(),
   assistantSessionID: z.string().optional(),
   id: z.string(),

@@ -35,6 +35,14 @@ The Go daemon embeds it through this package; desktop generates `web/contracts/`
 `api.ts` and `events.ts` are the TypeScript/Zod client validation definitions for the REST and SSE protocol.
 Server structs and lifecycle semantics remain owned by core; verify both sides when changing a wire field.
 
+Desktop clients can set `approvalModel` on session creation or PATCH. AI approval
+is off by default and only runs in `auto` mode. Set `approvalModel: {enabled: true}`
+to follow the conversation model, or include both `provider` and `model` to pick
+a reviewer. PATCH replaces the object when present and preserves it when omitted.
+Send the same pair with `enabled: false` to remember a selection without using it.
+When AI approval is off or the reviewer cannot approve a pending action, Pudding
+asks the user. Child sessions inherit their parent's approval policy.
+
 Project Git adds independent `POST /sessions/:id/project/git/fetch`, `/pull` and
 `/push` operations. They reuse `projectGitRootRequest` and return `projectGitStatus`.
 Fetch refreshes Git's configured default remote (including the current branch's

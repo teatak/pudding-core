@@ -29,15 +29,15 @@ ASK when intent, target, effects, or permissions are uncertain. No explanation.`
 
 type externalReviewerKey struct{}
 
-// Pin only the bound session's selected model. A missing model must never
-// trigger the interactive fallback that changes the session's provider.
-func (e *Engine) externalToolReviewer(ctx context.Context, sess *store.Session) *resolvedModel {
-	if sess.Provider == "" || sess.Model == "" {
+// Resolve only the specified reviewer. Interactive model fallback would
+// change the conversation and could send review data to a different provider.
+func (e *Engine) resolveToolReviewer(ctx context.Context, providerID, modelID string) *resolvedModel {
+	if providerID == "" || modelID == "" {
 		return nil
 	}
-	model := &resolvedModel{providerName: sess.Provider, model: sess.Model}
-	if acp.IsProvider(sess.Provider) {
-		adapter, ok := agentAdapters[sess.Provider]
+	model := &resolvedModel{providerName: providerID, model: modelID}
+	if acp.IsProvider(providerID) {
+		adapter, ok := agentAdapters[providerID]
 		if !ok {
 			return nil
 		}
@@ -50,11 +50,11 @@ func (e *Engine) externalToolReviewer(ctx context.Context, sess *store.Session) 
 		}
 		return model
 	}
-	profile, err := e.config.GetProviderProfile(ctx, sess.Provider)
+	profile, err := e.config.GetProviderProfile(ctx, providerID)
 	if err != nil || e.resolver == nil {
 		return nil
 	}
-	entry, ok := profile.ModelByID(sess.Model)
+	entry, ok := profile.ModelByID(modelID)
 	if !ok || entry.Unavailable {
 		return nil
 	}
@@ -90,22 +90,40 @@ func (e *Engine) recordModelApproval(call tool.Call, risk tool.ToolRisk, review 
 	})
 }
 
-func (e *Engine) reviewToolCall(ctx context.Context, call tool.Call, risk tool.ToolRisk, details map[string]any) *event.ToolReview {
-	if risk.Scope == "computer" || risk.NeedsDirectoryAccess() {
+func (e *Engine) reviewToolCall(ctx context.Context, call tool.Call, risk tool.ToolRisk, details map[string]any, selected *store.ApprovalModel) *event.ToolReview {
+	if selected == nil || !selected.Enabled || risk.Scope == "computer" || risk.NeedsDirectoryAccess() {
 		return nil
 	}
 	if plan := tool.FileCopyPlanFromDetails(details); plan != nil && plan.ExternalAccess {
 		return nil
 	}
-	model, external := ctx.Value(externalReviewerKey{}).(*resolvedModel)
+	parent, external := ctx.Value(externalReviewerKey{}).(*resolvedModel)
 	if !external {
-		model = parentTurnModel(ctx)
+		parent = parentTurnModel(ctx)
+		if parent == nil {
+			return nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, toolReviewTimeout)
+	defer cancel()
+	model := parent
+	if selected.Provider != "" {
+		model = e.resolveToolReviewer(ctx, selected.Provider, selected.Model)
+		if model == nil {
+			return nil
+		}
+		if acp.IsProvider(model.providerName) {
+			if external {
+				// Only this isolated review can use the configured local account.
+				ctx = context.WithValue(ctx, externalReviewerKey{}, model)
+			} else {
+				model.config.LocalAgent = &provider.LocalAgentConfig{Source: childOrigin(parent.config), AccountID: model.localAccountID}
+			}
+		}
 	}
 	if model == nil || model.model == "" || model.providerName == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, toolReviewTimeout)
-	defer cancel()
 	messages, err := e.executionUserMessages(ctx, call.SessionID, call.TurnID)
 	if err != nil || len(messages) == 0 {
 		return nil
@@ -163,9 +181,9 @@ func (e *Engine) reviewToolCall(ctx context.Context, call tool.Call, risk tool.T
 	review.Cost = usage.Cost
 	// Count reported usage even if the review was interrupted.
 	if !usage.Empty() {
-		// The parent model reviews tool calls even when the executor made them.
+		// A separate reviewer counts towards the turn, not the planner's tokens.
 		var role store.TurnUsageRole
-		if !external && currentOrchestration(ctx) != nil {
+		if !external && currentOrchestration(ctx) != nil && model.providerName == parent.providerName && model.model == parent.model {
 			role = store.TurnUsagePlanner
 		}
 		e.recordIsolatedUsage(ctx, call.SessionID, call.TurnID, model, role, usage)

@@ -20,6 +20,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		80: "9be85e81d56dc48767ce8c6ad6d679d8d9c73be645e63b999c88dfea42fec8fa",
 		79: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
 		77: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
 		76: "675a3505fc084929659375de4693f6618085e6c92ce93d8fa0bef4b6287ccd66",
@@ -349,6 +350,10 @@ func TestSessionApprovalModeMigrationAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(st, "child", store.ApprovalFull)
+	reviewer := store.ApprovalModel{Enabled: true, Provider: "mock", Model: "safety"}
+	if _, err := st.UpdateSession(ctx, "a", store.SessionUpdate{ApprovalModel: &reviewer}); err != nil {
+		t.Fatal(err)
+	}
 	ask := store.ApprovalAsk
 	if _, err := st.UpdateSession(ctx, "a", store.SessionUpdate{ApprovalMode: &ask}); err != nil {
 		t.Fatal(err)
@@ -365,6 +370,25 @@ func TestSessionApprovalModeMigrationAndRestart(t *testing.T) {
 	check(st, "a", store.ApprovalAsk)
 	check(st, "child", store.ApprovalAsk)
 	check(st, "b", store.ApprovalFull)
+	for _, id := range []string{"a", "child"} {
+		s, err := st.GetSession(ctx, id)
+		if err != nil || s.ApprovalModel == nil || *s.ApprovalModel != reviewer {
+			t.Fatalf("reviewer after restart for %s: %+v, %v", id, s, err)
+		}
+	}
+	if s, err := st.GetSession(ctx, "b"); err != nil || s.ApprovalModel != nil {
+		t.Fatalf("sibling conversation: %+v, %v", s, err)
+	}
+	clear := store.SessionUpdate{ApprovalModel: &store.ApprovalModel{Enabled: true}}
+	if _, err := st.UpdateSession(ctx, "child", clear); err != store.ErrInvalidSessionRelation {
+		t.Fatalf("child changed reviewer: %v", err)
+	}
+	if _, err := st.UpdateSession(ctx, "a", clear); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := st.GetSession(ctx, "child"); err != nil || s.ApprovalModel == nil || *s.ApprovalModel != *clear.ApprovalModel {
+		t.Fatalf("inherited selection not cleared: %+v, %v", s, err)
+	}
 }
 
 func TestHandoffSchemaMigration(t *testing.T) {
@@ -378,6 +402,7 @@ func TestHandoffSchemaMigration(t *testing.T) {
 		{75, "ALTER TABLE sessions DROP COLUMN execution_model; DROP TABLE turn_role_usage", nil, "0"},
 		{76, "DROP TABLE turn_role_usage", executor, "0"},
 		{77, "", executor, "42"},
+		{79, "ALTER TABLE sessions DROP COLUMN approval_model", executor, "42"},
 	} {
 		t.Run(fmt.Sprintf("v%d", tc.source), func(t *testing.T) {
 			ctx := t.Context()
@@ -412,7 +437,8 @@ func TestHandoffSchemaMigration(t *testing.T) {
 			}
 			defer migrated.Close()
 			assertWorkspaceMigrationValue(t, migrated.db, "PRAGMA user_version", fmt.Sprint(currentSchemaVersion))
-			assertWorkspaceMigrationValue(t, migrated.db, "SELECT execution_model FROM sessions WHERE id='chat'", encodeExecutionModel(tc.model))
+			assertWorkspaceMigrationValue(t, migrated.db, "SELECT execution_model FROM sessions WHERE id='chat'", encodeSessionModel(tc.model))
+			assertWorkspaceMigrationValue(t, migrated.db, "SELECT approval_model FROM sessions WHERE id='chat'", "null")
 			assertWorkspaceMigrationValue(t, migrated.db, "SELECT coalesce(sum(input_uncached_tokens),0) FROM turn_role_usage WHERE turn_id='turn' AND role='executor'", tc.tokens)
 			if state, err := migrated.GetLocalAgentState(ctx, "chat", provider, "A"); err != nil || state.AgentSessionID != "private-thread" {
 				t.Fatalf("private thread: %+v, %v", state, err)

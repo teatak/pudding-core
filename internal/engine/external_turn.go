@@ -99,9 +99,9 @@ func (e *Engine) runExternalTurn(ctx context.Context, sess *store.Session, a *ac
 	defer a.cancel()
 	// The binding can request reviews, but never inherits a desktop turn's
 	// authority to run local agents or choose a model for delegated work.
-	if reviewer := e.externalToolReviewer(ctx, sess); reviewer != nil {
-		ctx = context.WithValue(ctx, externalReviewerKey{}, reviewer)
-	}
+	// Keep the external origin even when the session has no model. A dedicated
+	// reviewer must still treat the client's first message as an external task.
+	ctx = context.WithValue(ctx, externalReviewerKey{}, e.resolveToolReviewer(ctx, sess.Provider, sess.Model))
 	timer := time.NewTimer(externalTurnIdle)
 	defer timer.Stop()
 	var parts turnPartAccumulator

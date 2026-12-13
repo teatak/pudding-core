@@ -69,7 +69,28 @@ func (m *ExecutionModel) Normalize() error {
 	return nil
 }
 
+// AI review is opt-in. An enabled reviewer without a provider/model pair
+// follows the conversation. Turning it off can keep the pair for later.
+type ApprovalModel struct {
+	Enabled  bool   `json:"enabled"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
+func (m *ApprovalModel) normalize() error {
+	if m == nil || (m.Provider == "" && m.Model == "") {
+		return nil
+	}
+	m.Provider = strings.TrimSpace(m.Provider)
+	m.Model = strings.TrimSpace(m.Model)
+	if m.Provider == "" || m.Model == "" {
+		return ErrInvalidSession
+	}
+	return nil
+}
+
 type Session struct {
+	ApprovalModel       *ApprovalModel  `json:"approvalModel,omitempty"`
 	ExecutionModel      *ExecutionModel `json:"executionModel,omitempty"`
 	PendingTitleTurnID  string          `json:"-"`
 	ID                  string          `json:"id"`
@@ -111,6 +132,7 @@ type ComputerAppGrant struct {
 }
 
 type SessionUpdate struct {
+	ApprovalModel  *ApprovalModel  `json:"approvalModel,omitempty"`
 	ExecutionModel *ExecutionModel `json:"executionModel,omitempty"`
 	ApprovalMode   *ApprovalMode   `json:"approvalMode"`
 	// DirectoryGrants is internal; capability approval and directory management
@@ -308,6 +330,9 @@ func NormalizeRootSession(s *Session) error {
 	if err := s.ExecutionModel.Normalize(); err != nil {
 		return err
 	}
+	if err := s.ApprovalModel.normalize(); err != nil {
+		return err
+	}
 	if s.ApprovalMode == "" {
 		s.ApprovalMode = ApprovalAuto
 	}
@@ -343,6 +368,9 @@ func NormalizeRootSession(s *Session) error {
 func (m ApprovalMode) valid() bool { return m == ApprovalAsk || m == ApprovalAuto || m == ApprovalFull }
 
 func NormalizeSessionUpdate(upd *SessionUpdate) error {
+	if err := upd.ApprovalModel.normalize(); err != nil {
+		return err
+	}
 	if err := upd.ExecutionModel.Normalize(); err != nil {
 		return err
 	}

@@ -498,6 +498,7 @@ func requestBaseURL(r *http.Request) string {
 }
 
 type createSessionReq struct {
+	ApprovalModel   *store.ApprovalModel  `json:"approvalModel,omitempty"`
 	ExecutionModel  *store.ExecutionModel `json:"executionModel,omitempty"`
 	ApprovalMode    store.ApprovalMode    `json:"approvalMode"`
 	ClientRequestID *string               `json:"clientRequestID"`
@@ -514,7 +515,7 @@ func (s *Server) createSession(c *cart.Context) error {
 	if err := decode(c, &req); err != nil && !errors.Is(err, io.EOF) {
 		return badRequest(c, "invalid json body")
 	}
-	if req.ApprovalMode != "" && !engine.IsDesktopRequest(c.Request.Context()) {
+	if (req.ApprovalMode != "" || req.ApprovalModel != nil) && !engine.IsDesktopRequest(c.Request.Context()) {
 		c.JSON(http.StatusForbidden, map[string]string{"error": "approval_mode_desktop_required"})
 		return nil
 	}
@@ -540,7 +541,7 @@ func (s *Server) createSession(c *cart.Context) error {
 			return badRequest(c, "invalid_client_request_id")
 		}
 	}
-	sess := &store.Session{ID: store.NewSessionID(), Title: req.Title, Provider: req.Provider, Model: req.Model, ProjectID: req.ProjectID, ApprovalMode: req.ApprovalMode, ExecutionModel: req.ExecutionModel}
+	sess := &store.Session{ID: store.NewSessionID(), Title: req.Title, Provider: req.Provider, Model: req.Model, ProjectID: req.ProjectID, ApprovalMode: req.ApprovalMode, ApprovalModel: req.ApprovalModel, ExecutionModel: req.ExecutionModel}
 	var err error
 	if req.ClientRequestID != nil {
 		sess, err = s.store.CreateSessionOnce(c.Request.Context(), *req.ClientRequestID, sess)
@@ -790,7 +791,7 @@ func (s *Server) patchSession(c *cart.Context) error {
 	if err := decode(c, &upd); err != nil {
 		return badRequest(c, "invalid json body")
 	}
-	if upd.ApprovalMode != nil && !engine.IsDesktopRequest(c.Request.Context()) {
+	if (upd.ApprovalMode != nil || upd.ApprovalModel != nil) && !engine.IsDesktopRequest(c.Request.Context()) {
 		c.JSON(http.StatusForbidden, map[string]string{"error": "approval_mode_desktop_required"})
 		return nil
 	}

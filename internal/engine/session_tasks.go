@@ -80,7 +80,7 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 		}
 		risk := tool.ToolRisk{Class: tool.RiskClassWrite, Operation: "assistant_task_dispatch", Scope: "session", Summary: "Send this task to an existing conversation not created by this source conversation, without changing its permissions."}
 		details := map[string]any{"targetSessionID": target.ID, "targetSessionTitle": target.Title, "taskPrompt": in.Prompt, "delivery": in.Delivery}
-		policy := sessionToolPolicy{mode: source.ApprovalMode, project: project}
+		policy := sessionToolPolicy{mode: source.ApprovalMode, approvalModel: source.ApprovalModel, project: project}
 		result, approved := e.requestToolCallApproval(ctx, sessionID, turnID, call, risk, policy, details, "", nil, nil)
 		if !approved {
 			return result

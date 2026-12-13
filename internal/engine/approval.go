@@ -475,7 +475,7 @@ func capabilityApprovalPayload(req tool.CapabilityRequest, publicTargetMode stri
 func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID string, call tool.Call, risk tool.ToolRisk, policy sessionToolPolicy, details map[string]any, commandGrantKey string, commandState *commandApprovalState, commandAccess *tool.CommandProjectAccess) (tool.Result, bool) {
 	var review *event.ToolReview
 	if policy.mode == store.ApprovalAuto && commandAccess == nil {
-		review = e.reviewToolCall(ctx, call, risk, details)
+		review = e.reviewToolCall(ctx, call, risk, details, policy.approvalModel)
 		if ctx.Err() != nil {
 			return approvalToolResult(call, false, map[string]any{"ok": false, "status": "not_started", "reason": "cancelled"}), false
 		}
@@ -657,8 +657,9 @@ func refineToolRisk(name string, risk tool.ToolRisk, details map[string]any) too
 }
 
 type sessionToolPolicy struct {
-	mode    store.ApprovalMode
-	project *store.Project
+	mode          store.ApprovalMode
+	approvalModel *store.ApprovalModel
+	project       *store.Project
 }
 
 func (e *Engine) sessionToolPolicy(ctx context.Context, sessionID string) (sessionToolPolicy, error) {
@@ -666,7 +667,7 @@ func (e *Engine) sessionToolPolicy(ctx context.Context, sessionID string) (sessi
 	if err != nil {
 		return sessionToolPolicy{}, err
 	}
-	policy := sessionToolPolicy{mode: session.ApprovalMode}
+	policy := sessionToolPolicy{mode: session.ApprovalMode, approvalModel: session.ApprovalModel}
 	if session.ProjectID != "" {
 		policy.project, err = e.store.GetProject(ctx, session.ProjectID)
 	}

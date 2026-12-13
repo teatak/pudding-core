@@ -14,6 +14,7 @@ func PrepareChildSession(parent, child *Session) error {
 	}
 	child.ProjectID = parent.ProjectID
 	child.ApprovalMode = parent.ApprovalMode
+	child.ApprovalModel = parent.ApprovalModel
 	if err := NormalizeSessionProviderModel(child); err != nil {
 		return err
 	}
