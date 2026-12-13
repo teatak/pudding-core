@@ -148,13 +148,19 @@ func classifyToolCall(name string, raw json.RawMessage, projectDirs []string, ma
 			LowRisk:   true,
 		}
 		args, argumentErr := decodeFilePatchArgs(raw)
-		if argumentErr != nil || (strings.TrimSpace(args.Scope) != managedScopeProject && strings.TrimSpace(args.Scope) != managedScopeWidget) || len(args.Files) == 0 || len(args.Files) > patchMaxFiles {
+		if argumentErr != nil || len(args.Files) == 0 || len(args.Files) > patchMaxFiles {
 			return baseRisk, true
 		}
-		if args.Scope == managedScopeWidget {
-			baseRisk.Scope = managedScopeWidget
+		switch args.Scope {
+		case managedScopeProject:
+		case managedScopeWidget:
 			baseRisk.Summary = "Edit one widget draft source file."
+		case managedScopeTemp:
+			baseRisk.Summary = "Patch files in this session's scratch directory."
+		default:
+			return baseRisk, true
 		}
+		baseRisk.Scope = args.Scope
 		paths := make([]string, 0, len(args.Files))
 		destructive := false
 		for _, file := range args.Files {
@@ -169,6 +175,8 @@ func classifyToolCall(name string, raw json.RawMessage, projectDirs []string, ma
 			summary := "Apply a multi-file patch that deletes project files."
 			if args.Scope == managedScopeWidget {
 				summary = "Delete one widget draft source file."
+			} else if args.Scope == managedScopeTemp {
+				summary = "Delete files in this session's scratch directory."
 			}
 			return ToolRisk{
 				Class:     RiskClassDestructive,

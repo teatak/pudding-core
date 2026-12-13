@@ -171,7 +171,7 @@ func (r *BuiltinRunner) openBrowserUploadSource(ctx context.Context, call Call, 
 	if source.Source != "project" || source.Path == "" || source.AttachmentKey != "" {
 		return nil, nil, errors.New("source must be attachment or project with its matching key/path")
 	}
-	resolved, err := r.resolveFilePath(call, managedScopeProject, source.Path, false, false, false)
+	resolved, err := r.resolveFilePath(ctx, call, managedScopeProject, source.Path, false, false, false)
 	if err != nil {
 		return nil, nil, err
 	}

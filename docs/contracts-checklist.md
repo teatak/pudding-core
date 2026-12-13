@@ -143,7 +143,7 @@ messages（包括工具结果、已交付的提问回答和中断输出）继续
 | `builtin_git_stage` | `code` | `{scope:"project", cwd?, paths:string[]}` | `{ok, status:"staged", cwd, repoRoot, paths, pathCount, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
 | `builtin_git_unstage` | `code` | `{scope:"project", cwd?, paths:string[]}` | `{ok, status:"unstaged", cwd, repoRoot, paths, pathCount, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
 | `builtin_git_commit` | `code` | `{scope:"project", cwd?, message}` | `{ok, status:"committed", cwd, repoRoot, commit, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
-| `builtin_file_patch` | `code` | `{scope:"project", files:[{path, action:"create"|"replace"|"edit"|"delete", content?, hunks?}]}` | `{ok, status:"applied", projectRoot, files, fileCount, additions, deletions, warnings}`;一次调用校验并原子应用整个批次 |
+| `builtin_file_patch` | `code` | `{scope?:"project"|"temp"|"widget", files:[{path, action:"create"|"replace"|"edit"|"delete", content?, hunks?}]}` | `{ok, status:"applied", projectRoot?, scope?, files, fileCount, additions, deletions, warnings, diff?}`。每批限定一个根目录并原子应用。临时文件限定在当前会话的系统临时子目录，可用 `scope:"temp"` 加相对路径，或省略 scope 并使用该目录内的绝对路径。临时补丁直接返回 Diff，不进入项目撤销记录 |
 
 `builtin_command_run` 接受完整 `command`,由固定平台 shell 执行,模型不能指定 shell
 executable。cwd 必须位于当前 Project/turn grant 授权目录中;前台默认 timeout 为 60 秒,

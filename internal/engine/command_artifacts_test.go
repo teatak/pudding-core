@@ -93,6 +93,17 @@ func TestSessionArtifactCommandUsesExistingAuthority(t *testing.T) {
 			if other.Ok || !strings.Contains(other.Content, "additional_project_access_required") {
 				t.Fatalf("other session inherited artifact authority: %+v", other)
 			}
+			write := execute("session-a", "turn-temp", tool.FileWrite, map[string]any{"scope": "temp", "path": "preview.txt", "content": "session-a only"})
+			if !write.Ok || last.CommandScratchDir == "" {
+				t.Fatalf("unable to share session scratch: %+v", write)
+			}
+			tempRead := map[string]any{"scope": "project", "command": "cat '" + filepath.Join(last.CommandScratchDir, "preview.txt") + "'"}
+			if got := execute("session-a", "turn-verify", tool.CommandRun, tempRead); !got.Ok || !strings.Contains(got.Content, "session-a only") {
+				t.Fatalf("own session temp unavailable: %+v", got)
+			}
+			if got := execute("session-b", "turn-foreign", tool.CommandRun, tempRead); got.Ok || !strings.Contains(got.Content, "additional_project_access_required") {
+				t.Fatalf("other session temp promoted to project access: %+v", got)
+			}
 			outside := filepath.Join(t.TempDir(), "private.txt")
 			if err := os.WriteFile(outside, []byte("private"), 0o600); err != nil {
 				t.Fatal(err)

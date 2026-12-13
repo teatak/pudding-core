@@ -822,8 +822,8 @@ func TestCommandSharedTempPathReturnsRewriteGuidanceInsteadOfPromotingAccess(t *
 			if payload.Reason != "additional_project_access_required" {
 				t.Fatalf("unexpected reason: %s", failure.Content)
 			}
-			if !strings.Contains(payload.Detail, "$TMPDIR") || !strings.Contains(payload.Detail, TempWorkspace) {
-				t.Fatalf("expected $TMPDIR and %s rewrite guidance, got: %s", TempWorkspace, failure.Content)
+			if !strings.Contains(payload.Detail, "$TMPDIR") || !strings.Contains(payload.Detail, "scope=temp") {
+				t.Fatalf("expected $TMPDIR and scope=temp rewrite guidance, got: %s", failure.Content)
 			}
 			if tc.wantProjectDir == "" {
 				if len(payload.ProjectDirs) != 0 {

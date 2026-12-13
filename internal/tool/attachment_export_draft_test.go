@@ -31,6 +31,22 @@ func TestAttachmentExportDraftUsesCurrentCanonicalReference(t *testing.T) {
 			persistExportDraftReference(t, st, "session-a", []store.ContentPart{store.AttachmentPart(stored)})
 			runner := NewBuiltinRunner(WithHomeDir(homeDir), WithHistorySearch(st))
 			t.Cleanup(func() { _ = runner.Close() })
+			draft := Call{SessionID: "session-a", Name: FileSlice, Args: resultJSON(map[string]any{
+				"scope": "temp", "path": filepath.Join("attachments", filepath.Base(stored.AttachmentKey)),
+			})}
+			if read := runner.Call(ctx, draft); !read.Ok || decodeToolResult(t, read)["content"] != string(data) {
+				t.Fatalf("pasted attachment path unreadable: %+v", read)
+			}
+			foreign := draft
+			foreign.SessionID = "session-b"
+			if read := runner.Call(ctx, foreign); read.Ok {
+				t.Fatal("another session read the draft")
+			}
+			remove := draft
+			remove.Name = FileDelete
+			if deleted := runner.Call(ctx, remove); deleted.Ok {
+				t.Fatal("a file tool deleted the original attachment")
+			}
 			args := map[string]any{"scope": scope, "attachmentKey": stored.AttachmentKey}
 			if scope == "project" {
 				args["path"] = "pasted.txt"
@@ -71,6 +87,9 @@ func TestAttachmentExportDraftUsesCurrentCanonicalReference(t *testing.T) {
 			// when the blob and previously exported analysis copy still exist.
 			if _, err := st.RemoveAttachmentsByOrigin(ctx, "session-a", attachment.OriginTemp); err != nil {
 				t.Fatal(err)
+			}
+			if read := runner.Call(ctx, draft); read.Ok {
+				t.Fatal("removed reference still authorized draft read")
 			}
 			second := runner.Call(ctx, call)
 			if second.Ok || decodeToolResult(t, second)["reason"] != "attachment_not_found" {

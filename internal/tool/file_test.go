@@ -689,16 +689,17 @@ func TestBuiltinFileTempScopeHidesCodeScratch(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := NewBuiltinRunner(WithHomeDir(homeDir))
+	defer runner.Close()
 
 	list := runner.Call(context.Background(), Call{
-		Name: FileList,
+		SessionID: "session", Name: FileList,
 		Args: json.RawMessage(`{"scope":"temp","path":"."}`),
 	})
 	if !list.Ok || strings.Contains(list.Content, ".code") {
 		t.Fatalf("temp list exposed code scratch: %+v", list)
 	}
 	read := runner.Call(context.Background(), Call{
-		Name: FileSlice,
+		SessionID: "session", Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":".code/sess_other/secret.txt"}`),
 	})
 	if read.Ok || strings.Contains(read.Content, "private session data") {
@@ -973,7 +974,7 @@ func TestBuiltinFileProjectSharedTempHint(t *testing.T) {
 		}
 		payload := decodeToolResult(t, res)
 		hint, _ := payload["hint"].(string)
-		if payload["reason"] != "path_not_authorized" || !strings.Contains(hint, TempWorkspace) || !strings.Contains(hint, "$TMPDIR") {
+		if payload["reason"] != "path_not_authorized" || !strings.Contains(hint, "scope=\"temp\"") || !strings.Contains(hint, "$TMPDIR") {
 			t.Fatalf("%s expected /tmp rewrite hint, got %+v", tc.name, payload)
 		}
 	}
@@ -1241,15 +1242,14 @@ func TestBuiltinFileStatSearchAndSlice(t *testing.T) {
 
 func TestBuiltinFileSliceExplainsLineTooLargeToRender(t *testing.T) {
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
+	tempDir := testSessionScratch(t, runner, "session")
 	if err := os.WriteFile(filepath.Join(tempDir, "large.txt"), []byte(strings.Repeat("x", (128<<10)+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := NewBuiltinRunner(WithHomeDir(home)).Call(context.Background(), Call{
-		Name: FileSlice,
+	res := runner.Call(context.Background(), Call{
+		SessionID: "session", Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"large.txt"}`),
 	})
 	payload := decodeToolResult(t, res)
@@ -1420,16 +1420,15 @@ func TestBuiltinFileSearchContextLinesRangeAndRecovery(t *testing.T) {
 
 func TestBuiltinFileSliceAllowsUTF8RuneAcrossProbeBoundary(t *testing.T) {
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
+	tempDir := testSessionScratch(t, runner, "session")
 	content := strings.Repeat("a", 511) + "中\n"
 	if err := os.WriteFile(filepath.Join(tempDir, "boundary.md"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := NewBuiltinRunner(WithHomeDir(home)).Call(context.Background(), Call{
-		Name: FileSlice,
+	res := runner.Call(context.Background(), Call{
+		SessionID: "session", Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"boundary.md"}`),
 	})
 	if !res.Ok {
@@ -1446,19 +1445,16 @@ func TestBuiltinFileSliceTreatsTypeScriptAsTextDespiteSystemMIME(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
+	tempDir := testSessionScratch(t, runner, "session")
 	content := "export const value: string = \"pudding\"\n"
 	if err := os.WriteFile(filepath.Join(tempDir, "example.ts"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runner := NewBuiltinRunner(WithHomeDir(home))
-	defer runner.Close()
 
 	textResult := runner.Call(context.Background(), Call{
-		Name: FileSlice,
+		SessionID: "session", Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"example.ts"}`),
 	})
 	if !textResult.Ok {
@@ -1473,7 +1469,7 @@ func TestBuiltinFileSliceTreatsTypeScriptAsTextDespiteSystemMIME(t *testing.T) {
 			t.Fatal(err)
 		}
 		binaryResult := runner.Call(context.Background(), Call{
-			Name: FileSlice,
+			SessionID: "session", Name: FileSlice,
 			Args: json.RawMessage(`{"scope":"temp","path":"binary.ts"}`),
 		})
 		if binaryResult.Ok || decodeToolResult(t, binaryResult)["reason"] != "binary_file" {
@@ -1532,16 +1528,15 @@ func TestBuiltinFileSliceTreatsUTF8SVGAsText(t *testing.T) {
 
 func TestBuiltinFileSliceRejectsLargeAudio(t *testing.T) {
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
+	tempDir := testSessionScratch(t, runner, "session")
 	data := append([]byte{0, 1, 2, 3}, []byte(strings.Repeat("x", (128<<10)+1))...)
 	if err := os.WriteFile(filepath.Join(tempDir, "large.wav"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res := NewBuiltinRunner(WithHomeDir(home)).Call(context.Background(), Call{
-		Name: FileSlice,
+	res := runner.Call(context.Background(), Call{
+		SessionID: "session", Name: FileSlice,
 		Args: json.RawMessage(`{"scope":"temp","path":"large.wav"}`),
 	})
 	if res.Ok {
@@ -1555,17 +1550,15 @@ func TestBuiltinFileSliceRejectsLargeAudio(t *testing.T) {
 
 func TestBuiltinTextReadersRejectImageWithMediaHint(t *testing.T) {
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
+	tempDir := testSessionScratch(t, runner, "sess_img")
 	imagePath := filepath.Join(tempDir, "image.png")
 	imageBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0, 'I', 'E', 'N', 'D'}
 	if err := os.WriteFile(imagePath, imageBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	runner := NewBuiltinRunner(WithHomeDir(home))
 	res := runner.Call(context.Background(), Call{
 		SessionID: "sess_img",
 		Name:      FileSlice,
@@ -1622,10 +1615,11 @@ func TestBuiltinFileSearchPayloadIncludesSkippedFiles(t *testing.T) {
 		t.Fatalf("expected project skippedFiles %q, got %+v", wantProjLarge, projPayload["skippedFiles"])
 	}
 
-	writePatchTestFile(t, filepath.Join(home, "temp", "sub", "large.txt"), largeContent)
-	writePatchTestFile(t, filepath.Join(home, "temp", "sub", "ok.txt"), "needle\n")
+	tempDir := testSessionScratch(t, runner, "session")
+	writePatchTestFile(t, filepath.Join(tempDir, "sub", "large.txt"), largeContent)
+	writePatchTestFile(t, filepath.Join(tempDir, "sub", "ok.txt"), "needle\n")
 	tempRes := runner.Call(context.Background(), Call{
-		Name: FileSearch,
+		SessionID: "session", Name: FileSearch,
 		Args: resultJSON(map[string]any{"scope": "temp", "path": "sub", "query": "needle"}),
 	})
 	tempPayload := decodeToolResult(t, tempRes)

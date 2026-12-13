@@ -88,6 +88,7 @@ func CommandSessionGrantForCall(call Call) *CommandSessionGrant {
 	if err != nil {
 		return nil
 	}
+	env = withCommandTempDir(env, call.CommandScratchDir)
 	var suffix string
 	var grant *CommandSessionGrant
 	if args.Execution == CommandExecutionHost {
@@ -222,7 +223,7 @@ func sandboxSessionGrantForCall(call Call, args commandRunArgs, argv, env []stri
 	if err != nil {
 		return nil
 	}
-	risk, ok := classifyCommandCall(call.Args, call.ProjectDirs, call.CommandArtifactDir)
+	risk, ok := classifyCommandCall(call.Args, call.ProjectDirs, call.CommandArtifactDir, call.CommandScratchDir)
 	if !ok || !risk.LowRisk || risk.Class != RiskClassCommand {
 		return nil
 	}
@@ -283,6 +284,9 @@ func chromeSessionGrantForCall(call Call, args commandRunArgs, literalArgv, env 
 	resourceRoots := append([]string(nil), call.ProjectDirs...)
 	if call.CommandArtifactDir != "" {
 		resourceRoots = append(resourceRoots, call.CommandArtifactDir)
+	}
+	if call.CommandScratchDir != "" {
+		resourceRoots = append(resourceRoots, call.CommandScratchDir)
 	}
 	argv := append([]string(nil), literalArgv...)
 	for _, arg := range argv {

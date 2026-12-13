@@ -61,7 +61,7 @@ func (r *BuiltinRunner) attachmentPresent(ctx context.Context, call Call) Result
 		if call.Mode != store.ModeCode {
 			return toolJSONError(out, "capability_required", "project and temp images require Code capability")
 		}
-		resolved, resolveErr := r.resolveFilePath(call, args.Scope, args.Path, false, false, false)
+		resolved, resolveErr := r.resolveFilePath(ctx, call, args.Scope, args.Path, false, false, false)
 		if resolveErr != nil {
 			return filePathError(out, args.Scope, resolveErr)
 		}

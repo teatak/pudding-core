@@ -2,6 +2,7 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -141,24 +142,24 @@ func fileCopyFailure(out Result, err error) Result {
 	return toolJSONError(out, "copy_failed", err.Error())
 }
 
-func (r *BuiltinRunner) fileCopyApprovalDetails(call Call) (map[string]any, error) {
+func (r *BuiltinRunner) fileCopyApprovalDetails(ctx context.Context, call Call) (map[string]any, error) {
 	args, err := decodeFileCopyArgs(call.Args)
 	if err != nil {
 		return nil, err
 	}
-	plan, err := r.prepareFileCopy(call, args, true)
+	plan, err := r.prepareFileCopy(ctx, call, args, true)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"fileCopy": plan, "paths": []string{plan.From.Path, plan.To.Path}}, nil
 }
 
-func (r *BuiltinRunner) prepareFileCopy(call Call, args fileCopyArgs, allowExternal bool) (*FileCopyPlan, error) {
-	from, err := r.resolveCopyEndpoint(call, args.From, false, allowExternal)
+func (r *BuiltinRunner) prepareFileCopy(ctx context.Context, call Call, args fileCopyArgs, allowExternal bool) (*FileCopyPlan, error) {
+	from, err := r.resolveCopyEndpoint(ctx, call, args.From, false, allowExternal)
 	if err != nil {
 		return nil, &fileCopyError{reason: "from_path_not_allowed", detail: err.Error(), scope: args.From.Scope, cause: err}
 	}
-	to, err := r.resolveCopyEndpoint(call, args.To, true, allowExternal)
+	to, err := r.resolveCopyEndpoint(ctx, call, args.To, true, allowExternal)
 	if err != nil {
 		return nil, &fileCopyError{reason: "to_path_not_allowed", detail: err.Error(), scope: args.To.Scope, cause: err}
 	}
@@ -212,7 +213,7 @@ func (r *BuiltinRunner) prepareFileCopy(call Call, args fileCopyArgs, allowExter
 	}, nil
 }
 
-func (r *BuiltinRunner) resolveCopyEndpoint(call Call, endpoint fileCopyEndpoint, write, allowExternal bool) (copyEndpoint, error) {
+func (r *BuiltinRunner) resolveCopyEndpoint(ctx context.Context, call Call, endpoint fileCopyEndpoint, write, allowExternal bool) (copyEndpoint, error) {
 	if endpoint.Scope == managedScopeProject && filepath.IsAbs(endpoint.Path) {
 		// Resolve aliases and missing parents before checking any authority. The
 		// volume root here is only a canonicalization base, never a granted root.
@@ -221,11 +222,21 @@ func (r *BuiltinRunner) resolveCopyEndpoint(call Call, endpoint fileCopyEndpoint
 		if err != nil {
 			return copyEndpoint{}, err
 		}
-		// The current session's scratch is an explicitly authorized workspace,
+		// Resolve a lexical scratch path against its own root even if a
+		// symlink points at an otherwise authorized project.
+		scratchPath := canonical
+		if r.isScratchPath(endpoint.Path) {
+			scratchPath = endpoint.Path
+		}
+		if r.isScratchPath(scratchPath) {
+			resolved, err := r.resolveFilePath(ctx, call, managedScopeTemp, scratchPath, write, false, write)
+			return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: managedScopeTemp}, resolved: resolved}, err
+		}
+		// The current session's Code workspace is an explicitly authorized project,
 		// even though it lives below temp/.code. Keep project tracking and do
 		// not grant other sessions' scratch or ungranted managed paths.
 		if scratch, exists, err := home.ExistingCodeScratch(r.homeDir, call.SessionID); err == nil && exists && pathInsideRoot(canonical, scratch) {
-			resolved, err := r.resolveFilePath(call, managedScopeProject, canonical, write, false, write)
+			resolved, err := r.resolveFilePath(ctx, call, managedScopeProject, canonical, write, false, write)
 			return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: managedScopeProject}, resolved: resolved}, err
 		}
 		for _, scope := range []string{managedScopeTemp, managedScopeSkill, managedScopePlugin} {
@@ -254,10 +265,13 @@ func (r *BuiltinRunner) resolveCopyEndpoint(call Call, endpoint fileCopyEndpoint
 			if err != nil {
 				return copyEndpoint{}, err
 			}
-			resolved, err := r.resolveFilePath(call, scope, rel, write, false, write)
+			if scope == managedScopeTemp && !reservedTempPath(rel) {
+				return copyEndpoint{}, errProjectPathNotAllowed
+			}
+			resolved, err := r.resolveFilePath(ctx, call, scope, rel, write, false, write)
 			return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: scope}, resolved: resolved}, err
 		}
-		resolved, err := r.resolveFilePath(call, managedScopeProject, canonical, write, false, write)
+		resolved, err := r.resolveFilePath(ctx, call, managedScopeProject, canonical, write, false, write)
 		if err == nil {
 			return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: managedScopeProject}, resolved: resolved}, nil
 		}
@@ -269,6 +283,6 @@ func (r *BuiltinRunner) resolveCopyEndpoint(call Call, endpoint fileCopyEndpoint
 			resolved:         resolvedFilePath{target: canonical, rel: canonical},
 		}, nil
 	}
-	resolved, err := r.resolveFilePath(call, endpoint.Scope, endpoint.Path, write, false, write)
+	resolved, err := r.resolveFilePath(ctx, call, endpoint.Scope, endpoint.Path, write, false, write)
 	return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: endpoint.Scope}, resolved: resolved}, err
 }

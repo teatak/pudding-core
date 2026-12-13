@@ -270,7 +270,9 @@ func TestFileMoveRequiresExplicitOverwrite(t *testing.T) {
 			runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
 			defer runner.Close()
 			root := t.TempDir()
-			if scope != "project" {
+			if scope == "temp" {
+				root = testSessionScratch(t, runner, "session")
+			} else if scope != "project" {
 				var err error
 				root, _, err = runner.managedRoot(scope)
 				if err != nil {
@@ -281,7 +283,7 @@ func TestFileMoveRequiresExplicitOverwrite(t *testing.T) {
 				writePatchTestFile(t, filepath.Join(root, name), content)
 			}
 			args := map[string]any{"scope": scope, "from_path": "source.txt", "to_path": "target.txt"}
-			call := Call{Name: FileMove, ProjectDirs: []string{root}, Args: resultJSON(args)}
+			call := Call{SessionID: "session", Name: FileMove, ProjectDirs: []string{root}, Args: resultJSON(args)}
 			result := runner.Call(context.Background(), call)
 			if result.Ok || decodeToolResult(t, result)["reason"] != "destination_exists" {
 				t.Fatalf("conflicting move was not rejected: %+v", result)
@@ -576,9 +578,9 @@ func TestFileWriteAtomicReplacementPreservesModesAndScope(t *testing.T) {
 			root := t.TempDir()
 			runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
 			defer runner.Close()
-			call := Call{Name: FileWrite, ProjectDirs: []string{root}}
+			call := Call{SessionID: "session", Name: FileWrite, ProjectDirs: []string{root}}
 			path := "demo/script.sh"
-			resolved, err := runner.resolveFilePath(call, scope, path, true, false, true)
+			resolved, err := runner.resolveFilePath(t.Context(), call, scope, path, true, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}

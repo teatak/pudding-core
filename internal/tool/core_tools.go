@@ -34,7 +34,7 @@ var workCoreTools = map[string]bool{
 
 var codeCoreTools = map[string]bool{
 	CommandRun: true, CommandSession: true,
-	FileList: true, AttachmentExport: true, TempWorkspace: true,
+	FileList: true, AttachmentExport: true,
 	FileStat: true, FileSearch: true, FileSlice: true,
 	FileWrite: true, FilePatch: true, FileDelete: true,
 	FileMove: true, FileCopy: true,

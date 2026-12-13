@@ -96,6 +96,10 @@ func TestBuiltinAttachmentExportTempRoundTrip(t *testing.T) {
 				t.Fatalf("export changed content: %x %v", got, err)
 			}
 			invoke("turn-b", FileStat, map[string]any{"scope": "temp", "path": path})
+			presented := invoke("turn-b", AttachmentPresent, map[string]any{"scope": "temp", "path": path})
+			if len(presented.Attachments) != 1 {
+				t.Fatal("exported image could not be presented")
+			}
 			media := invoke("turn-b", MediaRead, map[string]any{"source": "file", "scope": "temp", "path": path})
 			if len(media.ContextAttachments) != 1 {
 				t.Fatalf("media could not reuse exported path: %+v", media)

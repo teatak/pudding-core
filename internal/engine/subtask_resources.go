@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -15,17 +14,6 @@ import (
 // Permission waiting happens before acquisition, so an unanswered approval cannot
 // monopolize a project or the desktop.
 func (e *Engine) acquireToolResources(ctx context.Context, call tool.Call) (func(), error) {
-	// The process registry protects scratch lifetime without giving persistent
-	// background services exclusive ownership of the project or its artifacts.
-	// Check before waiting; the runner checks again after the lock is acquired.
-	if call.Name == tool.TempWorkspace && e.RunningCommandCount(call.SessionID, tool.AllCommandProcesses) > 0 {
-		var args struct {
-			Action string `json:"action"`
-		}
-		if json.Unmarshal(call.Args, &args) == nil && args.Action == "clear" {
-			return nil, errors.New("workspace_in_use: Stop background processes before clearing the workspace")
-		}
-	}
 	var keys []string
 	if tool.UsesSessionArtifacts(call) {
 		keys = append(keys, "session-artifacts:"+call.SessionID)
@@ -37,7 +25,7 @@ func (e *Engine) acquireToolResources(ctx context.Context, call tool.Call) (func
 	}
 	_, mutation := tool.MutationTrackingForCall(call)
 	var releases []func()
-	if mutation || call.Name == tool.CommandRun || classified && risk.Class != tool.RiskClassRead && risk.Scope != "computer" {
+	if mutation || call.Name == tool.CommandRun || classified && risk.Class != tool.RiskClassRead && risk.Scope != "computer" && !call.ScratchPatch {
 		release, err := e.AcquireWorkspaceWrite(ctx, call.ProjectDirs)
 		if err != nil {
 			return nil, err

@@ -10,8 +10,9 @@ import (
 
 func TestFileCopyAcrossScopes(t *testing.T) {
 	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	defer runner.Close()
 	project, second := t.TempDir(), t.TempDir()
-	seed := runner.Call(context.Background(), Call{Name: FileWrite, Args: json.RawMessage(`{"scope":"temp","path":"page.html","content":"<h1>hello</h1>"}`)})
+	seed := runner.Call(context.Background(), Call{SessionID: "session", Name: FileWrite, Args: json.RawMessage(`{"scope":"temp","path":"page.html","content":"<h1>hello</h1>"}`)})
 	if !seed.Ok {
 		t.Fatal(seed.Content)
 	}
@@ -23,7 +24,7 @@ func TestFileCopyAcrossScopes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, _ := json.Marshal(map[string]any{"from": map[string]string{"scope": tc.fromScope, "path": tc.fromPath}, "to": map[string]string{"scope": tc.toScope, "path": tc.toPath}})
-			result := runner.Call(context.Background(), Call{Name: FileCopy, Args: raw, ProjectDirs: []string{project, second}})
+			result := runner.Call(context.Background(), Call{SessionID: "session", Name: FileCopy, Args: raw, ProjectDirs: []string{project, second}})
 			if !result.Ok {
 				t.Fatal(result.Content)
 			}
@@ -33,7 +34,7 @@ func TestFileCopyAcrossScopes(t *testing.T) {
 			}
 			for _, endpoint := range []map[string]string{{"scope": tc.fromScope, "path": tc.fromPath}, {"scope": tc.toScope, "path": tc.toPath}} {
 				readArgs, _ := json.Marshal(endpoint)
-				read := runner.Call(context.Background(), Call{Name: FileSlice, Args: readArgs, ProjectDirs: []string{project, second}})
+				read := runner.Call(context.Background(), Call{SessionID: "session", Name: FileSlice, Args: readArgs, ProjectDirs: []string{project, second}})
 				if !read.Ok || decodeToolResult(t, read)["content"] != "<h1>hello</h1>" {
 					t.Fatal(read.Content)
 				}
@@ -45,6 +46,7 @@ func TestFileCopyAcrossScopes(t *testing.T) {
 func TestFileCopyScopeBoundaries(t *testing.T) {
 	project, outside := t.TempDir(), t.TempDir()
 	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	defer runner.Close()
 	for _, root := range []string{project, outside} {
 		if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep"), 0o600); err != nil {
 			t.Fatal(err)
@@ -67,7 +69,7 @@ func TestFileCopyScopeBoundaries(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw, _ := json.Marshal(map[string]any{"from": map[string]string{"scope": tc.fromScope, "path": tc.fromPath}, "to": map[string]string{"scope": tc.toScope, "path": tc.toPath}})
-			result := runner.Call(context.Background(), Call{Name: FileCopy, Args: raw, ProjectDirs: []string{project}})
+			result := runner.Call(context.Background(), Call{SessionID: "session", Name: FileCopy, Args: raw, ProjectDirs: []string{project}})
 			if result.Ok || decodeToolResult(t, result)["reason"] != tc.reason {
 				t.Fatalf("want %s: %s", tc.reason, result.Content)
 			}

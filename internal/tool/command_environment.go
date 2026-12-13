@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -164,4 +165,24 @@ func commandEnvironment(custom map[string]string) ([]string, error) {
 		out = append(out, value.key+"="+value.value)
 	}
 	return platformCommandEnvironment(out)
+}
+
+func withCommandTempDir(env []string, dir string) []string {
+	if dir == "" {
+		return env
+	}
+	env = sandboxSetEnv(env, "TMPDIR", dir+string(filepath.Separator))
+	env = sandboxSetEnv(env, "TMP", dir)
+	return sandboxSetEnv(env, "TEMP", dir)
+}
+
+func sandboxSetEnv(env []string, key, value string) []string {
+	prefix := strings.ToUpper(key) + "="
+	for index, entry := range env {
+		if strings.HasPrefix(strings.ToUpper(entry), prefix) {
+			env[index] = key + "=" + value
+			return env
+		}
+	}
+	return append(env, key+"="+value)
 }

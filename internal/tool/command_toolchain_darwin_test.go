@@ -160,7 +160,7 @@ func TestMacOSCommandSandboxPackageManagersUsePrivateStateWithoutNPMWarnings(t *
 			}
 		}
 	}
-	if got := sandboxEnvValue(sandboxEnvironment(env, t.TempDir()), "npm_config_store_dir"); got != "" {
+	if got := sandboxEnvValue(sandboxEnvironment(env, t.TempDir(), t.TempDir()), "npm_config_store_dir"); got != "" {
 		t.Fatalf("sandbox injected a pnpm-only npm setting: %q", got)
 	}
 }

@@ -12,6 +12,15 @@ type MultiRunner struct {
 	runners []Runner
 }
 
+func (r *MultiRunner) SessionScratch(sessionID string) (string, error) {
+	for _, runner := range r.runners {
+		if provider, ok := runner.(SessionScratchProvider); ok {
+			return provider.SessionScratch(sessionID)
+		}
+	}
+	return "", nil
+}
+
 func (r *MultiRunner) CloseSession(sessionID string) {
 	for _, runner := range r.runners {
 		if cleaner, ok := runner.(SessionResourceCleaner); ok {

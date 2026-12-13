@@ -65,6 +65,7 @@ type filePatchArgs struct {
 	Files             []patchFileArg `json:"files"`
 	Diff              *string        `json:"diff,omitempty"`
 	Relocate          *bool          `json:"relocate,omitempty"`
+	scopeOmitted      bool
 }
 
 type patchFileArg struct {
@@ -231,12 +232,13 @@ func decodeFilePatchArgs(raw json.RawMessage) (filePatchArgs, *toolArgumentError
 	}
 	scope := managedScopeProject
 	if wire.Scope != nil {
-		scope = *wire.Scope
+		scope = strings.TrimSpace(*wire.Scope)
 	} else if strings.TrimSpace(wire.ItemID) != "" || strings.TrimSpace(wire.ExpectedDraftHash) != "" {
 		scope = managedScopeWidget
 	}
 	args := filePatchArgs{
 		Scope:             scope,
+		scopeOmitted:      wire.Scope == nil,
 		ItemID:            wire.ItemID,
 		ExpectedDraftHash: wire.ExpectedDraftHash,
 		Diff:              wire.Diff,
@@ -336,13 +338,13 @@ func decodeFilePatchArgs(raw json.RawMessage) (filePatchArgs, *toolArgumentError
 }
 
 func validateFilePatchArgs(args filePatchArgs) *toolArgumentError {
-	if strings.TrimSpace(args.Scope) != managedScopeProject && strings.TrimSpace(args.Scope) != managedScopeWidget {
+	if args.Scope != managedScopeProject && args.Scope != managedScopeWidget && args.Scope != managedScopeTemp {
 		return &toolArgumentError{
 			kind:     "invalid_scope",
-			detail:   "scope must be project or widget",
-			hint:     "Set scope to project or widget and retry.",
+			detail:   "scope must be project, temp or widget",
+			hint:     "Set scope to project, temp or widget and retry.",
 			field:    "scope",
-			expected: "project or widget",
+			expected: "project, temp or widget",
 		}
 	}
 	if args.Scope == managedScopeWidget && (strings.TrimSpace(args.ItemID) == "" || strings.TrimSpace(args.ExpectedDraftHash) == "" || len(args.Files) != 1) {
@@ -425,6 +427,7 @@ func preparePatch(call Call, args filePatchArgs) (*preparedPatch, error) {
 	}
 
 	patch := &preparedPatch{
+		Scope:     args.Scope,
 		SessionID: call.SessionID,
 		CallID:    call.CallID,
 		ArgsHash:  patchContentHash(bytes.TrimSpace(call.Args)),
@@ -485,6 +488,9 @@ func resolvePatchFiles(call Call, args filePatchArgs) ([]resolvedPatchFile, stri
 	var projectRoot string
 	for _, requested := range args.Files {
 		root, target, rel, err := resolveProjectEntryPath(call.ProjectDirs, requested.Path, false, true)
+		if args.Scope == managedScopeTemp && (errors.Is(err, errProjectPathNotAllowed) || reservedTempPath(rel) || validateManagedRelativePath(managedScopeTemp, rel, true) != nil) {
+			return nil, "", scratchPatchPathError()
+		}
 		if err != nil {
 			return nil, "", &patchError{reason: patchPathReason(err), detail: err.Error(), path: err}
 		}
@@ -944,6 +950,13 @@ func (r *BuiltinRunner) filePatch(call Call) Result {
 	if patch.Scope == managedScopeWidget {
 		return r.applyWidgetPatchResult(out, call, patch)
 	}
+	if patch.Scope == managedScopeTemp {
+		scratch, err := r.SessionScratch(call.SessionID)
+		if err != nil || scratch != patch.ProjectRoot {
+			return patchFailure(out, scratchPatchPathError())
+		}
+		return applyPreparedPatchResult(out, []string{scratch}, patch)
+	}
 	return applyPreparedPatchResult(out, call.ProjectDirs, patch)
 }
 
@@ -956,7 +969,10 @@ func applyPreparedPatchResult(out Result, projectDirs []string, patch *preparedP
 	payload["ok"] = true
 	payload["status"] = "applied"
 	payload["warnings"] = warnings
-	delete(payload, "diff")
+	// Scratch files have no project Turn Diff. Keep the diff on the tool card.
+	if patch.Scope != managedScopeTemp {
+		delete(payload, "diff")
+	}
 	return withResultSummary(toolJSON(out, true, payload), SummaryChangedLines, patch.Additions+patch.Deletions)
 }
 
@@ -989,7 +1005,7 @@ func (r *BuiltinRunner) ApprovalDetails(ctx context.Context, call Call) (map[str
 	case CommandRun:
 		return commandApprovalDetails(ctx, call)
 	case FileCopy:
-		return r.fileCopyApprovalDetails(call)
+		return r.fileCopyApprovalDetails(ctx, call)
 	case GitStage, GitUnstage, GitCommit:
 		return r.gitWriteApprovalDetails(ctx, call)
 	case FilePatch:
@@ -1018,7 +1034,7 @@ func (r *BuiltinRunner) ApprovalDetails(ctx context.Context, call Call) (map[str
 	if args.Scope == managedScopeWidget {
 		patch, err = r.prepareWidgetPatch(call, args)
 	} else {
-		patch, err = preparePatch(call, args)
+		patch, err = r.prepareFilePatch(call, args)
 	}
 	if err != nil {
 		return nil, err
@@ -1124,6 +1140,9 @@ func patchPayload(patch *preparedPatch) map[string]any {
 		delete(payload, "projectRoot")
 		payload["widgetID"] = patch.ItemID
 		payload["expectedDraftHash"] = patch.ExpectedDraftHash
+	} else if patch.Scope == managedScopeTemp {
+		delete(payload, "projectRoot")
+		payload["scope"] = managedScopeTemp
 	}
 	return payload
 }

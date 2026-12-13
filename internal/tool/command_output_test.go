@@ -61,11 +61,11 @@ func TestCommandOutputFilesRecoverMiddleAndSurviveScratchCleanup(t *testing.T) {
 			t.Fatalf("artifact not readable: %s", read.Content)
 		}
 	}
-	cleared := runner.Call(context.Background(), Call{Name: TempWorkspace, SessionID: call.SessionID, Args: resultJSON(map[string]any{"action": "clear"})})
-	if !cleared.Ok {
-		t.Fatal(cleared.Content)
-	}
+	scratch := testSessionScratch(t, runner, call.SessionID)
 	runner.CloseSession(call.SessionID)
+	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+		t.Fatal("session cleanup retained command scratch")
+	}
 	for _, artifact := range files {
 		if _, err := os.Stat(filepath.Join(homeDir, "temp", artifact.Path)); err != nil {
 			t.Fatal("scratch/session resource cleanup deleted persistent output", err)

@@ -37,13 +37,21 @@ func TestMacOSCommandSandboxOnlyGrantsCurrentSessionArtifacts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(otherScratch, "private.txt"), []byte("private"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	sessions := NewBuiltinRunner(WithHomeDir(homeDir))
+	defer sessions.Close()
+	sessionA := testSessionScratch(t, sessions, "session-a")
+	sessionB := testSessionScratch(t, sessions, "session-b")
+	secret := filepath.Join(sessionB, "preview.txt")
+	if err := os.WriteFile(secret, []byte("other session"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	runner := newPlatformCommandRunner(homeDir)
-	spec := commandSpec{SessionID: "session-a", Executable: "/bin/sh", Args: []string{"-c", `cat "$1"; printf analyzed > "$2"`, "sh", paths["session-a"], filepath.Join(filepath.Dir(paths["session-a"]), "analysis.txt")}, CWD: project, Env: mustCommandEnvironment(t), ProjectDirs: []string{project}}
+	spec := commandSpec{SessionID: "session-a", ScratchDir: sessionA, Executable: "/bin/sh", Args: []string{"-c", `cat "$1"; printf analyzed > "$2"`, "sh", paths["session-a"], filepath.Join(filepath.Dir(paths["session-a"]), "analysis.txt")}, CWD: project, Env: mustCommandEnvironment(t), ProjectDirs: []string{project}}
 	result := runMacOSSandboxTestCommand(t, runner, spec)
 	if result.exitCode != 0 || strings.TrimSpace(result.stdout) != "session-a" {
 		t.Fatalf("current artifacts unavailable: %+v", result)
 	}
-	for _, path := range []string{paths["session-b"], globalTemp, filepath.Join(otherScratch, "private.txt")} {
+	for _, path := range []string{paths["session-b"], globalTemp, filepath.Join(otherScratch, "private.txt"), secret} {
 		spec.Executable, spec.Args = "/bin/cat", []string{path}
 		result := runMacOSSandboxTestCommand(t, runner, spec)
 		if result.exitCode == 0 {

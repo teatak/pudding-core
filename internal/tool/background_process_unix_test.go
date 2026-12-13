@@ -84,7 +84,7 @@ func TestBackgroundProcessPTYDrainDoesNotWaitForDescendant(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	root := t.TempDir()
 	command := `trap '' HUP; /bin/sleep 30 & printf 'holder:%s\n' "$!"`
-	process, err := manager.Start("held-pty", "", "", root, []string{root}, CommandSandboxBypass, "", os.Environ(), "/bin/sh", []string{"-c", command}, command, "sh", true)
+	process, err := manager.Start(commandSpec{SessionID: "held-pty", CWD: root, ProjectDirs: []string{root}, SandboxMode: CommandSandboxBypass, Env: os.Environ(), Executable: "/bin/sh", Args: []string{"-c", command}}, "", "", command, "sh", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestBackgroundProcessCompletionCleansDescendants(t *testing.T) {
 			marker := filepath.Join(root, "survived")
 			env := append(os.Environ(), "PUDDING_TEST_GATE="+gate, "PUDDING_TEST_MARKER="+marker)
 			command := `trap '' HUP TERM; (while [ ! -e "$PUDDING_TEST_GATE" ]; do sleep 0.02; done; printf survived > "$PUDDING_TEST_MARKER"; sleep 30) ` + mode.redirects + ` & printf 'child:%s\n' "$!"`
-			process, err := manager.Start("descendant", "", "", root, []string{root}, CommandSandboxBypass, "", env, "/bin/sh", []string{"-c", command}, command, "sh", mode.tty)
+			process, err := manager.Start(commandSpec{SessionID: "descendant", CWD: root, ProjectDirs: []string{root}, SandboxMode: CommandSandboxBypass, Env: env, Executable: "/bin/sh", Args: []string{"-c", command}}, "", "", command, "sh", mode.tty)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -195,7 +195,7 @@ func TestBackgroundProcessCloseSessionHoldsQuotaUntilCompletion(t *testing.T) {
 	gate := filepath.Join(root, "exit")
 	env := append(os.Environ(), "PUDDING_TEST_GATE="+gate)
 	command := `trap '' TERM; printf ready; while [ ! -e "$PUDDING_TEST_GATE" ]; do sleep 0.02; done`
-	process, err := manager.Start("quota", "", "", root, []string{root}, CommandSandboxBypass, "", env, "/bin/sh", []string{"-c", command}, command, "sh", true)
+	process, err := manager.Start(commandSpec{SessionID: "quota", CWD: root, ProjectDirs: []string{root}, SandboxMode: CommandSandboxBypass, Env: env, Executable: "/bin/sh", Args: []string{"-c", command}}, "", "", command, "sh", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestBackgroundProcessPTYStopDrainsFinalOutput(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	root := t.TempDir()
 	command := `trap 'printf stopped; exit 0' TERM; printf ready; while :; do sleep 1; done`
-	process, err := manager.Start("stop-pty", "", "", root, []string{root}, CommandSandboxBypass, "", os.Environ(), "/bin/sh", []string{"-c", command}, command, "sh", true)
+	process, err := manager.Start(commandSpec{SessionID: "stop-pty", CWD: root, ProjectDirs: []string{root}, SandboxMode: CommandSandboxBypass, Env: os.Environ(), Executable: "/bin/sh", Args: []string{"-c", command}}, "", "", command, "sh", true)
 	if err != nil {
 		t.Fatal(err)
 	}

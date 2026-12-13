@@ -211,7 +211,11 @@ func (r *BuiltinRunner) commandStart(ctx context.Context, call Call, args comman
 	if err != nil {
 		return commandShellFailure(out, err)
 	}
-	process, err := r.processes.Start(call.SessionID, call.TurnID, call.CallID, resolvedCWD, call.ProjectDirs, call.CommandSandbox, call.CommandStateKey, env, executable, invocationArgs, args.Command, shell, args.TTY)
+	process, err := r.processes.Start(commandSpec{
+		SessionID: call.SessionID, ScratchDir: call.CommandScratchDir,
+		Executable: executable, Args: invocationArgs, CWD: resolvedCWD, Env: env,
+		ProjectDirs: call.ProjectDirs, SandboxMode: call.CommandSandbox, StateKey: call.CommandStateKey,
+	}, call.TurnID, call.CallID, args.Command, shell, args.TTY)
 	if err != nil {
 		return backgroundProcessError(out, err)
 	}
@@ -348,24 +352,15 @@ func decodeCommandSessionArgs(raw json.RawMessage) (commandSessionArgs, error) {
 	return args, nil
 }
 
-func (m *backgroundProcessManager) Start(sessionID, turnID, callID, cwd string, projectDirs []string, sandboxMode CommandSandboxMode, stateKey string, env []string, executable string, invocationArgs []string, command, shell string, tty bool) (*backgroundProcess, error) {
+func (m *backgroundProcessManager) Start(spec commandSpec, turnID, callID, command, shell string, tty bool) (*backgroundProcess, error) {
 	if tty && runtime.GOOS == "windows" {
 		return nil, errors.New("interactive command sessions are unavailable on Windows")
 	}
-	execution, err := m.commands.Prepare(commandSpec{
-		Executable:  executable,
-		Args:        invocationArgs,
-		CWD:         cwd,
-		Env:         env,
-		SessionID:   sessionID,
-		ProjectDirs: projectDirs,
-		SandboxMode: sandboxMode,
-		StateKey:    stateKey,
-	})
+	execution, err := m.commands.Prepare(spec)
 	if err != nil {
 		return nil, err
 	}
-	return m.startPrepared(sessionID, turnID, callID, cwd, command, shell, tty, execution, nil)
+	return m.startPrepared(spec.SessionID, turnID, callID, spec.CWD, command, shell, tty, execution, nil)
 }
 
 func (m *backgroundProcessManager) startPrepared(sessionID, turnID, callID, cwd, command, shell string, tty bool, execution *commandExecution, foreground *foregroundCommand) (*backgroundProcess, error) {
@@ -1294,14 +1289,5 @@ func (r *BuiltinRunner) Close() error {
 	if err := r.processes.Close(); err != nil {
 		return err
 	}
-	r.scratchMu.Lock()
-	sessions := make([]string, 0, len(r.scratchSessions))
-	for id := range r.scratchSessions {
-		sessions = append(sessions, id)
-	}
-	r.scratchMu.Unlock()
-	for _, id := range sessions {
-		r.cleanupSessionScratch(id)
-	}
-	return nil
+	return r.closeScratch()
 }

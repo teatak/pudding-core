@@ -1,13 +1,14 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 )
 
-func (r *BuiltinRunner) applyFileCopy(call Call, args fileCopyArgs, plan *FileCopyPlan) ([]string, error) {
+func (r *BuiltinRunner) applyFileCopy(ctx context.Context, call Call, args fileCopyArgs, plan *FileCopyPlan) ([]string, error) {
 	if err := prepareFileCopyDestination(plan.To.Path, args.Overwrite); err != nil {
 		return nil, err
 	}
@@ -35,7 +36,7 @@ func (r *BuiltinRunner) applyFileCopy(call Call, args fileCopyArgs, plan *FileCo
 	}
 	// Recheck both resolution and the whole trees after staging, not only
 	// after approval: a large copy must not overwrite edits made while it ran.
-	current, err := r.prepareFileCopy(call, args, call.FileCopyGrant != nil)
+	current, err := r.prepareFileCopy(ctx, call, args, call.FileCopyGrant != nil)
 	if err != nil {
 		return nil, err
 	}

@@ -372,7 +372,7 @@ func TestMacOSCommandSandboxEnvironmentIsolatesGitConfig(t *testing.T) {
 		"GIT_CONFIG_NOSYSTEM=0",
 		"TMP=/outside/tmp",
 		"TEMP=/outside/temp",
-	}, stateRoot)
+	}, stateRoot, filepath.Join(stateRoot, "tmp"))
 	if got := sandboxEnvValue(env, "GIT_CONFIG_GLOBAL"); got != "/dev/null" {
 		t.Fatalf("GIT_CONFIG_GLOBAL = %q, want /dev/null", got)
 	}
@@ -411,7 +411,7 @@ func TestMacOSCommandSandboxEnvironmentIsolatesGitConfig(t *testing.T) {
 			t.Fatalf("%s = %q, want %q", key, got, want)
 		}
 		custom := filepath.Join(stateRoot, "custom-cache")
-		if got := sandboxEnvValue(sandboxEnvironment([]string{key + "=" + custom}, stateRoot), key); got != custom {
+		if got := sandboxEnvValue(sandboxEnvironment([]string{key + "=" + custom}, stateRoot, filepath.Join(stateRoot, "tmp")), key); got != custom {
 			t.Fatalf("overrode explicit %s = %q with %q", key, custom, got)
 		}
 	}
@@ -442,7 +442,7 @@ func TestMacOSCommandSandboxEnvironmentIsolatesGitConfig(t *testing.T) {
 func TestMacOSCommandSandboxPreservesExplicitCertificateBundle(t *testing.T) {
 	stateRoot := t.TempDir()
 	projectBundle := filepath.Join(t.TempDir(), "ca.pem")
-	env := sandboxEnvironment([]string{"SSL_CERT_FILE=" + projectBundle}, stateRoot)
+	env := sandboxEnvironment([]string{"SSL_CERT_FILE=" + projectBundle}, stateRoot, filepath.Join(stateRoot, "tmp"))
 	if got := sandboxEnvValue(env, "SSL_CERT_FILE"); got != projectBundle {
 		t.Fatalf("SSL_CERT_FILE = %q, want explicit %q", got, projectBundle)
 	}

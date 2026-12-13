@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,8 @@ type Daemon struct {
 	lsp       *lsp.Manager
 	stopSSE   context.CancelFunc
 	serveErr  chan error
+
+	startupCleanup sync.WaitGroup
 }
 
 // Start 完成启动并开始 serve;返回时端口已监听、恢复已完成。
@@ -240,6 +243,15 @@ func Start(opts Options) (*Daemon, error) {
 	eng.StartAgyCleanup()
 	go apiServer.RunArchiveJanitor(sseCtx)
 	go func() { d.serveErr <- server.Serve(ln) }()
+	// Only macOS used per-project sandbox tmp directories. Wait until this
+	// daemon owns the port, and keep bulk filesystem cleanup off the ready path.
+	if runtime.GOOS == "darwin" {
+		d.startupCleanup.Go(func() {
+			if err := home.CleanupLegacyCommandTemp(dir, time.Now()); err != nil {
+				slog.Warn("daemon: legacy sandbox temp cleanup incomplete, eligible for retry before expiry", "err", err)
+			}
+		})
+	}
 
 	slog.Info("puddingd starting",
 		"channel", buildinfo.Channel(),
@@ -298,6 +310,7 @@ func (d *Daemon) ServeErr() <-chan error { return d.serveErr }
 
 // Shutdown 优雅关闭:SSE 退出 → server 关闭 → 等 turn 收尾 → 关存储。
 func (d *Daemon) Shutdown(ctx context.Context) error {
+	defer d.startupCleanup.Wait()
 	if d.voice != nil {
 		_ = d.voice.Close()
 	}

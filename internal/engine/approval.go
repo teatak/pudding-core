@@ -572,6 +572,11 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 }
 
 func (e *Engine) toolCallApprovalRequired(ctx context.Context, sessionID string, mode store.ApprovalMode, risk tool.ToolRisk, details map[string]any) (bool, error) {
+	// The requested scope alone is not a grant. Only the runner's validated
+	// batch can establish that all edits belong to this session's scratch.
+	if risk.Operation == "file_patch" && details["scope"] == "temp" {
+		return false, nil
+	}
 	if copyPlan := tool.FileCopyPlanFromDetails(details); copyPlan != nil {
 		if copyPlan.ExternalAccess {
 			return true, nil
@@ -643,6 +648,11 @@ func refineToolRisk(name string, risk tool.ToolRisk, details map[string]any) too
 		}
 	}
 	if name == tool.FilePatch {
+		if details["scope"] == "temp" {
+			risk.Scope = "temp"
+			risk.Summary = "Patch files in this session's scratch directory."
+			return risk
+		}
 		if destructive, _ := details["destructive"].(bool); destructive {
 			risk.Class = tool.RiskClassDestructive
 			risk.LowRisk = false

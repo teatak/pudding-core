@@ -13,7 +13,7 @@ import (
 func TestSandboxCorepackDefaultsPreserveExplicitConfiguration(t *testing.T) {
 	for _, explicit := range []string{"", "0", "1"} {
 		input := []string{"COREPACK_DEFAULT_TO_LATEST=" + explicit, "COREPACK_ENABLE_NETWORK=0"}
-		env := sandboxEnvironment(input, t.TempDir())
+		env := sandboxEnvironment(input, t.TempDir(), t.TempDir())
 		want := explicit
 		if want == "" {
 			want = "0"

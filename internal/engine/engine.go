@@ -2718,6 +2718,7 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 			approvalDetails["directoryScope"] = "call"
 		}
 		risk = refineToolRisk(call.Name, risk, approvalDetails)
+		call.ScratchPatch = call.Name == tool.FilePatch && approvalDetails["scope"] == "temp"
 		required, err := e.toolCallApprovalRequired(ctx, sessionID, policy.mode, risk, approvalDetails)
 		if commandAccess != nil {
 			required = true

@@ -64,6 +64,9 @@ func MutationTrackingForCall(call Call) (ProjectMutationTracking, bool) {
 	case CommandRun:
 		return commandMutationTracking(call)
 	case FilePatch:
+		if call.ScratchPatch {
+			return ProjectMutationTracking{}, false
+		}
 		args, argumentErr := decodeFilePatchArgs(call.Args)
 		if argumentErr != nil || strings.TrimSpace(args.Scope) != managedScopeProject || len(args.Files) == 0 {
 			return ProjectMutationTracking{}, false

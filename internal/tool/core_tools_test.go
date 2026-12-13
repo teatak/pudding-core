@@ -95,7 +95,7 @@ func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 		AssistantProject, AssistantTaskDispatch, AssistantTaskList, AssistantTaskSend, AssistantRename, AssistantMemory, AssistantUserName,
 		ScheduledTask, TimeGetCurrent, HistorySearch, HistoryGetMessage, SkillRead, WeatherGet, SetTurnTopic,
 		RequestCapability, SetNextPrompt, PlanUpdate, CommandRun, CommandSession, MediaRead,
-		FileList, AttachmentExport, AttachmentPresent, TempWorkspace, FileStat, FileSearch, FileSlice,
+		FileList, AttachmentExport, AttachmentPresent, FileStat, FileSearch, FileSlice,
 		FileWrite, FilePatch, FileDelete, FileMove, FileCopy,
 		GitStatus, GitDiff, GitLog, GitStage, GitUnstage, GitCommit,
 		CodeSymbols, CodeDefinition, CodeReferences, CodeDiagnostics, CodeRename,
@@ -124,6 +124,10 @@ func TestFilePatchSchemaAllowsContentLocationByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	properties := schema["properties"].(map[string]any)
+	scopes := properties["scope"].(map[string]any)["enum"]
+	if !reflect.DeepEqual(scopes, []any{"project", "temp", "widget"}) {
+		t.Fatalf("unexpected patch scopes: %v", scopes)
+	}
 	file := properties["files"].(map[string]any)["items"].(map[string]any)
 	hunk := file["properties"].(map[string]any)["hunks"].(map[string]any)["items"].(map[string]any)
 	if required, ok := hunk["required"]; ok {

@@ -6,6 +6,7 @@ import "os/exec"
 // may wrap the executable, while the caller continues to own its lifecycle.
 type commandSpec struct {
 	SessionID   string
+	ScratchDir  string
 	Executable  string
 	Args        []string
 	CWD         string
@@ -46,7 +47,7 @@ func (directCommandRunner) Prepare(spec commandSpec) (*commandExecution, error) 
 	}
 	cmd := exec.Command(executable, spec.Args...)
 	cmd.Dir = spec.CWD
-	cmd.Env = append([]string(nil), spec.Env...)
+	cmd.Env = withCommandTempDir(append([]string(nil), spec.Env...), spec.ScratchDir)
 	configureCommandProcess(cmd)
 	return &commandExecution{Cmd: cmd}, nil
 }

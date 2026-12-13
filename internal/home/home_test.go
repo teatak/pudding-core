@@ -3,8 +3,114 @@ package home
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestCleanupLegacyCommandTempScope(t *testing.T) {
+	dir := t.TempDir()
+	if err := Prepare(dir); err != nil {
+		t.Fatal(err)
+	}
+	sandbox := filepath.Join(dir, "runtime", "command-sandbox")
+	state := filepath.Join(sandbox, strings.Repeat("a", 64))
+	short := filepath.Join(sandbox, "0123456789abcdef")
+	for _, root := range []string{state, short} {
+		writeLayoutFile(t, filepath.Join(root, "tmp", "nested", "old"), "discard")
+	}
+	keep := []string{
+		filepath.Join(state, "cache", "go-build", "tmp", "cached"),
+		filepath.Join(state, "node", "package"),
+		filepath.Join(state, "python", "package"),
+		filepath.Join(state, "config", "npm-user.conf"),
+		filepath.Join(sandbox, "unknown", "tmp", "file"),
+		filepath.Join(sandbox, strings.Repeat("b", 64), "tmp"),
+		filepath.Join(dir, "temp", "session-artifacts", "session", "output"),
+	}
+	for _, path := range keep {
+		writeLayoutFile(t, path, "keep")
+	}
+	if err := CleanupLegacyCommandTemp(dir, time.Date(2027, 2, 12, 15, 59, 59, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{state, short} {
+		if _, err := os.Lstat(filepath.Join(root, "tmp")); !os.IsNotExist(err) {
+			t.Fatalf("legacy tmp retained under %s: %v", root, err)
+		}
+	}
+	for _, path := range keep {
+		if readLayoutFile(t, path) != "keep" {
+			t.Fatalf("changed %s", path)
+		}
+	}
+}
+
+func TestCleanupLegacyCommandTempExpired(t *testing.T) {
+	dir := t.TempDir()
+	if err := Prepare(dir); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "runtime", "command-sandbox", strings.Repeat("a", 64), "tmp", "keep")
+	writeLayoutFile(t, file, "keep")
+	// Midnight in Singapore is 16:00 UTC on the previous day.
+	cutoff := time.Date(2027, 2, 12, 16, 0, 0, 0, time.UTC)
+	for _, now := range []time.Time{cutoff, cutoff.Add(24 * time.Hour)} {
+		if err := CleanupLegacyCommandTemp(dir, now); err != nil {
+			t.Fatal(err)
+		}
+		if readLayoutFile(t, file) != "keep" {
+			t.Fatalf("expired cleanup changed files at %s", now)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "data", ".command-sandbox-tmp-cleaned")); !os.IsNotExist(err) {
+			t.Fatalf("expired cleanup recorded completion: %v", err)
+		}
+	}
+}
+
+func TestCleanupLegacyCommandTempAvoidsSymlinksAndRetries(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := Prepare(dir); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	keep := filepath.Join(outside, id, "tmp", "keep")
+	writeLayoutFile(t, keep, "keep")
+	sandbox := filepath.Join(dir, "runtime", "command-sandbox")
+	if err := os.MkdirAll(filepath.Dir(sandbox), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, sandbox); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := CleanupLegacyCommandTemp(dir, now); err == nil {
+		t.Fatal("accepted symlinked sandbox root")
+	}
+	if err := os.Remove(sandbox); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(sandbox, id, "tmp")
+	writeLayoutFile(t, filepath.Join(tmp, "file"), "discard")
+	link := filepath.Join(sandbox, strings.Repeat("b", 64), "tmp")
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, filepath.Join(tmp, "nested"), filepath.Join(sandbox, strings.Repeat("c", 64))} {
+		if err := os.Symlink(filepath.Join(outside, id), path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CleanupLegacyCommandTemp(dir, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("retry missed legacy tmp: %v", err)
+	}
+	if _, err := os.Readlink(link); err != nil || readLayoutFile(t, keep) != "keep" {
+		t.Fatalf("cleanup affected symlink or its target: %v", err)
+	}
+}
 
 func TestCodeScratchLifecycle(t *testing.T) {
 	homeDir := t.TempDir()

@@ -64,23 +64,31 @@ func (r *macOSCommandRunner) Prepare(spec commandSpec) (*commandExecution, error
 		return nil, err
 	}
 
-	readRoots := append([]string(nil), projectRoots...)
-	readRoots = append(readRoots, stateRoot)
+	writeRoots := append([]string(nil), projectRoots...)
+	writeRoots = append(writeRoots, stateRoot)
+	tmpDir := spec.ScratchDir
+	if tmpDir != "" {
+		writeRoots = append(writeRoots, tmpDir)
+	} else {
+		// Commands without a session have no shared file-tool workspace.
+		tmpDir = filepath.Join(stateRoot, "tmp")
+		if err := ensureSandboxStateDir(tmpDir); err != nil {
+			return nil, fmt.Errorf("prepare sandbox temp directory: %w", err)
+		}
+	}
 	artifactRoot, hasArtifacts, err := home.ExistingSessionArtifacts(r.homeDir, spec.SessionID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve session artifacts: %w", err)
 	}
 	if hasArtifacts {
-		readRoots = append(readRoots, artifactRoot)
+		writeRoots = append(writeRoots, artifactRoot)
 	}
+	writeRoots = sandboxUniquePaths(writeRoots)
+	readRoots := append([]string(nil), writeRoots...)
 	readRoots = append(readRoots, sandboxStaticReadRoots()...)
 	readRoots = append(readRoots, sandboxKnownReadRoots()...)
 	readRoots = append(readRoots, toolchainRoot)
 	readRoots = sandboxUniquePaths(readRoots)
-	writeRoots := sandboxUniquePaths(append(projectRoots, stateRoot))
-	if hasArtifacts {
-		writeRoots = sandboxUniquePaths(append(writeRoots, artifactRoot))
-	}
 	inheritedEnv, err := commandEnvironment(nil)
 	if err != nil {
 		return nil, err
@@ -96,7 +104,7 @@ func (r *macOSCommandRunner) Prepare(spec commandSpec) (*commandExecution, error
 
 	cmd := exec.Command(macOSCommandSandboxExecutable, args...)
 	cmd.Dir = spec.CWD
-	cmd.Env = sandboxEnvironment(spec.Env, stateRoot)
+	cmd.Env = sandboxEnvironment(spec.Env, stateRoot, tmpDir)
 	hostHome, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -155,7 +163,6 @@ func (r *macOSCommandRunner) prepareStateRoot(stateKey string, projectRoots []st
 		filepath.Join(stateRoot, "node", "pnpm-home"),
 		filepath.Join(stateRoot, "node", "yarn-global"),
 		filepath.Join(stateRoot, "python"),
-		filepath.Join(stateRoot, "tmp"),
 	} {
 		if err := ensureSandboxStateDir(dir); err != nil {
 			return "", fmt.Errorf("prepare command sandbox state: %w", err)
@@ -373,17 +380,13 @@ func sandboxAncestorPaths(paths []string) []string {
 	return sandboxUniquePaths(ancestors)
 }
 
-func sandboxEnvironment(env []string, stateRoot string) []string {
-	out := append([]string(nil), env...)
-	tmpDir := filepath.Join(stateRoot, "tmp")
+func sandboxEnvironment(env []string, stateRoot, tmpDir string) []string {
+	out := withCommandTempDir(append([]string(nil), env...), tmpDir)
 	cacheDir := filepath.Join(stateRoot, "cache")
 	goPath := filepath.Join(stateRoot, "go")
 	nodeDir := filepath.Join(stateRoot, "node")
 	npmPrefix := filepath.Join(nodeDir, "npm-prefix")
 	pnpmHome := filepath.Join(nodeDir, "pnpm-home")
-	out = sandboxSetEnv(out, "TMPDIR", tmpDir+string(filepath.Separator))
-	out = sandboxSetEnv(out, "TMP", tmpDir)
-	out = sandboxSetEnv(out, "TEMP", tmpDir)
 	out = sandboxSetEnv(out, "XDG_CACHE_HOME", cacheDir)
 	moduleCache := filepath.Join(cacheDir, "clang", "ModuleCache")
 	out = sandboxSetEnvDefault(out, "CLANG_MODULE_CACHE_PATH", moduleCache)
@@ -449,17 +452,6 @@ func sandboxSetEnvDefault(env []string, key, value string) []string {
 		return env
 	}
 	return sandboxSetEnv(env, key, value)
-}
-
-func sandboxSetEnv(env []string, key, value string) []string {
-	prefix := strings.ToUpper(key) + "="
-	for index, entry := range env {
-		if strings.HasPrefix(strings.ToUpper(entry), prefix) {
-			env[index] = key + "=" + value
-			return env
-		}
-	}
-	return append(env, key+"="+value)
 }
 
 func sandboxEnvValue(env []string, key string) string {

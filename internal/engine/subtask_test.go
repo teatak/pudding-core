@@ -504,24 +504,17 @@ func TestCollaborationBackgroundProcessAllowsProjectWork(t *testing.T) {
 	if err := json.Unmarshal([]byte(result.Content), &checked); err != nil || !result.Ok || checked.ExitCode == nil || *checked.ExitCode != 0 || strings.TrimSpace(checked.Stdout) != "checked" {
 		t.Fatalf("command did not complete while background process is running: %s (%v)", result.Content, err)
 	}
-	workspace := call
-	workspace.Name, workspace.CallID = tool.TempWorkspace, "background_workspace"
-	workspace.Args = json.RawMessage(`{"action":"open"}`)
-	opened := collaborationResourceCall(t, eng, workspace)
-	var scratch struct {
-		Path         string `json:"path"`
-		AbsolutePath string `json:"absolutePath"`
+	scratch, err := runner.SessionScratch(call.SessionID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(opened.Content), &scratch); err != nil || !opened.Ok || scratch.AbsolutePath == "" {
-		t.Fatalf("open workspace while background process is running: %s (%v)", opened.Content, err)
-	}
-	previewPath := filepath.Join(scratch.AbsolutePath, "preview.txt")
+	previewPath := filepath.Join(scratch, "preview.txt")
 	if err := os.WriteFile(previewPath, []byte("preview ready"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	read := call
 	read.Name, read.CallID = tool.FileSlice, "background_preview"
-	read.Args, _ = json.Marshal(map[string]any{"scope": "temp", "path": filepath.Join(scratch.Path, "preview.txt")})
+	read.Args, _ = json.Marshal(map[string]any{"scope": "temp", "path": "preview.txt"})
 	if result := collaborationResourceCall(t, eng, read); !result.Ok || !strings.Contains(result.Content, "preview ready") {
 		t.Fatalf("read preview while background process is running: %s", result.Content)
 	}
@@ -529,8 +522,10 @@ func TestCollaborationBackgroundProcessAllowsProjectWork(t *testing.T) {
 	if len(processes) != 1 || processes[0].ProcessID != process.ProcessID || !processes[0].Running {
 		t.Fatalf("follow-up work stopped the background process: %+v", processes)
 	}
-	workspace.Args = json.RawMessage(`{"action":"clear"}`)
-	if result := collaborationResourceCall(t, eng, workspace); result.Ok || !strings.Contains(result.Content, "workspace_in_use") {
+	workspace := call
+	workspace.Name, workspace.CallID = tool.FileDelete, "background_workspace"
+	workspace.Args = json.RawMessage(`{"scope":"temp","path":".","recursive":true}`)
+	if result := collaborationResourceCall(t, eng, workspace); result.Ok {
 		t.Fatalf("cleanup must reject the active background process: %s", result.Content)
 	}
 	if content, err := os.ReadFile(previewPath); err != nil || string(content) != "preview ready" {
@@ -542,9 +537,7 @@ func TestCollaborationBackgroundProcessAllowsProjectWork(t *testing.T) {
 	if result := collaborationResourceCall(t, eng, stop); !result.Ok {
 		t.Fatalf("stop background process: %s", result.Content)
 	}
-	if result := collaborationResourceCall(t, eng, workspace); !result.Ok {
-		t.Fatalf("cleanup after background process stopped: %s", result.Content)
-	}
+	runner.CloseSession(call.SessionID)
 	if _, err := os.Stat(previewPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("scratch file survived cleanup: %v", err)
 	}

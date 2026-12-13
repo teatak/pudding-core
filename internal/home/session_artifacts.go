@@ -36,7 +36,7 @@ func RemoveMCPScreenshots(dir, sessionID string) error {
 }
 
 // OpenSessionArtifacts opens the current session's persistent analysis area.
-// It remains under the global temp scope and is not a project workspace.
+// It stays in Pudding home when the session's system temp directory is removed.
 func OpenSessionArtifacts(dir, sessionID string) (*os.Root, string, error) {
 	return sessionArtifactsRoot(dir, sessionID, true)
 }
@@ -161,15 +161,42 @@ func openArtifactDirectory(parent *os.Root, name string, create bool) (*os.Root,
 	return root, nil
 }
 
-// Scratch is disposable; exported attachments in sibling directories survive.
-func OpenSessionScratch(dir, sessionID string) (*os.Root, string, error) {
-	artifacts, path, err := OpenSessionArtifacts(dir, sessionID)
+// NewScratchRoot isolates concurrent daemons and separate Pudding profiles.
+// Only the session child, never this parent, is granted to commands.
+func NewScratchRoot() (string, error) {
+	base, err := filepath.Abs(os.TempDir())
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
-	defer artifacts.Close()
-	root, err := openArtifactDirectory(artifacts, "scratch", true)
-	return root, filepath.Join(path, "scratch"), err
+	base, err = filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(base, "pudding-")
+}
+
+func PrepareSessionScratch(base, sessionID string) (string, error) {
+	parent, err := OpenExistingArtifactRoot(filepath.Dir(base), filepath.Base(base))
+	if err != nil {
+		return "", err
+	}
+	defer parent.Close()
+	name := safePathComponent(sessionID)
+	root, err := openArtifactDirectory(parent, name, true)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return filepath.Join(base, name), nil
+}
+
+func RemoveSessionScratch(base, sessionID string) error {
+	parent, err := OpenExistingArtifactRoot(filepath.Dir(base), filepath.Base(base))
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	return parent.RemoveAll(safePathComponent(sessionID))
 }
 
 // Command outputs survive scratch cleanup and are removed with the session.
@@ -181,16 +208,4 @@ func OpenSessionCommandOutputs(dir, sessionID string) (*os.Root, string, error) 
 	defer artifacts.Close()
 	root, err := openArtifactDirectory(artifacts, "command-output", true)
 	return root, filepath.Join(path, "command-output"), err
-}
-
-func RemoveSessionScratch(dir, sessionID string) error {
-	root, _, err := sessionArtifactsRoot(dir, sessionID, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return root.RemoveAll("scratch")
 }

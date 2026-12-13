@@ -136,7 +136,7 @@ func (r *BuiltinRunner) attachmentExport(ctx context.Context, call Call) Result 
 		payload["path"] = filepath.Join("session-artifacts", filepath.Base(artifactPath), relativePath)
 		payload["absolutePath"] = filepath.Join(artifactPath, relativePath)
 	} else {
-		destination, err := r.resolveFilePath(call, managedScopeProject, destinationPath, true, false, true)
+		destination, err := r.resolveFilePath(ctx, call, managedScopeProject, destinationPath, true, false, true)
 		if err != nil {
 			return filePathError(out, managedScopeProject, err)
 		}
@@ -205,14 +205,15 @@ type attachmentExportMessageSource interface {
 	ListMessages(context.Context, string, int) ([]*store.Message, error)
 }
 
+const draftAttachmentPrefix = "sessions/" + attachment.DraftSessionID + "/blobs/"
+
 func (r *BuiltinRunner) attachmentExportSource(ctx context.Context, sessionID, key string) (string, bool, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	service := attachment.NewService(r.homeDir)
-	const draftPrefix = "sessions/" + attachment.DraftSessionID + "/blobs/"
-	if !strings.HasPrefix(key, draftPrefix) && sessionID != attachment.DraftSessionID {
+	if !strings.HasPrefix(key, draftAttachmentPrefix) && sessionID != attachment.DraftSessionID {
 		return service.Path(sessionID, key)
 	}
-	name, draft := strings.CutPrefix(key, draftPrefix)
+	name, draft := strings.CutPrefix(key, draftAttachmentPrefix)
 	if !draft || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		return "", false, nil
 	}

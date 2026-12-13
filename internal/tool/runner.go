@@ -30,10 +30,12 @@ type Call struct {
 	ReadOnlyRoots      []ReadOnlyRoot // Engine-owned read-only roots for file read tools; never tool input.
 	CommandSandbox     CommandSandboxMode
 	CommandArtifactDir string // Engine-resolved current-session artifacts; never tool input.
+	CommandScratchDir  string // Runner-owned session temp root, shared with file tools.
 	CommandDiagnostics bool   // Engine-owned developer opt-in; never tool input or authorization.
 	CommandStateKey    string
 	CommandGrant       *CommandSessionGrant // Engine-owned prepared invocation, never tool input.
 	FileCopyGrant      *FileCopyPlan        // Engine-approved exact endpoints; never tool input.
+	ScratchPatch       bool                 // Set by the engine only after the entire batch resolves inside this session's scratch.
 }
 
 type CommandSandboxMode string

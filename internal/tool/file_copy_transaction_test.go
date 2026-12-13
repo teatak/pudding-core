@@ -71,7 +71,7 @@ func TestFileCopyStagedOverwriteRechecksDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exercise the commit-time recheck independently of the pre-copy check.
-	if _, err := runner.applyFileCopy(call, args, call.FileCopyGrant); err == nil {
+	if _, err := runner.applyFileCopy(t.Context(), call, args, call.FileCopyGrant); err == nil {
 		t.Fatal("staged copy replaced edited destination")
 	}
 	data, err := os.ReadFile(filepath.Join(target, "nested", "file"))

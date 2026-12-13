@@ -96,7 +96,7 @@ func TestCrossScopeCopyApprovalAndUndo(t *testing.T) {
 			}
 			runner := tool.NewBuiltinRunner(tool.WithHomeDir(t.TempDir()))
 			t.Cleanup(func() { _ = runner.Close() })
-			seed := runner.Call(ctx, tool.Call{Name: tool.FileWrite, Args: json.RawMessage(`{"scope":"temp","path":"page.html","content":"hello"}`)})
+			seed := runner.Call(ctx, tool.Call{SessionID: "session", Name: tool.FileWrite, Args: json.RawMessage(`{"scope":"temp","path":"page.html","content":"hello"}`)})
 			if !seed.Ok {
 				t.Fatal(seed.Content)
 			}
@@ -170,7 +170,7 @@ func TestCrossScopeCopyApprovalAndUndo(t *testing.T) {
 			if err != nil || string(data) != "hello" {
 				t.Fatal("redo failed")
 			}
-			read := runner.Call(ctx, tool.Call{Name: tool.FileSlice, Args: json.RawMessage(`{"scope":"temp","path":"page.html"}`)})
+			read := runner.Call(ctx, tool.Call{SessionID: "session", Name: tool.FileSlice, Args: json.RawMessage(`{"scope":"temp","path":"page.html"}`)})
 			if !read.Ok {
 				t.Fatal("source changed during undo/redo")
 			}

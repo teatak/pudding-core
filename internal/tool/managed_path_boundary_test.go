@@ -66,7 +66,7 @@ func TestManagedPathsRejectReservedSymlinkTargets(t *testing.T) {
 				if actual, err := os.ReadFile(privateFile); err != nil || string(actual) != string(data) {
 					t.Errorf("reserved target changed: %q %v", actual, err)
 				}
-				if _, err := os.Stat(filepath.Join(home.TempPath(homeDir), "copied.txt")); !os.IsNotExist(err) {
+				if _, err := os.Stat(filepath.Join(testSessionScratch(t, runner, "current-session"), "copied.txt")); !os.IsNotExist(err) {
 					t.Errorf("copy created a destination: %v", err)
 				}
 			})
@@ -82,18 +82,19 @@ func TestManagedPathsRejectNewFilesThroughReservedParent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink(scratch, filepath.Join(home.TempPath(homeDir), "link")); err != nil {
+			runner := NewBuiltinRunner(WithHomeDir(homeDir))
+			defer runner.Close()
+			temp := testSessionScratch(t, runner, "current-session")
+			if err := os.Symlink(scratch, filepath.Join(temp, "link")); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(home.TempPath(homeDir), "source.txt"), []byte("source"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(temp, "source.txt"), []byte("source"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			var args any = map[string]any{"scope": "temp", "path": "link/new/created.txt", "content": "must not write"}
 			if name == FileCopy {
 				args = map[string]any{"from": map[string]string{"scope": "temp", "path": "source.txt"}, "to": map[string]string{"scope": "temp", "path": "link/new/created.txt"}}
 			}
-			runner := NewBuiltinRunner(WithHomeDir(homeDir))
-			t.Cleanup(func() { _ = runner.Close() })
 			raw, _ := json.Marshal(args)
 			result := runner.Call(context.Background(), Call{SessionID: "current-session", Name: name, Mode: store.ModeCode, Args: raw})
 			if result.Ok {
@@ -112,7 +113,9 @@ func TestManagedPathsCanonicalAliasRemainsReusable(t *testing.T) {
 	if err := os.Symlink(actualHome, homeAlias); err != nil {
 		t.Fatal(err)
 	}
-	temp := home.TempPath(actualHome)
+	runner := NewBuiltinRunner(WithHomeDir(homeAlias))
+	defer runner.Close()
+	temp := testSessionScratch(t, runner, "session")
 	if err := os.MkdirAll(filepath.Join(temp, "visible"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -122,11 +125,9 @@ func TestManagedPathsCanonicalAliasRemainsReusable(t *testing.T) {
 	if err := os.Symlink(filepath.Join(temp, "visible", "data.txt"), filepath.Join(temp, "link")); err != nil {
 		t.Fatal(err)
 	}
-	runner := NewBuiltinRunner(WithHomeDir(homeAlias))
-	t.Cleanup(func() { _ = runner.Close() })
 	read := func(path string) Result {
 		raw, _ := json.Marshal(map[string]string{"scope": "temp", "path": path})
-		return runner.Call(context.Background(), Call{Name: FileSlice, Args: raw})
+		return runner.Call(context.Background(), Call{SessionID: "session", Name: FileSlice, Args: raw})
 	}
 	first := read("link")
 	if !first.Ok {

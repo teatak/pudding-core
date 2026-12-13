@@ -216,7 +216,7 @@ func TestBackgroundProcessRejectedStartClosesPipes(t *testing.T) {
 			case "global_limit":
 				manager.runningTotal = backgroundProcessGlobalLimit
 			}
-			_, err := manager.Start("session", "", "", t.TempDir(), nil, CommandSandboxBypass, "", nil, "unused", nil, "unused", "", false)
+			_, err := manager.Start(commandSpec{SessionID: "session", CWD: t.TempDir(), SandboxMode: CommandSandboxBypass, Executable: "unused"}, "", "", "unused", "", false)
 			if err == nil {
 				t.Fatal("rejected command started")
 			}

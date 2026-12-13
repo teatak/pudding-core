@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"os"
@@ -30,7 +31,7 @@ type mediaReadArgs struct {
 	Purpose       string `json:"purpose"`
 }
 
-func (r *BuiltinRunner) mediaRead(call Call) Result {
+func (r *BuiltinRunner) mediaRead(ctx context.Context, call Call) Result {
 	out := Result{CallID: call.CallID, Name: call.Name}
 	sessionID := strings.TrimSpace(call.SessionID)
 	if sessionID == "" {
@@ -53,7 +54,7 @@ func (r *BuiltinRunner) mediaRead(call Call) Result {
 		if strings.TrimSpace(args.AttachmentKey) != "" || strings.TrimSpace(args.URL) != "" {
 			return toolJSONError(out, "invalid_arguments", "source=file does not accept attachmentKey or url")
 		}
-		return r.mediaReadFile(out, call, args)
+		return r.mediaReadFile(ctx, out, call, args)
 	default:
 		return toolJSONError(out, "invalid_source", "source must be attachment or file")
 	}
@@ -131,14 +132,14 @@ func (r *BuiltinRunner) mediaReadAttachment(out Result, sessionID string, args m
 	return routedMediaResult(out, item, mediaType, args.Purpose, map[string]any{"source": mediaSourceAttachment})
 }
 
-func (r *BuiltinRunner) mediaReadFile(out Result, call Call, args mediaReadArgs) Result {
+func (r *BuiltinRunner) mediaReadFile(ctx context.Context, out Result, call Call, args mediaReadArgs) Result {
 	if store.NormalizeAgentMode(call.Mode) != store.ModeCode {
 		return toolJSONError(out, "capability_required", "source=file requires Code capability")
 	}
 	if strings.TrimSpace(args.Scope) == "" || strings.TrimSpace(args.Path) == "" {
 		return toolJSONError(out, "file_required", "scope and path are required for source=file")
 	}
-	resolved, err := r.resolveFilePath(call, args.Scope, args.Path, false, false, false)
+	resolved, err := r.resolveFilePath(ctx, call, args.Scope, args.Path, false, false, false)
 	if err != nil {
 		return filePathError(out, args.Scope, err)
 	}

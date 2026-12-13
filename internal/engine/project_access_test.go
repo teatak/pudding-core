@@ -547,7 +547,7 @@ func TestCommandSharedTempPathDoesNotPromptForDirectoryApproval(t *testing.T) {
 	if result.Ok || len(calls.calls) != 0 {
 		t.Fatalf("command referencing /tmp should fail at boundary without execution: %+v calls=%d", result, len(calls.calls))
 	}
-	if !strings.Contains(result.Content, "additional_project_access_required") || !strings.Contains(result.Content, "$TMPDIR") || !strings.Contains(result.Content, tool.TempWorkspace) {
+	if !strings.Contains(result.Content, "additional_project_access_required") || !strings.Contains(result.Content, "$TMPDIR") || !strings.Contains(result.Content, "scope=temp") {
 		t.Fatalf("expected structured /tmp rewrite guidance, got %s", result.Content)
 	}
 }

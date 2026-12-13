@@ -4,7 +4,6 @@ package tool
 
 import (
 	"encoding/json"
-	"github.com/teatak/pudding-core/internal/home"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,22 +63,21 @@ func TestChromeScreenshotTemplateSessionGrant(t *testing.T) {
 			t.Fatalf("unsupported template received grant: %s", command)
 		}
 	}
-	scratchRoot, scratch, err := home.OpenSessionScratch(t.TempDir(), "session")
-	if err != nil {
-		t.Fatal(err)
-	}
-	scratchRoot.Close()
+	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
+	defer runner.Close()
+	scratch := testSessionScratch(t, runner, "session")
 	scratchCommand := strings.Replace(base, filepath.Join(root, "one.png"), filepath.Join(scratch, "preview.png"), 1)
 	if CommandSessionGrantForCall(makeCall(scratchCommand)) != nil {
 		t.Fatal("unowned scratch received a grant")
 	}
 	owned := makeCall(scratchCommand)
-	owned.CommandArtifactDir = filepath.Dir(scratch)
-	if CommandSessionGrantForCall(owned) == nil {
-		t.Fatal("session-owned scratch screenshot cannot reuse approval")
+	owned.CommandScratchDir = scratch
+	ownedGrant := CommandSessionGrantForCall(owned)
+	if ownedGrant == nil || ownedGrant.ProfilePath != filepath.Join(scratch, "chrome-pelican") {
+		t.Fatalf("unexpected session scratch grant for %q: %+v", scratch, ownedGrant)
 	}
 	foreign := makeCall(strings.Replace(scratchCommand, filepath.Join(scratch, "preview.png"), filepath.Join(t.TempDir(), "preview.png"), 1))
-	foreign.CommandArtifactDir = owned.CommandArtifactDir
+	foreign.CommandScratchDir = owned.CommandScratchDir
 	if CommandSessionGrantForCall(foreign) != nil {
 		t.Fatal("foreign output received a grant")
 	}

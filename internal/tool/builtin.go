@@ -188,7 +188,7 @@ type BuiltinRunner struct {
 	gitApprovalMu            sync.Mutex
 	gitApprovals             map[string]gitCommitApprovalSnapshot
 	scratchMu                sync.Mutex
-	scratchSessions          map[string]bool
+	scratchRoot              string // Private OS temp parent of this runner's session directories.
 	commands                 commandRunner
 	processes                *backgroundProcessManager
 }
@@ -206,7 +206,6 @@ func NewBuiltinRunner(opts ...BuiltinOption) *BuiltinRunner {
 		graphqlSchemas:  map[string]*graphqlSchemaCache{},
 		preparedPatches: map[string]*preparedPatch{},
 		gitApprovals:    map[string]gitCommitApprovalSnapshot{},
-		scratchSessions: make(map[string]bool),
 		commands:        commands,
 		processes:       newBackgroundProcessManager(backgroundProcessRetentionTTL, commands),
 	}
@@ -474,7 +473,6 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"source":{"type":"string","enum":["attachment","file"],"description":"File requires Code mode."},"attachmentKey":{"type":"string","description":"Exact session attachment key. Prefer over url."},"purpose":{"type":"string","enum":["reference","observation"],"description":"Images default to reference for comparison. Observation joins the recent screenshot budget. Both follow compaction."},"url":{"type":"string","description":"For source=attachment, a session attachment URL fallback."},"scope":{"type":"string","enum":["plugin","skill","temp","project"],"description":"For file input."},"path":{"type":"string","description":"Managed relative or authorized project path; absolute with multiple roots."}},"required":["source"],"additionalProperties":false}`),
 			Capability:  store.ModeChat,
 		},
-		tempWorkspaceDefinition(),
 		attachmentPresentDefinition(store.ModeCode, false),
 		{
 			Name:        AttachmentExport,
@@ -578,8 +576,8 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 		},
 		{
 			Name:        FilePatch,
-			Description: fmt.Sprintf("Patch UTF-8 project files (default) or one widget draft. For one file use %s or path + hunks. Atomic files[] supports create/edit/replace/delete (default edit). Group edits by path as in %s. Repeated edits merge and must not overlap. Copy complete original lines, including the last line, from builtin_file_slice.numberedContent. For project replace use include_hash=true when reading. Inspect recovery.mismatch, candidates or nearCandidates on failure, or read a fresh numbered slice. Allow up to %d KiB/file, %d MiB combined, %d KiB review diff.", filePatchEditExample, filePatchBatchExample, patchMaxFileBytes/1024, patchMaxTotalBytes/(1024*1024), patchMaxDiffBytes/1024),
-			InputSchema: json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"path":{"type":"string","description":"Shortcut target file path (absolute with multiple roots)."},"old_text":{"type":"string","description":"Shortcut exact lines to replace; empty inserts at start_line."},"new_text":{"type":"string","description":"Shortcut replacement text; empty deletes."},"start_line":{"type":"integer","minimum":1,"description":"Shortcut optional 1-based line."},"hunks":{"type":"array","minItems":1,"maxItems":64,"items":%s,"description":"Shortcut multi-hunk edits for path."},"scope":{"type":"string","enum":["project","widget"],"description":"Defaults to project (or widget with widget_id)."},"widget_id":{"type":"string","description":"Opened draft ID for widget scope."},"expectedDraftHash":{"type":"string","description":"Latest draftHash for widget scope."},"files":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"path":{"type":"string","description":"Project or widget file path."},"action":{"type":"string","enum":["create","replace","edit","delete"],"description":"Defaults to edit with hunks or old_text/new_text."},"content":{"type":"string","description":"Full text for create/replace."},"old_text":{"type":"string","description":"Single-hunk shortcut: exact lines to replace; empty inserts at start_line."},"new_text":{"type":"string","description":"Single-hunk shortcut: replacement text; empty deletes."},"start_line":{"type":"integer","minimum":1,"description":"Optional 1-based line for old_text/new_text."},"relocate":{"type":"boolean","default":true,"description":"Relocate unique exact text for old_text/new_text."},"hunks":{"type":"array","minItems":1,"maxItems":64,"items":%s,"description":"Non-overlapping hunks for edit."},"expected_hash":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"contentHash from builtin_file_slice (include_hash=true) for project replace only."}},"required":["path"],"additionalProperties":false},"description":"Atomic multi-file changes inside one root."},"diff":{"type":"string","minLength":1,"maxLength":2097152,"description":"Unified diff compatibility input (mutually exclusive with files/path)."},"relocate":{"type":"boolean","default":true,"description":"Relocate unique exact text (for diff or old_text shortcut)."}},"additionalProperties":false}`, filePatchHunkSchema, filePatchHunkSchema)),
+			Description: fmt.Sprintf("Patch UTF-8 project files (default), this session's temporary files, or one widget draft. Use scope=temp with a path relative to the session's $TMPDIR, or omit scope for an absolute path inside it. For one file use %s or path + hunks. Atomic files[] supports create/edit/replace/delete (default edit). Group edits by path as in %s. Repeated edits merge and must not overlap. Copy complete original lines, including the last line, from builtin_file_slice.numberedContent. For project or scratch replace use include_hash=true when reading. Inspect recovery.mismatch, candidates or nearCandidates on failure, or read a fresh numbered slice. Allow up to %d KiB/file, %d MiB combined, %d KiB review diff.", filePatchEditExample, filePatchBatchExample, patchMaxFileBytes/1024, patchMaxTotalBytes/(1024*1024), patchMaxDiffBytes/1024),
+			InputSchema: json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"path":{"type":"string","description":"Shortcut target file path (absolute with multiple roots)."},"old_text":{"type":"string","description":"Shortcut exact lines to replace; empty inserts at start_line."},"new_text":{"type":"string","description":"Shortcut replacement text; empty deletes."},"start_line":{"type":"integer","minimum":1,"description":"Shortcut optional 1-based line."},"hunks":{"type":"array","minItems":1,"maxItems":64,"items":%s,"description":"Shortcut multi-hunk edits for path."},"scope":{"type":"string","enum":["project","temp","widget"],"description":"Defaults to project, widget with widget_id, or temp for files in this session's $TMPDIR."},"widget_id":{"type":"string","description":"Opened draft ID for widget scope."},"expectedDraftHash":{"type":"string","description":"Latest draftHash for widget scope."},"files":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"path":{"type":"string","description":"Project, session scratch or widget file path."},"action":{"type":"string","enum":["create","replace","edit","delete"],"description":"Defaults to edit with hunks or old_text/new_text."},"content":{"type":"string","description":"Full text for create/replace."},"old_text":{"type":"string","description":"Single-hunk shortcut: exact lines to replace; empty inserts at start_line."},"new_text":{"type":"string","description":"Single-hunk shortcut: replacement text; empty deletes."},"start_line":{"type":"integer","minimum":1,"description":"Optional 1-based line for old_text/new_text."},"relocate":{"type":"boolean","default":true,"description":"Relocate unique exact text for old_text/new_text."},"hunks":{"type":"array","minItems":1,"maxItems":64,"items":%s,"description":"Non-overlapping hunks for edit."},"expected_hash":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"contentHash from builtin_file_slice (include_hash=true) for project or scratch replace only."}},"required":["path"],"additionalProperties":false},"description":"Atomic multi-file changes inside one root."},"diff":{"type":"string","minLength":1,"maxLength":2097152,"description":"Unified diff compatibility input (mutually exclusive with files/path)."},"relocate":{"type":"boolean","default":true,"description":"Relocate unique exact text (for diff or old_text shortcut)."}},"additionalProperties":false}`, filePatchHunkSchema, filePatchHunkSchema)),
 			Capability:  store.ModeCode,
 		},
 		{
@@ -847,27 +845,25 @@ func (r *BuiltinRunner) Call(ctx context.Context, call Call) (result Result) {
 	case FileList:
 		return r.fileList(ctx, call)
 	case MediaRead:
-		return r.mediaRead(call)
+		return r.mediaRead(ctx, call)
 	case AttachmentPresent:
 		return r.attachmentPresent(ctx, call)
-	case TempWorkspace:
-		return r.tempWorkspace(call)
 	case AttachmentExport:
 		return r.attachmentExport(ctx, call)
 	case FileStat:
-		return r.fileStat(call)
+		return r.fileStat(ctx, call)
 	case FileSearch:
 		return r.fileSearch(ctx, call)
 	case FileSlice:
-		return r.fileSlice(call)
+		return r.fileSlice(ctx, call)
 	case FileWrite:
-		return r.fileWrite(call)
+		return r.fileWrite(ctx, call)
 	case FileDelete:
-		return r.fileDelete(call)
+		return r.fileDelete(ctx, call)
 	case FileMove:
-		return r.fileMove(call)
+		return r.fileMove(ctx, call)
 	case FileCopy:
-		return r.fileCopy(call)
+		return r.fileCopy(ctx, call)
 	case CommandRun:
 		return r.commandRun(ctx, call)
 	case CommandSession:

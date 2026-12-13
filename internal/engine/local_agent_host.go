@@ -88,7 +88,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, antig
 		codeToolGuidance = " In Code mode, find filenames with builtin_file_list, search content with builtin_file_search, and read matches with builtin_file_slice. Use builtin_code_* for LSP queries. Prefer builtin_file_patch (path+old_text/new_text or atomic same-root files[]) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo. Fetch schemas once in a discover_tools(queries:[...]) batch and reuse them via run_tool."
 	}
 	if sess.ActiveMode == store.ModeCode && runtime.GOOS == "darwin" {
-		codeToolGuidance += " Reuse authorized directories. Start builds and tests in the project sandbox. Use builtin_temp_workspace for shared scratch files and the Browser plugin for page screenshots when available. For public JSON metadata use a standalone curl -q -fsSL -- 'URL' without an interpreter pipeline."
+		codeToolGuidance += " Reuse authorized directories. Start builds and tests in the project sandbox. Use $TMPDIR in Pudding commands and scope=temp with the same relative paths in Pudding file tools for shared scratch files and the Browser plugin for page screenshots when available. For public JSON metadata use a standalone curl -q -fsSL -- 'URL' without an interpreter pipeline."
 	}
 	// Keep the active role next to the task, after the generic tool catalog guidance.
 	var roleGuidance string

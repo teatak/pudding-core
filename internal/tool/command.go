@@ -64,6 +64,12 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 			return toolJSONError(out, "approval_context_changed", "Host query is no longer eligible")
 		}
 	}
+	if query == nil && call.SessionID != "" {
+		call.CommandScratchDir, err = r.SessionScratch(call.SessionID)
+		if err != nil {
+			return toolJSONError(out, "command_prepare_failed", err.Error())
+		}
+	}
 	if args.Background {
 		return r.commandStart(ctx, call, args)
 	}
@@ -95,6 +101,7 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 	if query != nil {
 		executable, commandArgs, shell = "/bin/ps", query, "direct"
 		env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
+		call.CommandScratchDir = ""
 		call.CommandSandbox = CommandSandboxBypass
 	} else if call.CommandGrant != nil {
 		executable, commandArgs, env, err = call.CommandGrant.invocation(call)
@@ -105,6 +112,7 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 	}
 	execution, err := r.commands.Prepare(commandSpec{
 		SessionID:   call.SessionID,
+		ScratchDir:  call.CommandScratchDir,
 		Executable:  executable,
 		Args:        commandArgs,
 		CWD:         resolvedCWD,
@@ -586,13 +594,13 @@ func CommandBoundaryFailure(call Call, risk ToolRisk) (Result, bool) {
 func commandBoundaryProjectDetail(hasTemp, hasReadOnly, hasOther bool) string {
 	switch {
 	case hasTemp && !hasReadOnly && !hasOther:
-		return "command references the shared system temp directory (/tmp) outside the sandbox; use $TMPDIR for command-local temporary files, or call " + TempWorkspace + `(action="open") for temporary files reused by later tools instead of requesting /tmp access. Request /tmp with ` + RequestCapability + " only if the user explicitly asked to access an existing file there"
+		return "command references the shared system temp directory (/tmp) outside the sandbox; use $TMPDIR in commands and scope=temp with the same relative path in file tools instead of requesting /tmp access. Request /tmp with " + RequestCapability + " only if the user explicitly asked to access an existing file there"
 	case hasReadOnly && !hasTemp && !hasOther:
 		return "command references built-in read-only files outside the authorized project directories; read them directly with " + FileSlice + ", " + FileList + ", or " + FileSearch + ` (scope="project") instead of requesting directory access with ` + RequestCapability
 	case hasTemp || hasReadOnly:
 		var parts []string
 		if hasTemp {
-			parts = append(parts, "replace temporary /tmp paths with $TMPDIR (within one command) or "+TempWorkspace+`(action="open") (shared across tools)`)
+			parts = append(parts, "replace temporary /tmp paths with $TMPDIR (shared with scope=temp in file tools)")
 		}
 		if hasReadOnly {
 			parts = append(parts, "read built-in read-only files directly with "+FileSlice+", "+FileList+", or "+FileSearch+` (scope="project")`)

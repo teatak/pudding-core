@@ -3218,8 +3218,11 @@ func TestSubmitRunsBuiltinBrowserToolLoop(t *testing.T) {
 
 func TestSubmitRoutesMediaReadImageToNextProviderRequest(t *testing.T) {
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+	sid := "sess_image_tool"
+	runner := tool.NewBuiltinRunner(tool.WithHomeDir(home))
+	defer runner.Close()
+	tempDir, err := runner.SessionScratch(sid)
+	if err != nil {
 		t.Fatal(err)
 	}
 	expectedImageBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0, 'I', 'E', 'N', 'D'}
@@ -3230,9 +3233,8 @@ func TestSubmitRoutesMediaReadImageToNextProviderRequest(t *testing.T) {
 	ms := storetest.New(t)
 	hub := event.NewHub()
 	client := &mediaReadImageClient{}
-	eng := New(ms, hub, mapResolver{"capture": client}, ms, WithAttachmentHome(home), WithTools(tool.NewBuiltinRunner(tool.WithHomeDir(home))), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
+	eng := New(ms, hub, mapResolver{"capture": client}, ms, WithAttachmentHome(home), WithTools(runner), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
 	ctx := context.Background()
-	sid := "sess_image_tool"
 	if err := ms.CreateSession(ctx, &store.Session{
 		ID:         sid,
 		Title:      "image tool",
@@ -3404,8 +3406,11 @@ doneDisplayDrain:
 
 func TestSubmitDoesNotRouteMediaReadImageWhenCapabilityUnknown(t *testing.T) {
 	home := t.TempDir()
-	tempDir := filepath.Join(home, "temp")
-	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+	sid := "sess_image_tool_unknown"
+	runner := tool.NewBuiltinRunner(tool.WithHomeDir(home))
+	defer runner.Close()
+	tempDir, err := runner.SessionScratch(sid)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(tempDir, "image.png"), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0o600); err != nil {
@@ -3415,9 +3420,8 @@ func TestSubmitDoesNotRouteMediaReadImageWhenCapabilityUnknown(t *testing.T) {
 	ms := storetest.New(t)
 	hub := event.NewHub()
 	client := &mediaReadImageClient{}
-	eng := New(ms, hub, mapResolver{"capture": client}, ms, WithAttachmentHome(home), WithTools(tool.NewBuiltinRunner(tool.WithHomeDir(home))), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
+	eng := New(ms, hub, mapResolver{"capture": client}, ms, WithAttachmentHome(home), WithTools(runner), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
 	ctx := context.Background()
-	sid := "sess_image_tool_unknown"
 	if err := ms.CreateSession(ctx, &store.Session{
 		ID:         sid,
 		Title:      "image tool",

@@ -54,6 +54,12 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 		}
 	}
 	var fields map[string]json.RawMessage
+	// The scratch diff is for the transcript. The model already has the edit
+	// and only needs the outcome and changed ranges, as for project patches.
+	if name == FilePatch && ok && json.Unmarshal([]byte(content), &fields) == nil && fields["diff"] != nil {
+		delete(fields, "diff")
+		content = jsonString(fields)
+	}
 	if name == FileSlice || name == FileSearch {
 		if json.Unmarshal([]byte(content), &fields) == nil && fields != nil {
 			switch name {

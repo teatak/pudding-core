@@ -20,11 +20,12 @@ func copyPathCall(from, to string, roots ...string) Call {
 func TestFileCopyAbsolutePathsWithoutScope(t *testing.T) {
 	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()))
 	root := t.TempDir()
-	seed := runner.Call(context.Background(), Call{Name: FileWrite, Args: json.RawMessage(`{"scope":"temp","path":"page.html","content":"hello"}`)})
+	seed := runner.Call(context.Background(), Call{SessionID: "session", Name: FileWrite, Args: json.RawMessage(`{"scope":"temp","path":"page.html","content":"hello"}`)})
 	if !seed.Ok {
 		t.Fatal(seed.Content)
 	}
-	temp, _, _ := runner.managedRoot(managedScopeTemp)
+	defer runner.Close()
+	temp := testSessionScratch(t, runner, "session")
 	call := copyPathCall(filepath.Join(temp, "page.html"), filepath.Join(root, "page.html"), root)
 	result := runner.Call(context.Background(), call)
 	payload := decodeToolResult(t, result)
@@ -153,7 +154,8 @@ func TestFileCopyApprovalRejectsChangedPathsAndTargets(t *testing.T) {
 func TestFileCopyAbsoluteManagedPathsKeepRestrictions(t *testing.T) {
 	homeDir, root := t.TempDir(), t.TempDir()
 	runner := NewBuiltinRunner(WithHomeDir(homeDir))
-	temp, _, _ := runner.managedRoot(managedScopeTemp)
+	defer runner.Close()
+	temp := testSessionScratch(t, runner, "session")
 	if err := os.MkdirAll(filepath.Join(temp, ".reserved"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +252,7 @@ func TestFileCopyPlanRejectsReplacementWithSameMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := runner.prepareFileCopy(call, args, false)
+	before, err := runner.prepareFileCopy(t.Context(), call, args, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +263,7 @@ func TestFileCopyPlanRejectsReplacementWithSameMetadata(t *testing.T) {
 	if err := os.Rename(source+".new", source); err != nil {
 		t.Fatal(err)
 	}
-	after, err := runner.prepareFileCopy(call, args, false)
+	after, err := runner.prepareFileCopy(t.Context(), call, args, false)
 	if err != nil {
 		t.Fatal(err)
 	}

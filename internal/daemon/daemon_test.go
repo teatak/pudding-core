@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,12 +22,48 @@ func TestStartClaimsPortBeforeOpeningRuntimeState(t *testing.T) {
 	t.Cleanup(func() { _ = listener.Close() })
 
 	dir := t.TempDir()
+	tmp := filepath.Join(dir, "runtime", "command-sandbox", strings.Repeat("a", 64), "tmp")
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Start(Options{Home: dir, Addr: listener.Addr().String()}); err == nil {
 		t.Fatal("expected occupied port error")
+	}
+	if _, err := os.Stat(tmp); err != nil {
+		t.Fatalf("failed startup touched sandbox: %v", err)
 	}
 	for _, path := range []string{home.DBPath(dir), home.TokenPath(dir)} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("runtime state created before port claim: path=%s err=%v", path, err)
+		}
+	}
+}
+
+func TestStartCleansLegacyCommandTempOnce(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, "runtime", "command-sandbox", strings.Repeat("a", 64), "tmp")
+	cutoff := time.Date(2027, 2, 12, 16, 0, 0, 0, time.UTC)
+	for attempt := range 2 {
+		if err := os.MkdirAll(tmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d, err := Start(Options{Home: dir, Addr: "127.0.0.1:0", Mock: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		err = d.Shutdown(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = os.Stat(tmp)
+		if runtime.GOOS == "darwin" && attempt == 0 && time.Now().Before(cutoff) {
+			if !os.IsNotExist(err) {
+				t.Fatalf("first startup retained legacy tmp: %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("unexpected cleanup on startup %d: %v", attempt+1, err)
 		}
 	}
 }

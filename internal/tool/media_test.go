@@ -326,15 +326,13 @@ func TestBuiltinMediaReadDoesNotRecommendFileReadForSVGAttachment(t *testing.T) 
 
 func TestAttachmentPresentStoresProjectAndTempImagesForDisplay(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()
-	temp := filepath.Join(home, "temp")
-	if err := os.Mkdir(temp, 0700); err != nil {
-		t.Fatal(err)
-	}
 	var data bytes.Buffer
 	if err := png.Encode(&data, image.NewGray(image.Rect(0, 0, 2, 3))); err != nil {
 		t.Fatal(err)
 	}
 	runner := NewBuiltinRunner(WithHomeDir(home))
+	defer runner.Close()
+	temp := testSessionScratch(t, runner, "session")
 	for _, tc := range []struct{ scope, dir, name string }{{"project", project, "cat.png"}, {"temp", temp, "cat.jpg"}} {
 		source := filepath.Join(tc.dir, tc.name)
 		if err := os.WriteFile(source, data.Bytes(), 0600); err != nil {
