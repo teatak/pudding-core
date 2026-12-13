@@ -340,7 +340,10 @@ func main() {
 				continue
 			}
 			if strings.HasSuffix(text, "inspect-approval-settings") {
-				data, _ := json.Marshal(map[string]any{"mode": mode, "args": os.Args[2:], "pid": os.Getpid(), "session": sessionID})
+				data, _ := json.Marshal(map[string]any{
+					"mode": mode, "args": os.Args[2:], "pid": os.Getpid(), "session": sessionID,
+					"override": os.Getenv("AGY_CLI_AUTO_COMPACT_OVERRIDE"),
+				})
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": string(data)}})
 				reply(m.ID, map[string]string{"stopReason": "end_turn"})
 				continue

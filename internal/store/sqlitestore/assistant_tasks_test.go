@@ -370,6 +370,27 @@ func TestRootTasksKeepSessionBoundaries(t *testing.T) {
 	if _, err := s.ArchiveSession(ctx, archived.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Enqueue must still check the resolved destination even without a
+	// confirmation step between resolving the model and writing the input.
+	work, err := s.GetSession(ctx, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, changed := *work, *work
+	moved.ProjectID = "previous-project"
+	changed.ActiveMode = store.ModeCode
+	for _, stale := range []*store.Session{&moved, &changed} {
+		_, err := s.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{
+			AssistantSessionID: "source", SourceTurnID: "source-turn", CallID: "stale", Title: "Work", Session: stale,
+			Input: store.QueueInputInput{SessionID: stale.ID, ClientMessageID: "stale", Text: "Work", Provider: "mock", Model: "mock", Mode: stale.ActiveMode},
+		})
+		if !errors.Is(err, store.ErrAssistantTaskContextChanged) {
+			t.Fatalf("wrong result for stale destination: %v", err)
+		}
+	}
+	if runs, err := s.ListAssistantTaskRuns(ctx, "source"); err != nil || len(runs) != 0 {
+		t.Fatal("invalid destination received work", runs, err)
+	}
 	for _, tc := range []struct {
 		name, source, turn, target string
 		want                       error

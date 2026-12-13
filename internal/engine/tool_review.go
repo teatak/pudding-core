@@ -152,8 +152,6 @@ func (e *Engine) reviewToolCall(ctx context.Context, call tool.Call, risk tool.T
 		delete(command, "sessionGrant")
 		delete(command, "sessionGrantMissReason")
 		input = command
-	} else if risk.Operation == "assistant_task_dispatch" {
-		input = details
 	}
 	payload := map[string]any{
 		"userMessages": task, "tool": call.Name, "operation": risk.Operation, "input": input,

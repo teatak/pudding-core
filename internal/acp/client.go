@@ -205,9 +205,18 @@ type promptHandlers struct {
 }
 
 type ClientOptions struct {
-	Flags            []string
-	FormElicitation  bool
-	ReadOnlyProjects []string
+	Flags               []string
+	FormElicitation     bool
+	ReadOnlyProjects    []string
+	AutoCompactOverride string
+}
+
+func (o ClientOptions) applyEnvironment(cmd *exec.Cmd) {
+	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
+	if o.AutoCompactOverride != "" {
+		// os/exec keeps the last value of each key when starting the child.
+		cmd.Env = append(cmd.Env, "AGY_CLI_AUTO_COMPACT_OVERRIDE="+o.AutoCompactOverride)
+	}
 }
 
 func SupportsReadOnlyProjects() bool {
@@ -285,7 +294,7 @@ func start(ctx context.Context, executable, cwd string, options ClientOptions) (
 		}
 	}
 	cmd.Dir = cwd
-	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
+	options.applyEnvironment(cmd)
 	configureProcess(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

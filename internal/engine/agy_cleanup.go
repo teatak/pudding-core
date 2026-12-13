@@ -9,7 +9,11 @@ import (
 )
 
 func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cwd string, flags []string, use func(*acp.Client, acp.SessionResult) error) error {
-	c, err := acp.Open(ctx, paths, cwd, acp.ClientOptions{Flags: flags})
+	override, err := e.agyAutoCompactOverride(ctx)
+	if err != nil {
+		return err
+	}
+	c, err := acp.Open(ctx, paths, cwd, acp.ClientOptions{Flags: flags, AutoCompactOverride: override})
 	if err != nil {
 		return err
 	}

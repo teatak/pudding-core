@@ -568,7 +568,6 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		}
 	}
 	if resolved.execution != nil {
-		resolved.execution.Config.ConversationSource = resolved.config.ConversationSource
 		if err := resolved.refreshConfigJSON(); err != nil {
 			return nil, err
 		}
@@ -1174,6 +1173,9 @@ func (r *resolvedModel) normalizeReasoningOptions() error {
 }
 
 func (r *resolvedModel) refreshConfigJSON() error {
+	if r.execution != nil {
+		r.execution.Config.ConversationSource = r.config.ConversationSource
+	}
 	cfgJSON, err := json.Marshal(turnModelConfig{ModelConfig: r.config, Execution: r.execution})
 	if err != nil {
 		return err

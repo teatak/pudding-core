@@ -19,6 +19,7 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/home"
@@ -90,6 +91,14 @@ func (e *Engine) localAgentCandidates() []string {
 	return acp.Candidates()
 }
 
+func (e *Engine) agyAutoCompactOverride(ctx context.Context) (string, error) {
+	settings, err := e.config.Settings(ctx)
+	if err != nil {
+		return "", err
+	}
+	return settings[config.SettingAgyAutoCompactOverride], nil
+}
+
 func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 	root := filepath.Join(e.attachmentHome, "local-agents")
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -154,6 +163,7 @@ type localAgentRuntime struct {
 	state                *store.LocalAgentState
 	hostSecret           string
 	fullAccess           bool // process startup flags, scoped to this conversation
+	autoCompactOverride  string
 	readOnlyProjects     []string
 	sendWorkingDirectory bool // first prompt after restoring an existing agy conversation
 }
@@ -406,7 +416,13 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		formElicitation = tool.HasDefinition(defs, tool.RequestUserInput)
 	}
-	if r.client != nil && (!r.client.Alive() || r.fullAccess != fullAccess || !slices.Equal(r.readOnlyProjects, readOnlyProjects) || r.state.CWD != cfg.CWD || (r.state.PendingQuestionID == "" && r.client.FormElicitation != formElicitation)) {
+	override, err := e.agyAutoCompactOverride(ctx)
+	if err != nil {
+		return err
+	}
+	if r.client != nil && (!r.client.Alive() || r.fullAccess != fullAccess || r.autoCompactOverride != override ||
+		!slices.Equal(r.readOnlyProjects, readOnlyProjects) || r.state.CWD != cfg.CWD ||
+		(r.state.PendingQuestionID == "" && r.client.FormElicitation != formElicitation)) {
 		e.revokeLocalHost(r.hostSecret)
 		r.client.Close()
 		r.client = nil
@@ -418,7 +434,10 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		} else if hosted {
 			flags = []string{"--include-default-customizations=false", "--sandbox"}
 		}
-		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD, acp.ClientOptions{Flags: flags, FormElicitation: formElicitation, ReadOnlyProjects: readOnlyProjects})
+		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD, acp.ClientOptions{
+			Flags: flags, FormElicitation: formElicitation, ReadOnlyProjects: readOnlyProjects,
+			AutoCompactOverride: override,
+		})
 		if err != nil {
 			return err
 		}
@@ -485,6 +504,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		r.client = c
 		r.fullAccess = fullAccess
+		r.autoCompactOverride = override
 		r.readOnlyProjects = readOnlyProjects
 		r.sendWorkingDirectory = agentID != ""
 		r.hostSecret = secret

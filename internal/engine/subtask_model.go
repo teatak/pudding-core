@@ -166,12 +166,8 @@ func (e *Engine) configureWorkModel(ctx context.Context, parentID string, child 
 			return err
 		}
 		if r.providerName == codexaccount.Provider {
-			if r.localAccountID == "" {
-				return codexaccount.ErrSignedOut
-			}
-			parent := parentTurnModel(ctx)
-			if parent.providerName == codexaccount.Provider && (parent.config.LocalAgent == nil || parent.config.LocalAgent.AccountID != r.localAccountID) {
-				return codexaccount.ErrAccountChanged
+			if err := checkWorkCodexAccount(ctx, r.localAccountID); err != nil {
+				return err
 			}
 			if _, err := e.checkCodexChildDispatch(ctx, child.ID, r.localAccountID); err != nil {
 				return err
@@ -184,6 +180,17 @@ func (e *Engine) configureWorkModel(ctx context.Context, parentID string, child 
 		return err
 	}
 	return r.normalizeReasoningOptions()
+}
+
+func checkWorkCodexAccount(ctx context.Context, accountID string) error {
+	if accountID == "" {
+		return codexaccount.ErrSignedOut
+	}
+	parent := parentTurnModel(ctx)
+	if parent.providerName == codexaccount.Provider && (parent.config.LocalAgent == nil || parent.config.LocalAgent.AccountID != accountID) {
+		return codexaccount.ErrAccountChanged
+	}
+	return nil
 }
 
 // A desktop user may switch a dispatched child to Codex. If it started on

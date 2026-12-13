@@ -82,7 +82,7 @@ type executionSnapshot struct {
 }
 
 func hasExecutionModel(s *store.Session) bool {
-	return initialMode(s) == store.ModeCode && s.AssistantSessionID == "" && s.ExecutionModel != nil && !s.ExecutionModel.Disabled
+	return initialMode(s) == store.ModeCode && s.ExecutionModel != nil && !s.ExecutionModel.Disabled
 }
 
 // Decide before queueing. An identical selection runs the ordinary tool loop,

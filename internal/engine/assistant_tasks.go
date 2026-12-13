@@ -69,6 +69,7 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 		SessionID     string `json:"session_id"`
 		ProjectID     string `json:"project_id"`
 		TaskID        string `json:"task_id"`
+		Delivery      string `json:"delivery"`
 		CollectResult *bool  `json:"collect_result"`
 	}
 	d := json.NewDecoder(bytes.NewReader(call.Args))
@@ -81,7 +82,7 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 	}
 	var payload any
 	if call.Name == tool.AssistantTaskList {
-		if args.Title != "" || args.Prompt != "" || args.SessionID != "" || args.ProjectID != "" || args.CollectResult != nil {
+		if args.Title != "" || args.Prompt != "" || args.SessionID != "" || args.ProjectID != "" || args.Delivery != "" || args.CollectResult != nil {
 			return fail(store.ErrInvalidSessionRelation)
 		}
 		tasks, err := e.ListAssistantTasks(ctx, sessionID)
@@ -168,7 +169,7 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 		}
 		return e.dispatchSessionTask(ctx, sessionID, turnID, call, sessionTaskInput{
 			Target: target, CreateSession: create, TaskID: args.TaskID, Title: args.Title,
-			Prompt: args.Prompt, Delivery: "queue", CollectResult: args.CollectResult,
+			Prompt: args.Prompt, Delivery: args.Delivery, CollectResult: args.CollectResult,
 		})
 	}
 	raw, err := json.Marshal(payload)

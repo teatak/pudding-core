@@ -723,12 +723,15 @@ The three fixed-assistant-only tools `builtin_assistant_task_dispatch`,
 root work conversations; they neither create subsession relations nor transfer
 personal profiles, memories or permission grants. New work conversations use the
 assistant's configured provider/model; existing targets keep their own settings.
+The assistant and eligible local main conversations can queue, follow up on or
+steer work without a dispatch prompt. Execution remains subject to the target
+conversation's approval policy.
 Different work conversations can run assignments in parallel. Each conversation
 processes its own queued inputs in order. A task's status/result is derived
 from its own dispatched input/turn, including retries or explicit steering,
 not from the target conversation's latest unrelated reply. The sidebar shows the
 assistant avatar while any assignment in that conversation is queued/running (including waiting
-for approval/input); its persistent source link remains after settlement.
+for approval/input). The conversation header has no permanent assignment badge.
 Schema 58 stores assignment and dispatch identities. Result receipts are canonical
 assistant messages; settled results wake the assistant once, including after
 restart. Independent work conversations survive deletion of the assistant; their

@@ -3,7 +3,9 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/store"
@@ -26,15 +28,16 @@ type sessionTaskReceipt struct {
 	DeliveryDetail string `json:"deliveryDetail,omitempty"`
 }
 
-// Both the assistant's existing tools and ordinary-session collaboration use
-// the same durable assignment, queue, approval and result-collection lifecycle.
-func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID string, call tool.Call, in sessionTaskInput) tool.Result {
-	result := tool.Result{CallID: call.CallID, Name: call.Name}
-	fail := func(err error) tool.Result { result.Content = err.Error(); return result }
+// An assignment to an ordinary conversation uses its own model pair. An
+// external-agent session must not acquire a default API model by being sent work.
+func (e *Engine) sessionTaskModel(ctx context.Context, sessionID string, in sessionTaskInput) (*resolvedModel, error) {
 	target := in.Target
+	if target.Provider == "" || target.Model == "" {
+		return nil, ErrNoModel
+	}
 	resolved, err := e.childModel(ctx, sessionID, target)
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	// Carry request provenance through the queue without copying permissions.
 	origin, _ := ctx.Value(requestSourceKey{}).(string)
@@ -46,45 +49,58 @@ func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID stri
 	}
 	if resolved.config.LocalAgent == nil || origin == "remote" || origin == remoteConversationSource {
 		resolved.config.ConversationSource = origin
-		if err := resolved.refreshConfigJSON(); err != nil {
-			return fail(err)
+	}
+	accountID := resolved.localAccountID
+	if needsHandoff(target, resolved, "") {
+		roleCtx := WithRequestSource(ctx, origin)
+		if acp.IsProvider(target.ExecutionModel.Provider) {
+			// A local executor needs the same admission as a local primary,
+			// including when the primary is an API model.
+			roleCtx, err = e.childLocalContext(ctx, sessionID, target.ExecutionModel.Provider)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := e.configureExecution(roleCtx, target, resolved); err != nil {
+			return nil, err
+		}
+		if resolved.execution.Provider == codexaccount.Provider {
+			accountID = resolved.execution.Config.LocalAgent.AccountID
+			if err := checkWorkCodexAccount(ctx, accountID); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if in.TaskID != "" && resolved.providerName == codexaccount.Provider {
-		account, err := e.store.AssignedTaskAccount(ctx, in.TaskID, resolved.providerName)
+	if in.TaskID != "" && accountID != "" {
+		account, err := e.store.AssignedTaskAccount(ctx, in.TaskID, codexaccount.Provider)
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
-		if account != "" && account != resolved.localAccountID {
-			return fail(codexaccount.ErrAccountChanged)
+		if account != "" && account != accountID {
+			return nil, codexaccount.ErrAccountChanged
 		}
 	}
-	createdBySource := in.CreateSession
-	if !in.CreateSession {
-		createdBySource, err = e.store.IsAssistantCreatedSession(ctx, sessionID, target.ID)
-		if err != nil {
-			return fail(err)
-		}
+	if err := resolved.refreshConfigJSON(); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+// The assistant and ordinary conversations share the queue and result lifecycle.
+func (e *Engine) dispatchSessionTask(ctx context.Context, sessionID, turnID string, call tool.Call, in sessionTaskInput) tool.Result {
+	result := tool.Result{CallID: call.CallID, Name: call.Name}
+	fail := func(err error) tool.Result { result.Content = err.Error(); return result }
+	if in.Delivery != "" && in.Delivery != "queue" && in.Delivery != "steer" {
+		return fail(errors.New("delivery must be queue or steer"))
+	}
+	target := in.Target
+	resolved, err := e.sessionTaskModel(ctx, sessionID, in)
+	if err != nil {
+		return fail(err)
 	}
 	source, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return fail(err)
-	}
-	if !createdBySource {
-		var project *store.Project
-		if target.ProjectID != "" {
-			project, err = e.store.GetProject(ctx, target.ProjectID)
-			if err != nil {
-				return fail(err)
-			}
-		}
-		risk := tool.ToolRisk{Class: tool.RiskClassWrite, Operation: "assistant_task_dispatch", Scope: "session", Summary: "Send this task to an existing conversation not created by this source conversation, without changing its permissions."}
-		details := map[string]any{"targetSessionID": target.ID, "targetSessionTitle": target.Title, "taskPrompt": in.Prompt, "delivery": in.Delivery}
-		policy := sessionToolPolicy{mode: source.ApprovalMode, approvalModel: source.ApprovalModel, project: project}
-		result, approved := e.requestToolCallApproval(ctx, sessionID, turnID, call, risk, policy, details, "", nil, nil)
-		if !approved {
-			return result
-		}
 	}
 	// Keep attribution in the canonical input, including when it is steered into
 	// an existing turn. JSON prevents titles or prompt text becoming metadata.

@@ -112,7 +112,7 @@ func toolApprovalDiagnostic(name string, risk tool.ToolRisk) approvalDiagnostic 
 		reason = "destructive_operation"
 	case name == tool.FileCopy && !risk.LowRisk:
 		reason = "external_copy"
-	case risk.Operation == "assistant_project_create", risk.Operation == "assistant_task_dispatch":
+	case risk.Operation == "assistant_project_create":
 		reason = risk.Operation
 	case risk.LowRisk:
 		reason = "ask_mode"

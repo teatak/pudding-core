@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
@@ -794,6 +795,7 @@ func TestLocalAgentConversation(t *testing.T) {
 }
 
 func TestLocalAgentApprovalModes(t *testing.T) {
+	t.Setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "400K")
 	ctx := WithRequestSource(context.Background(), "desktop")
 	db := storetest.New(t)
 	e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(t.TempDir()))
@@ -804,10 +806,11 @@ func TestLocalAgentApprovalModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	type settings struct {
-		Mode    string
-		Args    []string
-		PID     int
-		Session string
+		Mode     string
+		Args     []string
+		PID      int
+		Session  string
+		Override string
 	}
 	report := func(value store.ApprovalMode, id string) settings {
 		t.Helper()
@@ -855,6 +858,24 @@ func TestLocalAgentApprovalModes(t *testing.T) {
 	}
 	if ask.Session == "" || auto.Session != ask.Session || full.Session != ask.Session || back.Session != ask.Session {
 		t.Fatal("changing approval mode replaced the agent conversation")
+	}
+	if back.Override != "80%" {
+		t.Fatalf("default should override inherited environment: %+v", back)
+	}
+	for _, tc := range []struct{ id, value, want string }{
+		{"custom", "800K", "800K"}, {"clear", "", "400K"},
+	} {
+		if err := db.SetSettings(ctx, map[string]string{config.SettingAgyAutoCompactOverride: tc.value}); err != nil {
+			t.Fatal(err)
+		}
+		next := report(store.ApprovalAuto, tc.id)
+		if next.PID == back.PID || next.Session != ask.Session || next.Override != tc.want {
+			t.Fatalf("%s: expected restart with %q in the same session, got %+v", tc.id, tc.want, next)
+		}
+		if again := report(store.ApprovalAuto, tc.id+"-again"); !reflect.DeepEqual(next, again) {
+			t.Fatalf("unchanged settings should reuse the process: %+v, %+v", next, again)
+		}
+		back = next
 	}
 }
 

@@ -2,10 +2,38 @@ package acp
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
+
+func TestAutoCompactEnvironment(t *testing.T) {
+	const prefix = "AGY_CLI_AUTO_COMPACT_OVERRIDE="
+	for _, tc := range []struct{ inherited, override, want string }{
+		{"", "", ""}, {"400K", "", "400K"}, {"", "800000", "800000"}, {"400K", "80%", "80%"},
+	} {
+		cmd := &exec.Cmd{Env: []string{"KEEP=1"}}
+		if tc.inherited != "" {
+			cmd.Env = append(cmd.Env, prefix+tc.inherited)
+		}
+		ClientOptions{AutoCompactOverride: tc.override}.applyEnvironment(cmd)
+		env := cmd.Environ()
+		if !slices.Contains(env, "KEEP=1") || !slices.Contains(env, HostedProcessEnv+"=1") {
+			t.Fatalf("missing process environment: %v", env)
+		}
+		var values []string
+		for _, entry := range env {
+			if value, ok := strings.CutPrefix(entry, prefix); ok {
+				values = append(values, value)
+			}
+		}
+		if (tc.want == "" && len(values) != 0) || (tc.want != "" && !slices.Equal(values, []string{tc.want})) {
+			t.Fatalf("%+v: got %v", tc, values)
+		}
+	}
+}
 
 func TestWindowsCandidateExecutables(t *testing.T) {
 	home, err := filepath.EvalSymlinks(t.TempDir())

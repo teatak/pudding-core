@@ -197,12 +197,6 @@ func (e *Engine) executeSessionCollaboration(ctx context.Context, sessionID, tur
 			if args.BeforeMessageID != "" || args.Limit != 0 || strings.TrimSpace(args.Prompt) == "" {
 				return fail(errors.New("send requires a nonempty prompt and does not accept message pagination"))
 			}
-			if args.Delivery == "" {
-				args.Delivery = "queue"
-			}
-			if args.Delivery != "queue" && args.Delivery != "steer" {
-				return fail(errors.New("delivery must be queue or steer"))
-			}
 			if args.TaskID != "" {
 				if _, err := e.sessionTask(ctx, sessionID, target.ID, args.TaskID); err != nil {
 					return fail(err)

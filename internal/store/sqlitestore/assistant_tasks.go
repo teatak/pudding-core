@@ -58,10 +58,12 @@ func migrateAssistantTaskOriginV59(tx *sql.Tx) error {
 func (s *Store) AssignedTaskAccount(ctx context.Context, taskID, provider string) (string, error) {
 	defer s.readLock()()
 	var account string
-	err := s.readDB.QueryRowContext(ctx, `SELECT coalesce(json_extract(q.model_config,'$.localAgent.accountID'),'')
+	err := s.readDB.QueryRowContext(ctx, `SELECT coalesce(CASE WHEN q.provider=? THEN json_extract(q.model_config,'$.localAgent.accountID')
+        ELSE json_extract(q.model_config,'$.execution.config.localAgent.accountID') END,'')
         FROM assistant_task_dispatches d JOIN assistant_tasks a ON a.id=d.task_id
         JOIN queued_inputs q ON q.session_id=a.session_id AND q.client_message_id=d.client_message_id
-        WHERE d.task_id=? AND q.provider=? ORDER BY d.id LIMIT 1`, taskID, provider).Scan(&account)
+        WHERE d.task_id=? AND (q.provider=? OR json_extract(q.model_config,'$.execution.provider')=?)
+        ORDER BY d.id LIMIT 1`, provider, taskID, provider, provider).Scan(&account)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

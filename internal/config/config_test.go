@@ -26,6 +26,7 @@ func TestManagerPersistsSettingsAndProfiles(t *testing.T) {
 	}
 	if settings[SettingCompactTailInputTurns] != "2" ||
 		settings[SettingCompactAutoThresholdPercent] != "80" ||
+		settings[SettingAgyAutoCompactOverride] != "80%" ||
 		settings[SettingShowCompactSummary] != "true" ||
 		settings[SettingShowReasoning] != "true" ||
 		settings[SettingShowRawToolInfo] != "true" ||
@@ -296,6 +297,36 @@ func TestManagerRejectsUnknownSettings(t *testing.T) {
 	}
 }
 
+func TestManagerAgyAutoCompactOverride(t *testing.T) {
+	m := newTestManager(t.TempDir())
+	if err := m.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	set := func(value string) error {
+		return m.SetSettings(ctx, map[string]string{SettingAgyAutoCompactOverride: value})
+	}
+	check := func(want string) {
+		t.Helper()
+		got, err := m.Settings(ctx)
+		if err != nil || got[SettingAgyAutoCompactOverride] != want || got[SettingCompactAutoThresholdPercent] != "80" {
+			t.Fatalf("want AGY %q and unchanged API threshold, got %v, %v", want, got, err)
+		}
+	}
+	for _, value := range []string{"1%", "100%", " 800k ", "800000", "0.5M", "1048576", ""} {
+		if err := set(value); err != nil {
+			t.Fatalf("SetSettings(%q): %v", value, err)
+		}
+		check(strings.ToUpper(strings.TrimSpace(value)))
+	}
+	for _, value := range []string{"0", "-1", "0%", "101%", "1.5%", "1.5", "800 K", "0K", "1048577", "2M", "1e5", "NaN"} {
+		if err := set(value); !errors.Is(err, ErrInvalidSetting) {
+			t.Fatalf("SetSettings(%q) = %v, want ErrInvalidSetting", value, err)
+		}
+	}
+	check("")
+}
+
 func TestManagerRejectsInvalidEditorSettings(t *testing.T) {
 	home := t.TempDir()
 	m := newTestManager(home)
@@ -333,6 +364,7 @@ func TestManagerResetSettingsOnlyRewritesSettingsYAML(t *testing.T) {
 	if err := m.SetSettings(ctx, map[string]string{
 		SettingCompactTailInputTurns:       "9",
 		SettingCompactAutoThresholdPercent: "65",
+		SettingAgyAutoCompactOverride:      "",
 		SettingShowCompactSummary:          "false",
 		SettingShowReasoning:               "false",
 		SettingShowRawToolInfo:             "false",
@@ -362,6 +394,7 @@ func TestManagerResetSettingsOnlyRewritesSettingsYAML(t *testing.T) {
 	}
 	if reset[SettingCompactTailInputTurns] != "2" ||
 		reset[SettingCompactAutoThresholdPercent] != "80" ||
+		reset[SettingAgyAutoCompactOverride] != "80%" ||
 		reset[SettingShowCompactSummary] != "true" ||
 		reset[SettingShowReasoning] != "true" ||
 		reset[SettingShowRawToolInfo] != "true" ||

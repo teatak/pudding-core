@@ -36,7 +36,8 @@ type assignmentClient struct {
 }
 
 func TestAssistantDelegatesToAntigravityAndReceivesResults(t *testing.T) {
-	ctx := WithRequestSource(context.Background(), "desktop")
+	ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 30*time.Second)
+	defer cancel()
 	eng, db, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"API_WORK_RESULT"})))
 	eng.attachmentHome = t.TempDir()
 	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
@@ -77,15 +78,8 @@ func TestAssistantDelegatesToAntigravityAndReceivesResults(t *testing.T) {
 		}
 		return run
 	}
-	done := make(chan tool.Result, 1)
-	go func() {
-		done <- call("explicit", tool.AssistantTaskDispatch, map[string]string{"session_id": "agy-target", "title": "Existing worker", "prompt": "review existing"})
-	}()
-	approval := waitAssistantTaskApproval(t, eng, sid)
-	if err := eng.ApproveApproval(ctx, sid, approval.ID, ApprovalScopeTurn, nil); err != nil {
-		t.Fatal(err)
-	}
-	if existing := checkWorker(<-done); existing.SessionID != "agy-target" {
+	result := call("explicit", tool.AssistantTaskDispatch, map[string]string{"session_id": "agy-target", "title": "Existing worker", "prompt": "review existing"})
+	if existing := checkWorker(result); existing.SessionID != "agy-target" {
 		t.Fatalf("wrong target: %+v", existing)
 	}
 	// Selecting a model for the next user message must not change work dispatched by this turn.
@@ -239,6 +233,75 @@ func newCodexFixtureEngine(t *testing.T) (*Engine, *storetest.Store, func(string
 	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(codexaccount.New(home, cipher)))
 	t.Cleanup(func() { eng.Stop(); eng.Wait() })
 	return eng, db, setAccount
+}
+
+func TestAssistantDispatchKeepsTargetExecutor(t *testing.T) {
+	eng, db, _ := newCodexFixtureEngine(t)
+	eng.SetLocalHostEndpoint("http://127.0.0.1")
+	parent := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), parentTurnModelKey{}, parent), 10*time.Second)
+	defer cancel()
+	assistant, err := db.OpenAssistant(ctx, "Puddy", parent.providerName, parent.model, store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := assistant.Assistant.SessionID
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", UserText: "assign work"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := db.CreateProject(ctx, &store.Project{ID: "project", Name: "Project", RootDirs: []string{root}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "api", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "planner"}}}); err != nil {
+		t.Fatal(err)
+	}
+	target := &store.Session{ID: "worker", ProjectID: "project", Provider: "api", Model: "planner",
+		ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession,
+		ExecutionModel: &store.ExecutionModel{Provider: codexaccount.Provider, Model: "fixture-model", ReasoningEffort: "high"}}
+	// An API planner cannot grant its executor desktop access from an HTTP header alone.
+	untrusted := WithRequestSource(context.Background(), "desktop")
+	if _, err := eng.sessionTaskModel(untrusted, sid, sessionTaskInput{Target: target}); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("local executor without an admitted parent turn: %v", err)
+	}
+	if acp.SupportsReadOnlyProjects() {
+		target.Provider, target.Model = acp.Provider, "gemini-4-neon"
+	}
+	if err := db.CreateSession(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	// Queue behind ongoing work so we can inspect both admitted roles without
+	// starting a local agent or making a model request.
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: target.ID, TurnID: "busy", ClientMessageID: "existing", UserMessageID: "first", UserText: "ongoing work"}); err != nil {
+		t.Fatal(err)
+	}
+	call := tool.Call{CallID: "dispatch", Name: tool.AssistantTaskDispatch, Args: mustJSON(map[string]string{"title": "Review", "prompt": "Review code", "session_id": target.ID})}
+	var task store.AssistantTaskRun
+	if result := eng.executeAssistantTask(ctx, sid, "assign", call); !result.Ok || json.Unmarshal([]byte(result.Content), &task) != nil {
+		t.Fatalf("dispatch: %+v", result)
+	}
+	_, queued, err := db.LookupSubmission(ctx, target.ID, task.ClientMessageID)
+	if err != nil || queued == nil || queued.Provider != target.Provider || queued.Model != target.Model || queued.Mode != store.ModeCode {
+		t.Fatalf("unexpected target planner: %+v %v", queued, err)
+	}
+	var cfg turnModelConfig
+	if err := json.Unmarshal(queued.ModelConfig, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	work := cfg.Execution
+	if work == nil || work.Provider != target.ExecutionModel.Provider || work.Model != target.ExecutionModel.Model {
+		t.Fatalf("missing target executor: %s", queued.ModelConfig)
+	}
+	if local := work.Config.LocalAgent; local == nil || local.Source != "desktop" || local.AccountID != "original" || local.CWD != root || local.ReasoningEffort != "high" {
+		t.Fatalf("executor lost its source, project, account or effort: %+v", local)
+	}
+	if account, err := db.AssignedTaskAccount(ctx, task.TaskID, codexaccount.Provider); err != nil || account != "original" {
+		t.Fatalf("follow-up lost the executor registration: %q %v", account, err)
+	}
+	saved, err := db.GetSession(ctx, target.ID)
+	if err != nil || saved.Provider != target.Provider || saved.Model != target.Model || saved.ExecutionModel == nil || *saved.ExecutionModel != *target.ExecutionModel {
+		t.Fatalf("dispatch modified the saved pair: %+v %v", saved, err)
+	}
 }
 
 func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
@@ -674,17 +737,7 @@ func TestAssistantTaskDispatchCapabilityScope(t *testing.T) {
 			raw, _ := json.Marshal(args)
 			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			done := make(chan tool.Result, 1)
-			go func() {
-				done <- eng.executeAssistantTask(callCtx, sid, "source", tool.Call{CallID: "dispatch", Name: tool.AssistantTaskDispatch, Args: raw})
-			}()
-			if tc.existing != "" {
-				approval := waitAssistantTaskApproval(t, eng, sid)
-				if err := eng.ApproveApproval(ctx, sid, approval.ID, ApprovalScopeTurn, nil); err != nil {
-					t.Fatal(err)
-				}
-			}
-			result := <-done
+			result := eng.executeAssistantTask(callCtx, sid, "source", tool.Call{CallID: "dispatch", Name: tool.AssistantTaskDispatch, Args: raw})
 			if !result.Ok {
 				t.Fatal(result.Content)
 			}

@@ -128,6 +128,10 @@ func TestSessionCollaborationDiscoveryReadAndScope(t *testing.T) {
 			if result.Ok || !strings.Contains(result.Content, "session-scoped") {
 				t.Fatal("restricted direct call accepted", result)
 			}
+			send := eng.executeAllowedTool(tc.ctx, tc.sid, "", store.ModeCode, tool.Call{CallID: "send", Name: tool.SessionSend, Args: mustJSON(map[string]string{"session_id": "target", "prompt": "Check the work"})})
+			if send.Ok || !strings.Contains(send.Content, "session-scoped") {
+				t.Fatal("restricted session reached dispatch", send)
+			}
 		})
 	}
 	for _, mode := range []store.AgentMode{store.ModeChat, store.ModeWork} {
@@ -143,6 +147,33 @@ func TestSessionCollaborationDiscoveryReadAndScope(t *testing.T) {
 				t.Fatal("assistant tool leaked to ordinary root", def.Name)
 			}
 		}
+	}
+}
+
+func TestSessionTaskDoesNotReplaceMissingModels(t *testing.T) {
+	ctx := context.Background()
+	eng, db, _ := newSessionCollaborationTest(t)
+	external := &store.Session{ID: "external", ProjectID: "project"}
+	if err := db.CreateSession(ctx, external); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.sessionTaskModel(ctx, "source", sessionTaskInput{Target: external}); !errors.Is(err, ErrNoModel) {
+		t.Fatalf("dispatch to an unconfigured session: %v", err)
+	}
+	if saved, err := db.GetSession(ctx, external.ID); err != nil || saved.Provider != "" || saved.Model != "" {
+		t.Fatalf("dispatch saved a fallback model: %+v %v", saved, err)
+	}
+	code := store.ModeCode
+	work := &store.ExecutionModel{Provider: "capture", Model: "removed"}
+	target, err := db.UpdateSession(ctx, "target", store.SessionUpdate{ActiveMode: &code, ExecutionModel: work})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.sessionTaskModel(ctx, "source", sessionTaskInput{Target: target}); !errors.Is(err, ErrProviderConfig) {
+		t.Fatalf("unavailable executor must not silently fall back to the planner: %v", err)
+	}
+	if saved, err := db.GetSession(ctx, target.ID); err != nil || saved.ExecutionModel == nil || *saved.ExecutionModel != *work {
+		t.Fatalf("dispatch changed the saved executor: %+v %v", saved, err)
 	}
 }
 
@@ -163,23 +194,23 @@ func TestSessionSendQueueSteerAndCollectionChoice(t *testing.T) {
 			}
 			eng.running["target"] = active
 			t.Cleanup(func() { eng.clearRunning("target", "target-turn") })
+			if delivery == "queue" {
+				result := eng.executeAllowedTool(ctx, "source", "source-turn", store.ModeWork, tool.Call{CallID: "invalid", Name: tool.SessionSend, Args: mustJSON(map[string]string{"session_id": "target", "prompt": "Check the change", "delivery": "invalid"})})
+				if result.Ok || !strings.Contains(result.Content, "delivery") {
+					t.Fatal("invalid delivery accepted", result)
+				}
+			}
 			args := map[string]any{"session_id": "target", "prompt": "Check the change", "collect_result": false}
 			if delivery != "queue" {
 				args["delivery"] = "steer"
 			}
 			send := func(id string, args map[string]any) tool.Result {
-				done := make(chan tool.Result, 1)
-				go func() {
-					done <- eng.executeAllowedTool(ctx, "source", "source-turn", store.ModeWork, tool.Call{CallID: id, Name: tool.SessionSend, Args: mustJSON(args)})
-				}()
-				approval := waitAssistantTaskApproval(t, eng, "source")
-				if len(eng.PendingApprovals("target")) != 0 {
-					t.Fatal("dispatch approval belongs to source")
+				t.Helper()
+				result := eng.executeAllowedTool(ctx, "source", "source-turn", store.ModeWork, tool.Call{CallID: id, Name: tool.SessionSend, Args: mustJSON(args)})
+				if !result.Ok || len(eng.PendingApprovals("source")) != 0 || len(eng.PendingApprovals("target")) != 0 {
+					t.Fatalf("expected direct delivery: %+v", result)
 				}
-				if err := eng.ApproveApproval(ctx, "source", approval.ID, ApprovalScopeTurn, nil); err != nil {
-					t.Fatal(err)
-				}
-				return <-done
+				return result
 			}
 			result := send("send", args)
 			var receipt sessionTaskReceipt
