@@ -28,6 +28,7 @@ const (
 	HistoryGetMessage = "builtin_history_get_message"
 	SkillRead         = "builtin_skill_read"
 	PlanUpdate        = "builtin_plan_update"
+	HandoffExecution  = "builtin_handoff_execution"
 	SetNextPrompt     = "builtin_set_next_prompt"
 	SetTurnTopic      = "builtin_set_turn_topic"
 	CodeSymbols       = "builtin_code_symbols"

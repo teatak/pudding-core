@@ -16,8 +16,7 @@ import (
 )
 
 // A hosted runtime knows its own protocol only. A nil input starts the normal
-// conversation. Explicit input is either a review on that same conversation
-// or a plan on an isolated executor owned by the current Pudding turn.
+// conversation. Explicit input is a review or a complete execution plan.
 type hostedRuntime interface {
 	prompt(context.Context, *Engine, hostedTurn, []store.ContentPart) (store.TurnStatus, string, store.AgentMode)
 	closeExecutor(*Engine)
@@ -139,7 +138,7 @@ func (e *Engine) submitLocalPlan(o *orchestration, turn *LocalHostTurn, args jso
 	}
 	o.plan, o.call = plan, call
 	e.hub.Publish(event.Event{SessionID: turn.SessionID, TurnID: turn.TurnID, Kind: event.TurnTool, CallID: call.CallID, Name: call.Name, Phase: "running", ArgsText: string(args)})
-	return ExternalToolReply{Mode: store.ModeCode, Result: tool.Result{CallID: call.CallID, Name: call.Name, Ok: true, Content: "Plan accepted. End this prompt now. Execution has not started. Wait for the Pudding receipt."}}, nil
+	return ExternalToolReply{Mode: store.ModeCode, Result: tool.Result{CallID: call.CallID, Name: call.Name, Ok: true, Content: "Plan accepted. End this prompt now. Execution has not started. Wait for the next Pudding prompt."}}, nil
 }
 
 // A hosted planner cannot block its MCP request on another model. Wait until
@@ -151,6 +150,10 @@ func (e *Engine) runHostedTurn(ctx context.Context, t hostedTurn) (store.TurnSta
 	}
 	agent := adapter.conversation(e, t.sessionID)
 	flow := currentOrchestration(ctx)
+	if flow != nil && flow.shared {
+		// Borrow the live runtime. Its owner remains the conversation.
+		flow.executor = agent
+	}
 	var input []store.ContentPart
 	for {
 		status, detail, mode := agent.prompt(ctx, e, t, input)

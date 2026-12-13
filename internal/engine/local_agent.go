@@ -369,7 +369,8 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	if err != nil {
 		return err
 	}
-	hosted := currentOrchestration(ctx) != nil
+	flow := currentOrchestration(ctx)
+	hosted := flow != nil
 	executor := activeExecution(ctx) != nil
 	fullAccess := sess.ApprovalMode == store.ApprovalFull && !hosted
 	var readOnlyProjects []string
@@ -498,7 +499,27 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	if !hosted && sess.ApprovalMode == store.ApprovalAuto {
 		mode = "auto"
 	}
-	options, err := r.client.Configure(ctx, r.state.AgentSessionID, resolved.model, cfg.ReasoningEffort, mode)
+	// A missing selection means the ACP session's current level. Capture it
+	// before the other role changes the session-global option.
+	model := resolved.model
+	var options []acp.ConfigOption
+	if hosted && flow.shared && (cfg.ReasoningEffort == "" || flow.model.Config.LocalAgent.ReasoningEffort == "") {
+		options, err = r.client.Configure(ctx, r.state.AgentSessionID, model, "", "")
+		model = "" // Already selected. Only effort and mode remain.
+		if err == nil {
+			i := slices.IndexFunc(options, func(opt acp.ConfigOption) bool { return opt.ID == "thought_level" })
+			if i < 0 || options[i].CurrentValue == "" {
+				err = errors.New("Antigravity did not report a thinking level for the shared conversation")
+			} else if cfg.ReasoningEffort == "" {
+				cfg.ReasoningEffort = options[i].CurrentValue
+			} else {
+				flow.model.Config.LocalAgent.ReasoningEffort = options[i].CurrentValue
+			}
+		}
+	}
+	if err == nil {
+		options, err = r.client.Configure(ctx, r.state.AgentSessionID, model, cfg.ReasoningEffort, mode)
+	}
 	if err == nil && hosted {
 		err = confirmAgyModel(options, resolved.model)
 	}
@@ -829,14 +850,19 @@ func (r *localAgentRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn,
 	}
 	prepCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	var err error
-	if explicit != nil && parts.execution == nil {
-		// Review must use the live planner, never a restored or new conversation.
+	flow := currentOrchestration(ctx)
+	if explicit != nil && (parts.execution == nil || flow.shared) {
+		// A shared execution or review must continue on the live session.
 		if r.client == nil || !r.client.Alive() {
 			cancel()
-			return failed(errors.New("Antigravity planner is no longer available for review"))
+			return failed(errors.New("Antigravity planner session is no longer available"))
+		}
+		effort := ""
+		if flow.shared {
+			effort = resolved.config.LocalAgent.ReasoningEffort
 		}
 		var options []acp.ConfigOption
-		options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", "", "default")
+		options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", effort, "default")
 		if err == nil {
 			err = confirmAgyModel(options, resolved.model)
 		}
@@ -1132,7 +1158,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		e.commitLocalHostRules(r.hostSecret, hostTurn)
 		r.state.GuideDigests = hostTurn.guideDigests
 	}
-	if parts.execution == nil {
+	if parts.execution == nil || flow.shared {
 		if saveErr := e.store.PutLocalAgentState(context.Background(), r.state); saveErr != nil {
 			return failed(saveErr)
 		}

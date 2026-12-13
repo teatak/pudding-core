@@ -53,7 +53,8 @@ func main() {
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	resumed := false
 	var hostURL string
-	var ephemeral, planned bool
+	var sharedTask string
+	var ephemeral, planned, executedHere bool
 	pendingCommand := ""
 	for scanner.Scan() {
 		var msg struct {
@@ -79,8 +80,8 @@ func main() {
 		case "thread/start", "thread/resume":
 			resumed = msg.Method == "thread/resume"
 			result := map[string]any{"thread": map[string]string{"id": thread}}
-			injectedURL := msg.Params.Config.Servers["pudding_host"].URL
-			if len(msg.Params.Config.Servers) > 0 && (len(msg.Params.Config.Servers) != 1 || injectedURL == "") {
+			hostURL = msg.Params.Config.Servers["pudding_host"].URL
+			if len(msg.Params.Config.Servers) > 0 && (len(msg.Params.Config.Servers) != 1 || hostURL == "") {
 				os.Exit(21)
 			}
 			ephemeral = msg.Params.Ephemeral
@@ -88,7 +89,6 @@ func main() {
 				if ephemeral && resumed || msg.Params.Sandbox != "read-only" || msg.Params.ApprovalPolicy != "never" {
 					os.Exit(9)
 				}
-				hostURL = injectedURL
 				result["sandbox"] = map[string]any{"type": "readOnly", "networkAccess": false}
 				result["approvalPolicy"] = "never"
 			}
@@ -152,10 +152,22 @@ func main() {
 					all += part.Text
 				}
 				revision := strings.HasSuffix(input, host.ReworkPlan)
-				if !ephemeral || hostURL == "" || continued != revision || msg.Params.Model != "fixture-model" || msg.Params.Effort != "low" || !revision && !strings.HasSuffix(input, host.Plan) {
+				if hostURL == "" || msg.Params.Model != "fixture-model" || msg.Params.Effort != "low" || !revision && !strings.HasSuffix(input, host.Plan) {
 					os.Exit(10)
 				}
-				usage(100, 100)
+				if sharedTask != "" {
+					if ephemeral || !planned || !continued || msg.Params.ThreadID != thread {
+						os.Exit(22)
+					}
+					all = host.SharedInput(sharedTask, all)
+					executedHere = true
+					usage(100, 200)
+				} else {
+					if !ephemeral || continued != revision {
+						os.Exit(10)
+					}
+					usage(100, 100)
+				}
 				text("private executor text")
 				receipt, err := host.Execute(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), all)
 				if err != nil {
@@ -177,8 +189,17 @@ func main() {
 				if err != nil || !filepath.IsLocal(rel) || rel == "." || rel == ".codex" {
 					os.Exit(19)
 				}
-				if ephemeral || hostURL == "" || continued || msg.Params.Model != "fixture-model" {
+				if ephemeral || hostURL == "" || continued || (msg.Params.Model != "fixture-model" && msg.Params.Model != "fixture-planner") {
 					os.Exit(13)
+				}
+				if strings.HasSuffix(input, " shared") {
+					if msg.Params.Effort != "high" || msg.Params.ThreadID != thread {
+						os.Exit(23)
+					}
+					sharedTask = input
+				}
+				if strings.HasSuffix(input, " same") && (msg.Params.Effort != "low" || strings.Contains(msg.Params.Input[0].Text, "builtin_handoff_execution")) {
+					os.Exit(24)
 				}
 				if strings.HasPrefix(input, "handoff fixture direct") {
 					if err := host.Direct(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN")); err != nil {
@@ -197,6 +218,9 @@ func main() {
 				text("irrelevant acknowledgement")
 				complete("completed")
 			case input == "Only inspect now" && planned && continued:
+				if sharedTask != "" && (!executedHere || msg.Params.Effort != "high" || msg.Params.ThreadID != thread) {
+					os.Exit(25)
+				}
 				receipt := msg.Params.Input[len(msg.Params.Input)-2].Text
 				if !strings.Contains(receipt, "Pudding execution receipt.") || !strings.Contains(receipt, `"status":"blocked"`) {
 					os.Exit(15)
@@ -207,6 +231,10 @@ func main() {
 				if !planned || !continued || strings.Contains(input, "private executor text") {
 					os.Exit(14)
 				}
+				if sharedTask != "" && (!executedHere || msg.Params.Effort != "high" || msg.Params.ThreadID != thread) {
+					os.Exit(26)
+				}
+				executedHere = false
 				if strings.Contains(input, "fixture gap") {
 					answer, err := host.ReviewGap(hostURL, os.Getenv("PUDDING_MCP_HOST_TOKEN"), input)
 					if err != nil {
@@ -221,7 +249,11 @@ func main() {
 				if !strings.Contains(input, `"status":"completed"`) || !strings.Contains(input, "fixture verified") {
 					os.Exit(14)
 				}
-				usage(120, 220)
+				if sharedTask != "" {
+					usage(120, 320)
+				} else {
+					usage(120, 220)
+				}
 				text("reviewed verified result")
 				complete("completed")
 			case input == "subsession fresh question":

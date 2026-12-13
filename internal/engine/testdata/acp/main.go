@@ -66,6 +66,8 @@ func main() {
 	}
 	var collaboration fixtureCollaboration
 	var planningSession string
+	var sharedTask string
+	var executedHere bool
 	var failReview bool
 	var pending any
 	var formSupported bool
@@ -199,6 +201,13 @@ func main() {
 				if mode != "default" || effort != "low" || model != "flash" || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
 					os.Exit(16)
 				}
+				if sharedTask != "" {
+					if sessionID != planningSession || p.SessionID != planningSession {
+						os.Exit(21)
+					}
+					text = host.SharedInput(sharedTask, text)
+					executedHere = true
+				}
 				receipt, err := host.Execute(collaboration.url, collaboration.token, text)
 				if err != nil {
 					panic(err)
@@ -216,6 +225,10 @@ func main() {
 				continue
 			}
 			if strings.Contains(text, "Pudding execution receipt.") {
+				if sharedTask != "" && (!executedHere || effort != "high" || p.SessionID != planningSession) {
+					os.Exit(22)
+				}
+				executedHere = false
 				if mode != "default" || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
 					os.Exit(17)
 				}
@@ -264,7 +277,17 @@ func main() {
 				}
 				failReview = strings.Contains(text, "handoff fixture retry")
 				planningSession = sessionID
-				if mode != "default" || !strings.Contains(text, "builtin_handoff_execution") || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
+				if strings.HasSuffix(text, " shared") {
+					if model != "flash" || effort != "high" {
+						os.Exit(23)
+					}
+					sharedTask = p.Prompt[len(p.Prompt)-1].Text
+				}
+				if strings.HasSuffix(text, " same") {
+					if effort != "low" || strings.Contains(text, "builtin_handoff_execution") {
+						os.Exit(24)
+					}
+				} else if mode != "default" || !strings.Contains(text, "builtin_handoff_execution") || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
 					os.Exit(9)
 				}
 				if strings.Contains(text, "handoff fixture direct") {

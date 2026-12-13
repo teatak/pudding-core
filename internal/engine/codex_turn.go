@@ -189,7 +189,8 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 	defer release()
 	flow := currentOrchestration(ctx)
 	executor := parts.execution != nil
-	review := explicit != nil && !executor
+	temporary := executor && !flow.shared
+	continueThread := explicit != nil && !temporary
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if err := e.auxCtx.Err(); err != nil {
@@ -200,7 +201,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 	prep, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	var state *store.LocalAgentState
-	if executor {
+	if temporary {
 		state = &rt.executorState
 		state.CWD = cfg.CWD
 	} else {
@@ -232,21 +233,38 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		rt.hostEndpoint == e.localHostEndpoint &&
 		rt.threadID != "" &&
 		rt.threadID == state.AgentSessionID
-	if review && !reuse {
-		return fail(errors.New("Codex planner is no longer available for review"))
+	if continueThread && !reuse {
+		return fail(errors.New("Codex planner thread is no longer available"))
 	}
-	if executor && !reuse && state.AgentSessionID != "" {
+	if temporary && !reuse && state.AgentSessionID != "" {
 		return fail(errors.New("Codex execution thread is no longer available for this plan revision"))
 	}
-	if flow != nil && !review && (!executor || rt.client == nil) {
+	if flow != nil && !continueThread && (!temporary || rt.client == nil) {
 		models, err := e.codexAccounts.Models(prep, cfg.AccountID)
 		if err != nil {
 			return fail(err)
 		}
-		if !slices.ContainsFunc(models, func(m acp.CatalogModel) bool {
-			return m.ID == resolved.model && (cfg.ReasoningEffort == "" || slices.ContainsFunc(m.ReasoningOptions, func(option acp.Choice) bool { return option.Value == cfg.ReasoningEffort }))
-		}) {
+		index := slices.IndexFunc(models, func(m acp.CatalogModel) bool { return m.ID == resolved.model })
+		if index < 0 {
 			return fail(errors.New("selected Codex model or reasoning effort is unavailable"))
+		}
+		model := models[index]
+		roles := []*provider.LocalAgentConfig{cfg}
+		if flow.shared {
+			roles = append(roles, flow.model.Config.LocalAgent)
+		}
+		for _, role := range roles {
+			// turn/start retains the last effort. Send an explicit level on
+			// every shared phase, including the return to the planner.
+			if flow.shared && role.ReasoningEffort == "" {
+				role.ReasoningEffort = model.DefaultReasoning
+				if role.ReasoningEffort == "" {
+					return fail(errors.New("Codex did not report a default reasoning effort"))
+				}
+			}
+			if role.ReasoningEffort != "" && !slices.ContainsFunc(model.ReasoningOptions, func(option acp.Choice) bool { return option.Value == role.ReasoningEffort }) {
+				return fail(errors.New("selected Codex model or reasoning effort is unavailable"))
+			}
 		}
 	}
 	var cli *codexruntime.Client
@@ -267,7 +285,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 			return fail(err)
 		}
 		if flow != nil {
-			thread, err = cli.HostedThread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, executor)
+			thread, err = cli.HostedThread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, temporary)
 		} else {
 			thread, err = cli.Thread(prep, state.AgentSessionID, cfg.CWD, resolved.model, e.localHostEndpoint, session.ApprovalMode)
 		}
@@ -300,7 +318,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		}
 	}()
 	state.AgentSessionID = thread
-	if !executor {
+	if !temporary {
 		if err = e.store.PutLocalAgentState(ctx, state); err != nil {
 			closeRuntime = true
 			return fail(err)
@@ -430,7 +448,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 	if err == nil && (result.Status == "completed" || result.Status == "interrupted") {
 		state.LastTurnID = turnID
 	}
-	if !executor {
+	if !temporary {
 		if saveErr := e.store.PutLocalAgentState(context.Background(), state); saveErr != nil {
 			closeRuntime = true
 			return fail(saveErr)

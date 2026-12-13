@@ -172,6 +172,19 @@ func Execute(url, token, input string) (string, error) {
 	return VerifyNotes(url, token, "verified")
 }
 
+// A reused process already saw the user message during planning. Supply it
+// from fixture memory only, never from a duplicate in the execution prompt.
+func SharedInput(user, request string) string {
+	if strings.Contains(request, "handoff fixture ") || strings.Contains(request, "private lead history") ||
+		!strings.Contains(request, "builtin_submit_review") {
+		panic("shared executor received replayed input or lacked review instructions")
+	}
+	if strings.HasSuffix(request, ReworkPlan) {
+		return request
+	}
+	return user + "\n" + request
+}
+
 func VerifyNotes(url, token, want string) (string, error) {
 	blocks, err := Call(url, token, "builtin_file_slice", map[string]string{"scope": "project", "path": "notes.txt"})
 	if err != nil || !strings.Contains(blocks[0], want) {

@@ -431,6 +431,12 @@ func toolReplayedInHistory(mode store.AgentMode, name string, allowedTools map[s
 	if name == tool.SetNextPrompt || name == tool.SetTurnTopic || name == "builtin_plan_update" {
 		return false
 	}
+	// The handoff pair carries the actual plan and verified receipt. Keep it
+	// in Code history even when this phase or follow-up cannot delegate.
+	// This only projects messages. It never adds a callable tool.
+	if name == tool.HandoffExecution && mode == store.ModeCode && len(allowedTools) > 0 {
+		return true
+	}
 	if allowedTools != nil {
 		_, ok := allowedTools[name]
 		return ok

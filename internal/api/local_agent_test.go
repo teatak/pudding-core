@@ -276,8 +276,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		if r.URL.Path != "/v1/models" {
 			return nil, fmt.Errorf("unexpected Codex catalog path")
 		}
+		extra := ""
+		if model == "fixture-model" {
+			extra = `,{"slug":"fixture-planner","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}`
+		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
-			fmt.Sprintf(`{"models":[{"slug":%q,"display_name":"Fixture Codex","visibility":"list","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}]}]}`, model),
+			fmt.Sprintf(`{"models":[{"slug":%q,"display_name":"Fixture Codex","visibility":"list","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}%s]}`, model, extra),
 		))}, nil
 	})
 	t.Cleanup(func() { http.DefaultTransport = upstream })
@@ -363,7 +367,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		t.Setenv("PUDDING_TEST_ACP_RPC_LOG", filepath.Join(home, "planner.log"))
 		db, events := storetest.New(t), event.NewHub()
 		runner := tool.NewBuiltinRunner(tool.WithHomeDir(home))
-		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "fixture", DisplayName: "fixture", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "api"}}}); err != nil {
+		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "fixture", DisplayName: "fixture", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "api"}, {ID: "api-planner"}}}); err != nil {
 			t.Fatal(err)
 		}
 		host := engine.New(db, events, registry.Static(orchestrationClient{}), db, engine.WithTools(runner), engine.WithAttachmentHome(home), engine.WithCodexAccounts(codex))
@@ -383,6 +387,11 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		var cases []scenario
 		for _, lead := range sources {
+			if lead != api {
+				for _, action := range []string{"shared-apply", "shared-rework", "shared-steer", "same-direct"} {
+					cases = append(cases, scenario{lead, lead, action})
+				}
+			}
 			for _, worker := range sources {
 				for _, action := range []string{"apply", "direct", "takeover", "rework"} {
 					cases = append(cases, scenario{lead, worker, action})
@@ -397,8 +406,10 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			}
 		}
 		for _, test := range cases {
-			lead, worker, action := test.lead, test.worker, test.action
-			name := lead.name + "-to-" + worker.name + "-" + action
+			lead, worker := test.lead, test.worker
+			action, shared := strings.CutPrefix(test.action, "shared-")
+			action, same := strings.CutPrefix(action, "same-")
+			name := lead.name + "-to-" + worker.name + "-" + test.action
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(engine.WithRequestSource(context.Background(), "desktop"), 12*time.Second)
 				defer cancel()
@@ -412,6 +423,27 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				}
 				sess := &store.Session{ID: sid, ProjectID: sid, Provider: lead.provider, Model: lead.model, ApprovalMode: store.ApprovalAsk,
 					ExecutionModel: &store.ExecutionModel{Provider: worker.provider, Model: worker.model, ReasoningEffort: worker.effort}}
+				input := "handoff fixture " + action
+				switch {
+				case shared:
+					sess.ReasoningModelKey, sess.ReasoningEffort = lead.provider+":"+lead.model, "high"
+					// With one level unspecified, pin the adapter's default
+					// before switching and restore it on every revision.
+					if action == "rework" {
+						if lead == agy {
+							sess.ReasoningEffort = "" // ACP starts at high.
+						} else {
+							sess.ExecutionModel.ReasoningEffort = "" // Codex defaults to low.
+						}
+					}
+					input += " shared"
+				case same:
+					sess.ReasoningModelKey, sess.ReasoningEffort = lead.provider+":"+lead.model, worker.effort
+					input += " same"
+				case lead == worker:
+					// Keep the isolated, same-source fixture matrix on distinct models.
+					sess.Model = map[source]string{api: "api-planner", agy: "pro", cli: "fixture-planner"}[lead]
+				}
 				if action == "unfinished" {
 					sess.ApprovalMode = store.ApprovalFull
 				}
@@ -433,7 +465,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				sub, unsubscribe := events.Subscribe(sid)
 				defer unsubscribe()
 				var livePlan, livePatch string
-				res, err := host.Submit(ctx, engine.SubmitInput{SessionID: sid, ClientMessageID: "run", Text: "handoff fixture " + action})
+				res, err := host.Submit(ctx, engine.SubmitInput{SessionID: sid, ClientMessageID: "run", Text: input})
 				if err != nil || res.Queued != (action == "queue") {
 					t.Fatalf("submit %v %v", res, err)
 				}
@@ -603,7 +635,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 						codexPlan := store.TurnTokenUsage{InputUncachedTokens: 132, InputCachedTokens: 44, CacheCreationTokens: 22, OutputContentTokens: 11, OutputReasoningTokens: 11}
 						codexWork := store.TurnTokenUsage{InputUncachedTokens: 60, InputCachedTokens: 20, CacheCreationTokens: 10, OutputContentTokens: 5, OutputReasoningTokens: 5}
 						want := []store.TurnRoleUsage{
-							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: lead.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan}[lead]},
+							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: sess.Model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan}[lead]},
 							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexWork}[worker]},
 						}
 						if !slices.EqualFunc(usage.LastTurnRoleUsage, want, func(a, b store.TurnRoleUsage) bool {

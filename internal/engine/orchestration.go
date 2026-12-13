@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	handoffExecutionTool = "builtin_handoff_execution"
+	handoffExecutionTool = tool.HandoffExecution
 	submitReviewTool     = "builtin_submit_review"
 	legacyExitPlanTool   = "builtin_exit_plan_mode" // Saved turns only.
 	maxHandoffs          = 2                        // Initial execution and one targeted revision per user request.
@@ -35,13 +35,13 @@ If a decision depends on an unknown project rule or behavior, check the relevant
 
 const reviewInstruction = `
 
-Check the receipt against each requirement and the latest user guidance. A complete receipt can suffice for wording or cosmetic changes.
+You are the planning model again. Check the receipt against each requirement and the latest user guidance. A complete receipt can suffice for wording or cosmetic changes.
 For behavior changes, independently inspect the final diff or source and relevant test assertions, even when tests passed. Start with builtin_git_diff or builtin_file_slice. Trace alternate entry points and edge cases, especially where permissions or saved state could change.
 Investigate missing or conflicting evidence. Reuse passing checks and run targeted tests only as needed. Distinguish inspection from testing. Resolve gaps or report what remains unverified.
 Stop for user decisions and never repeat completed work or an unchanged failed plan.`
 
 const handoffInstruction = `
-Call builtin_handoff_execution alone to hand off. The executor gets this turn's user instructions but no prior chat. Give a concise, self-contained Markdown plan with key findings and their sources, decisions, constraints, prior progress, targets, steps, checks and stop conditions. Give lookup steps for remaining implementation details. Do not copy file contents or logs. A plan grants no permissions. Never bypass a denial. Only report verified results.`
+Call builtin_handoff_execution alone to hand off. Always provide a complete, self-contained Markdown plan, even in a shared conversation. Include key findings and their sources, relevant prior decisions, constraints, progress, targets, steps, checks and stop conditions. Give lookup steps for remaining implementation details. Do not copy file contents or logs. A plan grants no permissions. Never bypass a denial. Only report verified results.`
 
 func (s handoffState) leadInstruction() string {
 	switch {
@@ -83,6 +83,31 @@ type executionSnapshot struct {
 
 func hasExecutionModel(s *store.Session) bool {
 	return initialMode(s) == store.ModeCode && s.AssistantSessionID == "" && s.ExecutionModel != nil && !s.ExecutionModel.Disabled
+}
+
+// Decide before queueing. An identical selection runs the ordinary tool loop,
+// without clearing the user's saved executor or creating a second role.
+func needsHandoff(s *store.Session, lead *resolvedModel, requested string) bool {
+	if !hasExecutionModel(s) {
+		return false
+	}
+	m := s.ExecutionModel
+	return lead.providerName != m.Provider || lead.model != m.Model ||
+		activeReasoningEffort(requested, s, lead) != m.ReasoningEffort
+}
+
+// Use the admitted snapshots, including the pinned local account. Matching
+// display names across profiles or transports never share a conversation.
+func (lead *resolvedModel) sharesExecutionContext() bool {
+	m := lead.execution
+	if m == nil || lead.providerName != m.Provider || lead.model != m.Model || lead.protocol != m.Protocol {
+		return false
+	}
+	a, b := lead.config.LocalAgent, m.Config.LocalAgent
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.AccountID == b.AccountID && a.CWD == b.CWD
 }
 
 func (e *Engine) configureExecution(ctx context.Context, s *store.Session, lead *resolvedModel) error {
@@ -218,6 +243,8 @@ func activeExecution(ctx context.Context) *orchestration {
 type orchestration struct {
 	plan          string
 	call          tool.Call
+	shared        bool
+	client        provider.Client // Original API client for a shared conversation.
 	executor      hostedRuntime
 	active        *activeTurn
 	model         *executionSnapshot
@@ -621,9 +648,12 @@ func (e *Engine) executionUserMessages(ctx context.Context, sid, tid string) ([]
 }
 
 func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, plan string) (report executionReport, err error) {
-	users, err := e.executionUserMessages(ctx, sid, tid)
-	if err != nil {
-		return report, err
+	var users []*store.Message
+	if !o.shared {
+		users, err = e.executionUserMessages(ctx, sid, tid)
+		if err != nil {
+			return report, err
+		}
 	}
 	if reason := o.stopReason(); reason != "" {
 		return executionReport{Status: "blocked", Summary: reason}, nil
@@ -632,26 +662,31 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 	if acp.IsProvider(m.Provider) {
 		return e.executeHostedPlan(ctx, o, sid, tid, plan, users[o.userCount:])
 	}
-	client, err := e.resolver.Resolve(ctx, m.Provider)
-	if err != nil {
-		return report, fmt.Errorf("execution provider unavailable: %w", err)
+	client := o.client
+	if !o.shared {
+		client, err = e.resolver.Resolve(ctx, m.Provider)
+		if err != nil {
+			return report, fmt.Errorf("execution provider unavailable: %w", err)
+		}
 	}
 	defs, err := e.toolDefinitions(ctx, sid, store.ModeCode)
 	if err != nil {
 		return report, err
 	}
 	defs = executionTools(defs)
-	// Only the user's messages for this turn and the plan cross the boundary.
 	base, err := e.builder.BuildForProviderWithHistory(ctx, sid, m.Provider, m.Model, string(store.ModeCode), defs, users[o.userCount:], m.Config, store.ContextCooling{})
 	if err != nil {
 		return report, err
 	}
 	base.System += executionInstruction
 	base.Tools, base.Config = defs, m.Config
-	input := "Implementation plan from the planner\n\n" + plan
-	// Commit inputs only with a response. An unsent oversized plan must
-	// never be part of a subsequent revision.
-	history := append(o.history, executionBlock{kind: executionUser, messages: base.Messages}, executionText(executionPlan, provider.RoleUser, input))
+	history := o.history
+	if !o.shared {
+		// Only an isolated executor needs a copy of user input and the plan.
+		// Commit it with a response so an unsent plan cannot leak into a revision.
+		input := "Implementation plan from the planner\n\n" + plan
+		history = append(history, executionBlock{kind: executionUser, messages: base.Messages}, executionText(executionPlan, provider.RoleUser, input))
+	}
 	base.Messages = nil
 	threshold := compactTrigger(m.Config, e.autoCompactThresholdPercent(ctx))
 	if o.nativeCallIDs == nil {

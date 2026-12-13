@@ -521,7 +521,7 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		return nil, err
 	}
 	resolved.mode = initialMode(sess)
-	if hasExecutionModel(sess) && parentID == "" && (kind != "system" || in.retryOfTurnID != "") {
+	if needsHandoff(sess, resolved, in.ReasoningEffort) && parentID == "" && (kind != "system" || in.retryOfTurnID != "") {
 		if err := e.configureExecution(ctx, sess, resolved); err != nil {
 			return nil, err
 		}
@@ -715,7 +715,7 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 		return e.localUsage(ctx, sessionID, resolved.providerName, resolved.localAccountID)
 	}
 	mode := initialMode(sess)
-	req, err := e.buildRoleRequest(ctx, sessionID, resolved, mode, hasExecutionModel(sess))
+	req, err := e.buildRoleRequest(ctx, sessionID, resolved, mode, needsHandoff(sess, resolved, ""))
 	if err != nil {
 		return nil, err
 	}
@@ -1068,6 +1068,7 @@ func (r *resolvedModel) applyReasoningEffort(value string) error {
 			r.config.ProviderOptions.Anthropic = map[string]any{}
 		}
 		outputConfig, _ := r.config.ProviderOptions.Anthropic["output_config"].(map[string]any)
+		outputConfig = cloneOptions(outputConfig)
 		if outputConfig == nil {
 			outputConfig = map[string]any{}
 		}
@@ -1460,10 +1461,13 @@ func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved
 	defer e.wg.Done()
 	ctx = context.WithValue(ctx, parentTurnModelKey{}, resolved)
 	if resolved.execution != nil {
-		flow := &orchestration{active: active, model: resolved.execution}
+		flow := &orchestration{active: active, model: resolved.execution, shared: resolved.sharesExecutionContext()}
+		if flow.shared {
+			flow.client = client
+		}
 		ctx = context.WithValue(ctx, orchestrationKey{}, flow)
 		defer func() {
-			if flow.executor != nil {
+			if flow.executor != nil && !flow.shared {
 				flow.executor.closeExecutor(e)
 			}
 		}()
@@ -1681,6 +1685,7 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 
 	var repeatedFailures repeatedToolFailures
 	var continuations []provider.Continuation
+	flow := currentOrchestration(ctx)
 	providerCallIndex := 0
 	coolingChecked := false
 	for {
@@ -1743,6 +1748,7 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 		}
 		requestLogger := slog.With("requestKind", "tool_loop", "sessionID", sessionID, "turnID", turnID,
 			"provider", resolved.providerName, "model", resolved.model, "providerCallIndex", providerCallIndex)
+		outputStart := len(parts.parts)
 		parts.BeginProviderCall(providerCallIndex)
 		providerCallIndex++
 		estimate, err := contextbuilder.EstimateRequest(req, resolved.protocol)
@@ -1841,6 +1847,12 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 		}
 		calls := parts.PendingToolCalls()
 		resultOffset := len(parts.parts)
+		sharedPlan := flow != nil && flow.shared && len(calls) == 1 && calls[0].Name == handoffExecutionTool
+		if sharedPlan {
+			call := calls[0]
+			call.SessionID, call.TurnID = sessionID, turnID
+			flow.startSharedPlan(req, call, parts.PartsRange(outputStart, resultOffset), continuation, e.attachmentHome)
+		}
 		status, msg, nextMode, changed := e.executePendingTools(ctx, sessionID, turnID, currentMode, baseReq.Tools, parts)
 		if status != store.TurnRunning {
 			return status, msg, currentMode
@@ -1882,6 +1894,13 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 		}
 		if changed {
 			messages := baseReq.Messages
+			if sharedPlan {
+				// The shared prefix already contains the planner's output, the
+				// plan and all execution steps. Start a fresh accumulator for review.
+				messages = flow.sharedReview(parts.parts[resultOffset])
+				parts.Reset()
+				continuations = nil
+			}
 			baseReq, err = e.buildProviderRequest(ctx, sessionID, resolved, currentMode)
 			if err != nil {
 				return failed(fmt.Sprintf("build context: %v", err))
@@ -2331,7 +2350,7 @@ func (e *Engine) recordUsage(
 		}
 	}
 	in := usageRecord(turnID, providerName, model, usage, requestCount)
-	in.AccountingOnly = execution != nil
+	in.AccountingOnly = execution != nil && !execution.shared
 	in.TurnRole = turnUsageRole(ctx)
 	in.EstimatedInputTokens = estimatedInputTokens
 	e.recordUsageInput(ctx, sessionID, in)

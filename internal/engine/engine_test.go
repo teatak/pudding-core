@@ -1216,7 +1216,8 @@ func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.CreateSession(ctx, &store.Session{ID: sid, Title: "Usage", Provider: profile, Model: model, ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession,
-		ExecutionModel: &store.ExecutionModel{Provider: profile, Model: model}}); err != nil {
+		ReasoningEffort: "high", ReasoningModelKey: profile + ":" + model,
+		ExecutionModel: &store.ExecutionModel{Provider: profile, Model: model, ReasoningEffort: "low"}}); err != nil {
 		t.Fatal(err)
 	}
 	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode}}, result: tool.Result{Ok: true, Content: "verified"}}
@@ -1236,6 +1237,9 @@ func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
 			return nil, fmt.Errorf("unexpected model %q", req.Model)
 		}
 		if strings.Contains(req.System, executionInstruction) {
+			if req.Config.OpenAIOptions()["reasoning_effort"] != "low" {
+				return nil, errors.New("execution did not switch effort")
+			}
 			execution++
 			switch execution {
 			case 1:
@@ -1251,6 +1255,9 @@ func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
 					provider.Chunk{Done: true, Finish: provider.FinishToolCalls}), nil
 			}
 		} else {
+			if req.Config.OpenAIOptions()["reasoning_effort"] != "high" {
+				return nil, errors.New("planner effort was not restored")
+			}
 			planning++
 			switch planning {
 			case 1, 2:
@@ -1268,7 +1275,7 @@ func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
 				if !slices.ContainsFunc(req.Messages, func(msg provider.Message) bool {
 					return slices.ContainsFunc(msg.Parts, func(part provider.Part) bool {
 						var receipt executionReport
-						return part.Type == provider.PartToolResult && part.Name == handoffExecutionTool && part.Ok &&
+						return part.Type == provider.PartToolResult && part.Name == submitReviewTool && part.Ok &&
 							json.Unmarshal([]byte(part.Content), &receipt) == nil && receipt.Status == "completed" &&
 							receipt.Summary == "verified" && slices.Equal(receipt.Verification, []string{runner.calls[0].CallID})
 					})
@@ -1296,6 +1303,16 @@ func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
 		return msg.Role == store.RoleAssistant && msg.Text == "Accepted"
 	}) {
 		t.Fatalf("turn did not save the planner's final acceptance: %+v", turn.Messages)
+	}
+	if !slices.ContainsFunc(turn.Messages, func(msg *store.Message) bool {
+		return slices.ContainsFunc(msg.Parts, func(p store.ContentPart) bool {
+			var receipt executionReport
+			return p.Type == store.ContentPartToolResult && p.Name == handoffExecutionTool && p.Ok &&
+				json.Unmarshal([]byte(p.Content), &receipt) == nil && receipt.Status == "completed" &&
+				receipt.Summary == "verified" && slices.Equal(receipt.Verification, []string{runner.calls[0].CallID})
+		})
+	}) {
+		t.Fatal("the checked receipt was not paired with the original handoff")
 	}
 	u, err := eng.SessionUsage(ctx, sid)
 	total := store.TurnTokenUsage{InputUncachedTokens: 420, InputCachedTokens: 84, CacheCreationTokens: 12, OutputContentTokens: 32, OutputReasoningTokens: 18}
@@ -1664,6 +1681,117 @@ func TestOrchestrationProviderHandoff(t *testing.T) {
 	}
 	if strings.Contains(requests[3], "private-wire-") || !strings.Contains(requests[3], "wire-checked") || !strings.Contains(requests[3], `"tool_call_id":"handoff"`) {
 		t.Fatal("OpenAI did not receive an isolated, paired receipt")
+	}
+}
+
+func TestOrchestrationSharedAPIHistory(t *testing.T) {
+	ctx := t.Context()
+	db := storetest.New(t)
+	const sid, model = "shared-api", "gemini-4-neon"
+	if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "api", Protocol: "google", Models: []store.ProviderModel{{ID: model}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, Title: "Shared", Provider: "api", Model: model,
+		ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession, ReasoningModelKey: "api:" + model, ReasoningEffort: "low",
+		ExecutionModel: &store.ExecutionModel{Provider: "api", Model: model, ReasoningEffort: "low"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise signed function calls on the real Google adapter. The first
+	// request is identical on both sides. Override only the planner for
+	// one turn, then follow up at the saved effort using canonical history.
+	var requests []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		body := string(raw)
+		requests = append(requests, body)
+		var part string
+		switch len(requests) {
+		case 1:
+			part = `{"text":"prior-agreement-41"}`
+		case 2:
+			part = `{"thoughtSignature":"planning-read","functionCall":{"name":"builtin_file_slice","args":{"scope":"project","path":"notes.txt"}}}`
+		case 3:
+			part = `{"thoughtSignature":"plan-signature","functionCall":{"name":"builtin_handoff_execution","args":{"plan":"# Inspect notes\nRead notes.txt only.\n\n## Verify\nCheck marker 47."}}}`
+		case 4:
+			part = `{"thoughtSignature":"work-signature","functionCall":{"name":"builtin_file_slice","args":{"scope":"project","path":"notes.txt"}}}`
+		case 5:
+			_, tail, ok := strings.Cut(body, "[verification ID: ")
+			id, _, closed := strings.Cut(tail, "]")
+			if !ok || !closed || strings.Count(body, "[verification ID: ") != 1 {
+				t.Error("expected evidence only from this execution")
+				return
+			}
+			part = fmt.Sprintf(`{"thoughtSignature":"review-signature","functionCall":{"name":"builtin_submit_review","args":{"status":"completed","summary":"shared-verification","verification":[%q],"remaining":[]}}}`, id)
+		case 6:
+			part = `{"text":"accepted"}`
+		case 7:
+			part = `{"text":"remembered"}`
+		default:
+			t.Error("unexpected request")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: "+`{"candidates":[{"content":{"parts":[%s]},"finishReason":"STOP"}]}`+"\n\n", part)
+	}))
+	defer srv.Close()
+	runner := &recordingToolRunner{defs: []provider.ToolDef{{Name: tool.FileSlice, Capability: store.ModeCode, InputSchema: json.RawMessage(`{"type":"object"}`)}}, result: tool.Result{Ok: true, Content: "notes-marker-47"}}
+	eng := New(db, event.NewHub(), mapResolver{"api": google.New(google.Config{BaseURL: srv.URL, HTTPClient: srv.Client()})}, db, WithTools(runner), WithAttachmentHome(t.TempDir()))
+	defer eng.Stop()
+	for _, in := range []SubmitInput{
+		{SessionID: sid, ClientMessageID: "direct", Text: "Remember the agreement."},
+		{SessionID: sid, ClientMessageID: "plan", Text: "Check notes per agreement.", ReasoningEffort: "high"},
+		{SessionID: sid, ClientMessageID: "follow-up", Text: "What did we check?"},
+	} {
+		res, err := eng.Submit(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Wait()
+		turn, err := db.GetConversationTurn(ctx, sid, res.TurnID)
+		if err != nil || turn.Status != store.TurnCompleted {
+			t.Fatalf("turn %+v, err=%v", turn, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 7 || len(runner.calls) != 2 || strings.Contains(requests[0], handoffExecutionTool) || strings.Contains(requests[0], submitReviewTool) {
+		t.Fatalf("unexpected routing: %d requests, %d reads", len(requests), len(runner.calls))
+	}
+	for i, effort := range []string{"LOW", "HIGH", "HIGH", "LOW", "LOW", "HIGH", "LOW"} {
+		if !strings.Contains(requests[i], `"thinkingLevel":"`+effort+`"`) {
+			t.Fatalf("request %d should run at %s", i+1, effort)
+		}
+	}
+	for _, body := range requests[3:6] {
+		for _, marker := range []string{"prior-agreement-41", "Check notes per agreement.", "planning-read", "plan-signature", `# Inspect notes\nRead notes.txt only.\n\n## Verify\nCheck marker 47.`} {
+			if strings.Count(body, marker) != 1 {
+				t.Fatalf("missing or repeated shared context %q", marker)
+			}
+		}
+	}
+	review := requests[5]
+	if strings.Count(review, "notes-marker-47") != 2 || !strings.Contains(review, "work-signature") || !strings.Contains(review, "review-signature") ||
+		!strings.Contains(review, `"functionResponse":{"name":"builtin_submit_review"`) || !strings.Contains(review, `\"status\":\"completed\"`) {
+		t.Fatal("review lost the executor's signed exchanges or checked receipt")
+	}
+	var wire struct{ Contents, Tools json.RawMessage }
+	if err := json.Unmarshal([]byte(requests[6]), &wire); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(wire.Tools, []byte(handoffExecutionTool)) || bytes.Contains(wire.Tools, []byte(submitReviewTool)) {
+		t.Fatal("prior handoff must not enable delegation on an identical-effort follow-up")
+	}
+	followUp := string(wire.Contents)
+	if strings.Count(followUp, "shared-verification") != 1 || !strings.Contains(followUp, "Check marker 47.") ||
+		!strings.Contains(followUp, `"functionResponse":{"name":"builtin_handoff_execution"`) || strings.Contains(followUp, "work-signature") {
+		t.Fatal("follow-up must retain the plan and checked receipt without replaying the execution loop")
 	}
 }
 

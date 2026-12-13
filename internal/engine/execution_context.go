@@ -35,6 +35,75 @@ func executionText(kind executionBlockKind, role provider.Role, text string) exe
 	return executionBlock{kind: kind, messages: []provider.Message{{Role: role, Text: text, Parts: []provider.Part{{Type: provider.PartText, Text: text}}}}}
 }
 
+// In a shared API conversation the handoff call already contains the complete
+// Markdown document. Pair it with an acknowledgement on the wire before any
+// execution calls. The transcript still pairs it with the final checked receipt.
+func (o *orchestration) startSharedPlan(req provider.Request, call tool.Call, output []store.ContentPart, continuation *provider.Continuation, home string) {
+	output = append(output, store.ContentPart{
+		Type: store.ContentPartToolResult, Name: call.Name, CallID: call.CallID, Ok: true,
+		Content: "Plan accepted. You are now the executor. Follow the complete Markdown plan in this call and submit your review.",
+	})
+	var state []provider.Continuation
+	if continuation != nil {
+		state = []provider.Continuation{*continuation}
+	}
+	plan := requestMessagesWithTurnParts(nil, output, state, call.SessionID, call.TurnID, home, req.Config, false)
+	o.history = executionHistory{
+		{kind: executionUser, messages: req.Messages},
+		{kind: executionPlan, messages: plan},
+	}
+}
+
+// Continue from the executor's actual exchanges, including signed messages.
+// A failure before the first exchange replaces the provisional acknowledgement.
+// A later interruption may have no submission to pair.
+func (o *orchestration) sharedReview(receipt store.ContentPart) []provider.Message {
+	target := submitReviewTool
+	if o.history[len(o.history)-1].kind == executionPlan {
+		target = handoffExecutionTool
+	}
+	messages := o.executionMessages(o.history, false)
+	o.history = nil
+	last := &messages[len(messages)-1]
+	for i := range last.Parts {
+		p := &last.Parts[i]
+		if p.Type == provider.PartToolResult && p.Name == target {
+			p.Content, p.Ok = contextbuilder.EscapeSourceText(receipt.Content), receipt.Ok
+			return messages
+		}
+	}
+	return append(messages, provider.Message{Role: provider.RoleUser, Text: "Pudding execution receipt.\n" + contextbuilder.EscapeSourceText(receipt.Content)})
+}
+
+func (o *orchestration) executionMessages(h executionHistory, showVerificationIDs bool) []provider.Message {
+	var messages []provider.Message
+	for i, b := range h {
+		// A generated summary has no signed reasoning. Separate it
+		// from the next native tool call, without modifying history.
+		if b.kind == executionBatch && i > 0 && h[i-1].kind == executionSummary {
+			messages = append(messages, provider.Message{Role: provider.RoleUser, Text: "Resume the current plan, respecting the user's original constraints."})
+		}
+		batch := cloneProviderMessages(b.messages)
+		if b.kind == executionBatch {
+			for _, message := range batch {
+				for j := range message.Parts {
+					part := &message.Parts[j]
+					// Only advertise evidence from the current execution.
+					// A later revision must get fresh verification IDs.
+					if showVerificationIDs && part.Type == provider.PartToolResult && CanVerifyExecution(part.Name, part.Ok) {
+						part.Content = "[verification ID: " + part.CallID + "]\n" + part.Content
+					}
+					if native := o.nativeCallIDs[part.CallID]; native != "" {
+						part.CallID = native
+					}
+				}
+			}
+		}
+		messages = append(messages, batch...)
+	}
+	return messages
+}
+
 // Only the current plan and user instructions are authoritative. Retain
 // registered skills for live resolution, never bake their bodies into memory.
 func (h executionHistory) partition() (old, kept executionHistory, insertAt int) {
@@ -109,32 +178,10 @@ func (e *Engine) prepareExecutionRequest(ctx context.Context, sid, tid string, o
 	}
 	project := func(h executionHistory) (executionRequest, error) {
 		req := base
-		for i, b := range h {
-			// A generated summary has no signed reasoning. Separate it
-			// from the next native tool call, without modifying history.
-			if b.kind == executionBatch && i > 0 && h[i-1].kind == executionSummary {
-				req.Messages = append(req.Messages, provider.Message{Role: provider.RoleUser, Text: "Resume the current plan, respecting the user's original constraints."})
-			}
-			req.Messages = append(req.Messages, b.messages...)
-		}
+		req.Messages = o.executionMessages(h, true)
 		req, err := e.builder.ResolveSkillReferences(ctx, sid, string(store.ModeCode), req)
 		if err != nil {
 			return executionRequest{}, err
-		}
-		// Some protocols omit call IDs from function results.
-		req.Messages = cloneProviderMessages(req.Messages)
-		for _, message := range req.Messages {
-			for i := range message.Parts {
-				part := &message.Parts[i]
-				if part.Type == provider.PartToolResult && CanVerifyExecution(part.Name, part.Ok) {
-					part.Content = "[verification ID: " + part.CallID + "]\n" + part.Content
-				}
-				// Only the provider's wire messages use native IDs. The receipt,
-				// compact history, approvals and UI share the transcript IDs.
-				if native := o.nativeCallIDs[part.CallID]; native != "" {
-					part.CallID = native
-				}
-			}
 		}
 		estimate, err := contextbuilder.EstimateRequest(req, m.Protocol)
 		if err != nil {
