@@ -574,6 +574,9 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 								planID = p.CallID
 							}
 							if p.Type == store.ContentPartToolResult && p.CallID == planID && p.Ok == (applied || action == "revise" && planID == "revision") {
+								if action == "steer" && p.SummaryKind != tool.SummaryHandoffSteered {
+									t.Fatalf("steered handoff has summary kind %q", p.SummaryKind)
+								}
 								results++
 							}
 						}

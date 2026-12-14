@@ -856,6 +856,95 @@ func TestLocalAgentConversation(t *testing.T) {
 	}
 }
 
+func TestNativeAgentCommandReview(t *testing.T) {
+	e, db, _ := newCodexFixtureEngine(t)
+	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	for _, tc := range []struct {
+		name, provider, model, callID, option, decision string
+		reviewer                                        *store.ApprovalModel
+	}{
+		{"codex with agy reviewer", codexaccount.Provider, "fixture-model", "codex:fixture-item", "accept", "allow", &store.ApprovalModel{Enabled: true, Provider: acp.Provider, Model: "flash"}},
+		{"codex asks user", codexaccount.Provider, "fixture-model", "codex:fixture-item", "accept", "ask", &store.ApprovalModel{Enabled: true}},
+		{"agy allows once", acp.Provider, "flash", "acp:fixture-call", "allow-this", "allow", &store.ApprovalModel{Enabled: true}},
+		{"agy without review", acp.Provider, "flash", "acp:fixture-call", "allow-this", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 15*time.Second)
+			defer cancel()
+			sid := store.NewID("s")
+			if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: tc.provider, Model: tc.model, ApprovalMode: store.ApprovalAuto, ApprovalModel: tc.reviewer}); err != nil {
+				t.Fatal(err)
+			}
+			events, unsubscribe := e.hub.Subscribe(sid)
+			defer unsubscribe()
+			sent, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "one", Text: "command-permission-test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Cancel(sid)
+			var manual bool
+			var final *event.ToolApproval
+		wait:
+			for {
+				select {
+				case ev := <-events:
+					switch ev.Kind {
+					case event.ApprovalRequested:
+						var payload struct{ ModelReview *event.ToolReview }
+						if manual || tc.decision == "allow" || ev.CallID != tc.callID || ev.ApprovalKind != ApprovalKindAgentPermission || json.Unmarshal(ev.Payload, &payload) != nil {
+							t.Fatalf("unexpected pending approval: %s", ev.Payload)
+						}
+						if tc.decision == "ask" && (payload.ModelReview == nil || payload.ModelReview.Reason != "Host access needs confirmation.") {
+							t.Fatalf("missing reason: %s", ev.Payload)
+						}
+						manual = true
+						if _, err := e.ResolveLocalPermission(ctx, sid, ev.ApprovalID, tc.option); err != nil {
+							t.Fatal(err)
+						}
+					case event.TurnTool:
+						if ev.CallID == tc.callID && ev.Ok != nil {
+							final = ev.Approval
+						}
+					case event.TurnCompleted, event.TurnFailed, event.TurnCancelled:
+						break wait
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			turn, err := db.GetConversationTurn(ctx, sid, sent.TurnID)
+			if err != nil || turn.Status != store.TurnCompleted {
+				t.Fatalf("turn %+v: %v", turn, err)
+			}
+			var saved *event.ToolApproval
+			var response string
+			for _, message := range turn.Messages {
+				if message.Role == store.RoleAssistant {
+					response += store.TextFromParts(message.Parts)
+				}
+				for _, part := range message.Parts {
+					if part.Type == store.ContentPartToolResult && part.CallID == tc.callID {
+						saved = part.Approval
+					}
+				}
+			}
+			if !strings.HasSuffix(response, "decision "+tc.option) && !strings.Contains(response, `"optionId":"`+tc.option+`"`) {
+				t.Fatalf("wrong native decision: %s", response)
+			}
+			if manual != (tc.decision != "allow") || saved == nil || !reflect.DeepEqual(saved, final) || saved.Status != "approved" || (saved.Source == "user") != manual {
+				t.Fatalf("manual=%v saved=%+v event=%+v", manual, saved, final)
+			}
+			if tc.decision == "" {
+				if saved.Review != nil {
+					t.Fatal("disabled reviewer ran")
+				}
+			} else if saved.Review == nil || saved.Review.Decision != tc.decision || (manual && saved.Review.Reason != "Host access needs confirmation.") {
+				t.Fatalf("incorrect review: %+v", saved.Review)
+			}
+		})
+	}
+}
+
 func TestLocalAgentApprovalModes(t *testing.T) {
 	t.Setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "400K")
 	ctx := WithRequestSource(context.Background(), "desktop")

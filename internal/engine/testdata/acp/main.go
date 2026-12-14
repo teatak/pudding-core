@@ -70,6 +70,7 @@ func main() {
 	var executedHere bool
 	var failReview bool
 	var pending any
+	var pendingCommand bool
 	var formSupported bool
 	failedToolOnCancel := false
 	slowExit := false
@@ -178,6 +179,10 @@ func main() {
 				continue
 			}
 			if pending != nil && len(m.Result) > 0 {
+				if pendingCommand {
+					notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "fixture-call", "status": "completed"})
+					pendingCommand = false
+				}
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": string(m.Result)}})
 				reply(pending, map[string]string{"stopReason": "end_turn"})
 				pending = nil
@@ -379,6 +384,11 @@ func main() {
 				title := "mcp_" + hostName + "_run_tool"
 				var rawInput any = map[string]string{"command": "echo fixture"}
 				switch {
+				case strings.HasSuffix(text, "command-permission-test"):
+					pendingCommand = true
+					name, title = "run_command", "Run fixture command"
+					rawInput = map[string]any{"CommandLine": "echo fixture", "WaitMsBeforeAsync": 100, "toolSummary": title}
+					notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "fixture-call", "name": name, "status": "pending", "rawInput": rawInput})
 				case strings.HasSuffix(text, "host-permission-tools"):
 					name = "mcp_" + hostName + "_discover_tools"
 				case strings.HasSuffix(text, "host-permission-call"):

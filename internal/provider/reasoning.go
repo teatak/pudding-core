@@ -71,9 +71,9 @@ func WireReasoningEffort(protocol, model, effort string) string {
 		return effort
 	}
 	switch model {
-	// https://platform.kimi.com/docs/guide/kimi-k3-quickstart
-	// https://github.com/zai-org/GLM-5/blob/main/README_zh.md#注意事项
-	case "kimi-k3", "glm-5.3", "glm-5.3-flash":
+	// https://platform.kimi.com/docs/api/models-overview
+	// https://docs.z.ai/guides/capabilities/thinking
+	case "kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "glm-5.4", "glm-5.3", "glm-5.3-flash":
 		if effort == "medium" {
 			return "high"
 		}

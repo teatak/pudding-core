@@ -182,7 +182,7 @@ func TestApprovalDecisionDiagnostics(t *testing.T) {
 	defer delete(e.running, "s")
 	out := make(chan acp.Outcome, 1)
 	permission := acp.Permission{ToolCall: acp.Update{Name: "commandExecution", Title: "private-title", RawInput: json.RawMessage(`{"command":"private-input"}`)}, Options: []acp.PermissionOption{{Kind: "allow_session", ID: "private-option"}}}
-	go func() { out <- e.requestAgentPermission(ctx, "s", "turn", "Codex", "private-call", permission) }()
+	go func() { out <- e.requestAgentPermission(ctx, "s", "turn", "Codex", "private-call", permission, nil) }()
 	req = waitForRequest()
 	if _, err := e.ResolveLocalPermission(ctx, "s", req.ApprovalID, "private-option"); err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestApprovalDecisionDiagnostics(t *testing.T) {
 	}
 	permission.ToolCall.RawInput = json.RawMessage(`{"networkApprovalContext":{"host":"private-host"}}`)
 	permission.Options = append(permission.Options, acp.PermissionOption{Kind: "reject_once", ID: "private-decline"})
-	go func() { out <- e.requestAgentPermission(ctx, "s", "turn", "Codex", "private-call", permission) }()
+	go func() { out <- e.requestAgentPermission(ctx, "s", "turn", "Codex", "private-call", permission, nil) }()
 	req = waitForRequest()
 	if _, err := e.ResolveLocalPermission(ctx, "s", req.ApprovalID, "private-decline"); err != nil {
 		t.Fatal(err)

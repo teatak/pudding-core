@@ -2,22 +2,23 @@
 
 桌面仓库 `pudding-desktop/web/src/provider/presets.ts` 仅提供创建、导入模型时的模板。运行时仍以用户保存的 `<home>/config/*.yaml` 为准，更新预设不会迁移已有配置。
 
-2026-09-12 核对的更新（OpenRouter 于 2026-09-14 复核）：
+2026-12-14 核对的更新（OpenRouter 同日复核）：
 
 | 厂商 | 预设变化 | 官方依据 |
 | --- | --- | --- |
-| DeepSeek | Flash 使用 `deepseek-flash`，开启图片能力；保留 `deepseek-v4-pro`；增加 Responses 协议 | [模型说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)、[Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/) |
-| OpenAI | Responses 增加 `gpt-6-astra`；保留 5.6 系列和较低成本选项；修正 5.5/5.4 的上下文和音频标记 | [Astra 指南](https://developers.openai.com/api/docs/guides/latest-model)、[GPT-5.5](https://developers.openai.com/api/docs/models/gpt-5.5)、[GPT-5.4](https://developers.openai.com/api/docs/models/gpt-5.4) |
-| Anthropic | 更新为 Fable 5.1、Opus 5、Sonnet 5，保留 Haiku 4.5 | [模型目录](https://platform.claude.com/docs/en/models/overview) |
-| Gemini | 更新为 3.8 Flash、3.5 Flash-Lite、3.1 Pro Preview；修正 token 限额 | [模型目录](https://ai.google.dev/gemini-api/docs/models) |
-| Qwen | 更新为 3.8 Flash、3.8 Max，保留 3.7 Plus；补齐图片能力和输出限制 | [更新记录](https://help.aliyun.com/zh/model-studio/newly-released-models)、[Max 参数](https://help.aliyun.com/zh/model-studio/qwen3-8-max) |
-| Kimi | 增加 K2.7 Code；补齐视觉能力，修正 K2.6 的上下文 | [模型目录](https://platform.kimi.com/docs/models)、[K2.7 Code](https://www.kimi.com/resources/kimi-k2-7-code) |
-| GLM | 增加 5.3 Flash；5.2/5.1 标记为纯文本，5.1 上下文修正为 200K | [5.3 Flash](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash)、[5.1](https://docs.z.ai/guides/llm/glm-5.1) |
-| OpenRouter | 保留 Free 自动路由，加入六家常用付费模型；补齐视觉、音频、上下文和输出限额，移除原来的三个固定免费模型预设 | [在线模型目录](https://openrouter.ai/api/v1/models) |
+| DeepSeek | 维持 `deepseek-flash`（V4.1-Flash-1017，支持图像）与 `deepseek-v4-pro`（纯文本）；1M 上下文、384K 输出，支持 Responses / OpenAI / Anthropic | [模型说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)、[Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/) |
+| OpenAI | Responses 增加 `gpt-6.3-astra`（工具调用继续限定 Responses；直连暂不标音频因 Responses 内联音频格式待适配）；保留 `gpt-6.2-astra`、`gpt-6-astra` 与 Sol/Terra/Luna 及 5.6/5.5/5.4 系列 | [模型目录](https://developers.openai.com/api/docs/models)、[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
+| Anthropic | 对齐官方直连 API ID 连字符写法：`claude-fable-5-2`、`claude-opus-5-5`、`claude-opus-5`、`claude-sonnet-5-5`、`claude-haiku-5-5`（保留易读显示名与 1M/128K 限额） | [模型目录](https://platform.claude.com/docs/en/models/overview)、[ID 规范](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions) |
+| Gemini | 移除将于 2026-12-15 下线并自动路由至 Carbon 的 `gemini-4-argon`；保留 `gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-3.8-flash` | [模型目录](https://ai.google.dev/gemini-api/docs/models)、[下线计划](https://ai.google.dev/gemini-api/docs/deprecations) |
+| Qwen | 增加 `qwen4-35b-a3b`；将 `qwen4-max` 与 `qwen4-35b-a3b` 输出上限对齐官方思考模式 262,144；保留 `qwen3.8-flash`、`qwen3.8-max` | [更新记录](https://help.aliyun.com/zh/model-studio/newly-released-models)、[Qwen4-Max](https://help.aliyun.com/zh/model-studio/qwen4-max)、[Qwen4-35B-A3B](https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b) |
+| MiMo | 移除已下线的 `mimo-v2.5`、`mimo-v2.5-pro`，保留 `mimo-v2.6-flash`、`mimo-v2.6-pro` 并增加 `mimo-v2.6-pro-ultraspeed` | [MiMo 文档](https://mimo.mi.com/docs/en-US/api/chat/responses) |
+| Kimi | 移除停止对新用户开放并将于 2026 年 12 月底全面下线的 `kimi-k2.7-code`；增加 `kimi-k3.1-pro-highspeed` 并保留 `kimi-k3.1-pro`、`kimi-k3`；补齐 K3.1 Pro / Highspeed 推理档位映射 | [模型目录](https://platform.kimi.com/docs/models)、[参数参考](https://platform.kimi.com/docs/api/models-overview) |
+| GLM | 新增旗舰多模态 `glm-5.4`（1M 上下文、128K 输出、支持图像与强制思考三档 `low/high/max`）；保留 `glm-5.3-flash`、`glm-5.3`、`glm-5.2`，移除 `glm-5.1` | [GLM-5.4](https://docs.z.ai/guides/llm/glm-5.4)、[深度思考](https://docs.z.ai/guides/capabilities/thinking) |
+| OpenRouter | 保留 Free 自动路由；新增 `openai/gpt-6.3-astra`、`anthropic/claude-fable-5.2`、`z-ai/glm-5.4`，移除 `google/gemini-4-argon`，同步 `moonshotai/kimi-k3.1-pro` 输出上限 | [在线模型目录](https://openrouter.ai/api/v1/models) |
 
 同一模型的能力与限额跨协议共享；输出限制直接放在 `limits.maxOutputTokens`，由适配器转换为协议字段。预设和模型导入均不再指定 `temperature=0.2`，遵循供应商默认采样行为；用户可关闭“使用供应商默认”后通过滑块设置温度，重新开启则移除温度参数。
 
-Astra 的工具调用要求 Responses，所以仅加入 Responses 模板。MiMo 包含 V2.6 Flash / Pro 和 V2.5 系列；BuzzHive/Ollama 继续动态发现模型。
+Astra 的工具调用要求 Responses，所以仅加入 Responses 模板。MiMo 包含 V2.6 Flash / Pro / Pro Ultraspeed；Buzz/Ollama 继续动态发现模型。
 
 ## MiMo V2.6（2026-09-22）
 
@@ -49,15 +50,22 @@ Astra 的工具调用要求 Responses，所以仅加入 Responses 模板。MiMo 
 | 显示名 | 模型 ID | 类型 |
 | --- | --- | --- |
 | Free | `openrouter/free` | 免费自动路由 |
-| GPT 6.1 Sol | `openai/gpt-6.1-sol` | 付费 |
-| Claude Sonnet 5.5 | `anthropic/claude-sonnet-5.5` | 付费 |
+| GPT 6.3 Astra | `openai/gpt-6.3-astra` | 付费 |
+| GPT 6.2 Sol | `openai/gpt-6.2-sol` | 付费 |
+| GPT 6.1 Terra | `openai/gpt-6.1-terra` | 付费 |
+| Claude Fable 5.2 | `anthropic/claude-fable-5.2` | 付费 |
 | Claude Opus 5.5 | `anthropic/claude-opus-5.5` | 付费 |
-| Gemini 3.8 Flash | `google/gemini-3.8-flash` | 付费 |
+| Claude Sonnet 5.5 | `anthropic/claude-sonnet-5.5` | 付费 |
+| Claude Haiku 5.5 | `anthropic/claude-haiku-5.5` | 付费 |
+| Gemini 4 Carbon | `google/gemini-4-carbon` | 付费 |
+| Gemini 4 Neon | `google/gemini-4-neon` | 付费 |
+| Gemini 4 Hydrogen | `google/gemini-4-hydrogen` | 付费 |
 | DeepSeek V4.1 Flash | `deepseek/deepseek-v4.1-flash` | 付费 |
-| Qwen3.8 Flash | `qwen/qwen3.8-flash` | 付费 |
-| Kimi K3 | `moonshotai/kimi-k3` | 付费 |
+| Qwen4 Max | `qwen/qwen4-max` | 付费 |
+| Kimi K3.1 Pro | `moonshotai/kimi-k3.1-pro` | 付费 |
+| GLM 5.4 | `z-ai/glm-5.4` | 付费 |
 
-Free 保持列表首项，输出上限由实际路由到的模型决定，预设不填未知上限。其它模型均支持图像输入和工具调用；Gemini 另支持音频输入。移除的固定免费项不再作为创建模板提供，已有配置不变，仍可通过模型发现按需导入。
+Free 保持列表首项，输出上限由实际路由到的模型决定，预设不填未知上限。其它模型均支持图像输入和工具调用；GPT 6.3 Astra 与 Gemini 另支持音频输入。移除的固定免费项与已弃用模型不再作为创建模板提供，已有配置不变，仍可通过模型发现按需导入。
 
 ## OpenRouter 应用归属
 

@@ -26,13 +26,13 @@ func TestFiveLevelReasoningWireRequests(t *testing.T) {
 		{[]string{"mimo-v2.5", "mimo-v2.5-pro", "mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed", "mimo-v3-flash", "xiaomi/mimo-v2.6-flash", "xiaomimimo/mimo-v2.6-pro"}, []string{"low", "medium", "high", "high", "high"}, true},
 		{[]string{"gemini-4-neon", "gemini-4-hydrogen", "google/gemini-4-neon", "google/gemini-4-hydrogen"}, []string{"low", "medium", "high", "xhigh", "xhigh"}, false},
 		{[]string{"gemini-4-carbon", "gemini-4-argon", "google/gemini-4-carbon", "google/gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"}, []string{"low", "medium", "high", "high", "high"}, false},
-		{[]string{"kimi-k3", "glm-5.3", "glm-5.3-flash"}, []string{"low", "high", "high", "max", "max"}, false},
+		{[]string{"kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "glm-5.4", "glm-5.3", "glm-5.3-flash"}, []string{"low", "high", "high", "max", "max"}, false},
 		{[]string{"glm-5.2"}, []string{"high", "high", "high", "max", "max"}, false},
 		{[]string{"gpt-5.5", "gpt-5.5-2026-04-23", "gpt-5.4", "gpt-5.4-2026-03-05", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-17", "gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"}, []string{"low", "medium", "high", "xhigh", "xhigh"}, false},
 		{[]string{"claude-opus-4-5", "claude-opus-4-5-20251101"}, []string{"low", "medium", "high", "high", "high"}, true},
 		{[]string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-mythos-preview"}, []string{"low", "medium", "high", "max", "max"}, true},
-		{[]string{"deepseek-flash", "deepseek-v4-pro", "claude-opus-5", "claude-opus-5.5", "claude-sonnet-5.5"}, levels, true},
-		{[]string{"gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "custom-model", "mimo-custom", "mimo-vnext", "mimo-v2.5-tts", "mimo-v2.5-asr", "custom/mimo-v2.6-flash", "gpt-5.5-custom", "gemini-custom"}, levels, false},
+		{[]string{"deepseek-flash", "deepseek-v4-pro", "claude-opus-5", "claude-opus-5.5", "claude-opus-5-5", "claude-sonnet-5.5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"}, levels, true},
+		{[]string{"gpt-6.3-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "custom-model", "mimo-custom", "mimo-vnext", "mimo-v2.5-tts", "mimo-v2.5-asr", "custom/mimo-v2.6-flash", "gpt-5.5-custom", "gemini-custom"}, levels, false},
 	}
 	for _, tt := range tests {
 		protocols := []string{"chat", "responses"}

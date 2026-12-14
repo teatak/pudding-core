@@ -98,7 +98,7 @@ Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). 
 		const editTools = ` For builtin_file_patch pass {"path":"...","old_text":"...","new_text":"..."} with exact whole lines, or {"files":[...]} for a batch of such edits. Encode newlines once. Batch missing schemas in one discover_tools call with queries.`
 		if activeExecution(ctx) != nil {
 			toolGuidance = ""
-			codeToolGuidance = hostTools + editTools + " Cite verification IDs in tool replies."
+			codeToolGuidance = hostTools + editTools
 			roleGuidance = executionInstruction + `
 Use run_tool({"tool":"builtin_submit_review","arguments":{...}}) with the fields above. End this prompt immediately after submission, including a blocked or failed result.`
 		} else {

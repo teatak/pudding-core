@@ -1,15 +1,19 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/sessionworkspace"
 	"github.com/teatak/pudding-core/internal/store"
+	"github.com/teatak/pudding-core/internal/tool"
 )
 
 const ApprovalKindAgentPermission = "agent_permission"
@@ -26,12 +30,115 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 		// Orchestration only permits the verified Pudding gateway.
 		return acp.Outcome{Outcome: "cancelled"}
 	}
-	return e.requestAgentPermission(ctx, sid, tid, "Antigravity", "acp:"+permission.ToolCall.ToolCallID, permission)
+	return e.requestAgentPermission(ctx, sid, tid, "Antigravity", "acp:"+permission.ToolCall.ToolCallID, permission, agyCommand(permission.ToolCall))
 }
 
-func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission) acp.Outcome {
-	req := ApprovalRequest{ID: store.NewID("appr"), SessionID: sid, TurnID: tid, CallID: callID, Kind: ApprovalKindAgentPermission, Title: source, Reason: permission.ToolCall.Title, CreatedAt: time.Now(), Payload: mustJSON(map[string]any{"source": source, "toolCall": permission.ToolCall, "options": permission.Options})}
-	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options}
+// This describes a native request for review only. The agent owns execution.
+type agentCommand struct {
+	name, command, cwd string
+	host               bool
+}
+
+func agyCommand(call acp.Update) *agentCommand {
+	if call.Name != "run_command" {
+		return nil
+	}
+	// Do not silently drop additional permissions or environment overrides.
+	var input struct {
+		CommandLine, Command, Cwd, ToolSummary        string
+		BypassSandbox                                 bool
+		WaitMsBeforeAsync, NotificationTimeoutSeconds int
+	}
+	decoder := json.NewDecoder(bytes.NewReader(call.RawInput))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&input) != nil || (input.CommandLine != "" && input.Command != "") {
+		return nil
+	}
+	if input.CommandLine == "" {
+		input.CommandLine = input.Command
+	}
+	return &agentCommand{name: "antigravity.run_command", command: input.CommandLine, cwd: input.Cwd, host: input.BypassSandbox}
+}
+
+func agentAllowOnce(options []acp.PermissionOption) string {
+	var id string
+	seen := make(map[string]bool, len(options))
+	for _, opt := range options {
+		if seen[opt.ID] {
+			return ""
+		}
+		seen[opt.ID] = true
+		if opt.Kind == "allow_once" {
+			if id != "" || opt.ID == "" {
+				return ""
+			}
+			id = opt.ID
+		}
+	}
+	return id
+}
+
+func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command agentCommand, reason string) *event.ToolReview {
+	if strings.TrimSpace(command.command) == "" {
+		return nil
+	}
+	session, err := e.store.GetSession(ctx, call.SessionID)
+	if err != nil || session.ApprovalMode != store.ApprovalAuto || session.ApprovalModel == nil || !session.ApprovalModel.Enabled {
+		return nil
+	}
+	workspace, err := e.SessionWorkspace(ctx, call.SessionID, call.TurnID, sessionworkspace.ScratchExisting)
+	if err != nil {
+		return nil
+	}
+	if e.attachmentHome != "" && (workspace.Project == nil || len(workspace.Project.RootDirs) == 0) {
+		workspace.AddRoots("agent", []string{e.localWorkspace(call.SessionID)})
+	}
+	// ACP normally omits cwd. Use the CLI's actual launch directory in that case.
+	if parent := parentTurnModel(ctx); command.cwd == "" && parent != nil && parent.config.LocalAgent != nil {
+		command.cwd = parent.config.LocalAgent.CWD
+	}
+	dirs, err := approvedDirectories([]string{command.cwd})
+	if err != nil || len(dirs) != 1 || len(directoriesOutside(dirs, workspace.RootDirs)) != 0 {
+		return nil
+	}
+	input := map[string]any{"scope": "project", "command": command.command, "cwd": dirs[0]}
+	if command.host {
+		if strings.TrimSpace(reason) == "" {
+			reason = "No reason supplied by the agent."
+		}
+		input["execution"] = tool.CommandExecutionHost
+		input["host_access_reason"] = reason
+	} else {
+		input["reason"] = reason
+	}
+	call.ProjectDirs = workspace.RootDirs
+	call.Args = mustJSON(input)
+	risk, ok := tool.ClassifyToolCallForProject(tool.CommandRun, call.Args, call.ProjectDirs)
+	if !ok {
+		return nil
+	}
+	return e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
+}
+
+func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, command *agentCommand) acp.Outcome {
+	var review *event.ToolReview
+	if once := agentAllowOnce(permission.Options); command != nil && once != "" && permission.ToolCall.ToolCallID != "" {
+		call := tool.Call{SessionID: sid, TurnID: tid, CallID: callID, Name: command.name}
+		review = e.reviewAgentCommand(ctx, call, *command, permission.ToolCall.Title)
+		if ctx.Err() != nil {
+			return acp.Outcome{Outcome: "cancelled"}
+		}
+		if review != nil && review.Decision == "allow" {
+			e.recordModelApproval(call, agentApprovalDiagnostic(source, permission.ToolCall), review)
+			return acp.Outcome{Outcome: "selected", OptionID: once}
+		}
+	}
+	payload := map[string]any{"source": source, "toolCall": permission.ToolCall, "options": permission.Options}
+	if review != nil {
+		payload["modelReview"] = review
+	}
+	req := ApprovalRequest{ID: store.NewID("appr"), SessionID: sid, TurnID: tid, CallID: callID, Kind: ApprovalKindAgentPermission, Title: source, Reason: permission.ToolCall.Title, CreatedAt: time.Now(), Payload: mustJSON(payload)}
+	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options, review: review}
 	e.mu.Lock()
 	if e.commandDiagnosticsEnabled {
 		pending.diagnostic = agentApprovalDiagnostic(source, permission.ToolCall)

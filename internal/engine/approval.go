@@ -480,7 +480,7 @@ func (e *Engine) requestToolCallApproval(ctx context.Context, sessionID, turnID 
 			return approvalToolResult(call, false, map[string]any{"ok": false, "status": "not_started", "reason": "cancelled"}), false
 		}
 		if review != nil && review.Decision == "allow" {
-			e.recordModelApproval(call, risk, review)
+			e.recordModelApproval(call, toolApprovalDiagnostic(call.Name, risk), review)
 			return tool.Result{}, true
 		}
 	}

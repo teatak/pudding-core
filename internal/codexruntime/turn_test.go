@@ -249,6 +249,30 @@ func TestNativeToolApprovalRouting(t *testing.T) {
 	}
 }
 
+func TestApprovalAllowsCommandReview(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{`{"command":"echo hello"}`, true},
+		{`{"kind":"command","availableDecisions":["accept","acceptForSession"],"networkApprovalContext":null,"additionalPermissions":null}`, true},
+		{`{"kind":"command","availableDecisions":["acceptForSession","cancel"]}`, false},
+		{`{"kind":"humanCommand","availableDecisions":["accept"]}`, false},
+		{`{"kind":"writeStdin"}`, false},
+		{`{"networkApprovalContext":{"host":"example.org"}}`, false},
+		{`{"additionalPermissions":{"fileSystem":{"write":["/tmp/example"]}}}`, false},
+		{`{"grantRoot":"/tmp/example"}`, false},
+	} {
+		var p Approval
+		if err := json.Unmarshal([]byte(tc.raw), &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.AllowsCommandReview() != tc.want {
+			t.Errorf("wrong review eligibility for %s", tc.raw)
+		}
+	}
+}
+
 func TestApprovalAllowsSessionDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

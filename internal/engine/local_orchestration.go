@@ -212,7 +212,7 @@ func (e *Engine) executeHostedPlan(ctx context.Context, o *orchestration, sid, t
 		o.userCount += len(users)
 	}
 	if reason := o.stopReason(); reason != "" && ctx.Err() == nil {
-		report.Status, report.Summary = "blocked", reason
+		report.pause(reason)
 		return report, nil
 	}
 	if status != store.TurnCompleted || ctx.Err() != nil {

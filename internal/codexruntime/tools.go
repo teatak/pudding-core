@@ -26,8 +26,28 @@ type Approval struct {
 	Command, Cwd, Reason, GrantRoot string
 	CommandActions                  []CommandAction
 	NetworkApprovalContext          json.RawMessage
+	AdditionalPermissions           *json.RawMessage
 	ProposedExecpolicyAmendment     []string
 	AvailableDecisions              []json.RawMessage
+}
+
+// AllowsCommandReview excludes human checkpoints, stdin and separate grants.
+// Older servers omitted both kind and availableDecisions for ordinary commands.
+func (a Approval) AllowsCommandReview() bool {
+	if (a.Kind != "" && a.Kind != "command") || a.GrantRoot != "" || a.AdditionalPermissions != nil ||
+		(len(a.NetworkApprovalContext) > 0 && string(a.NetworkApprovalContext) != "null") {
+		return false
+	}
+	if a.AvailableDecisions == nil {
+		return true
+	}
+	for _, raw := range a.AvailableDecisions {
+		var label string
+		if json.Unmarshal(raw, &label) == nil && label == "accept" {
+			return true
+		}
+	}
+	return false
 }
 
 // AllowsSessionDecision reports whether this approval prompt accepts Codex's

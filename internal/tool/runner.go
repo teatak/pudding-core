@@ -67,12 +67,14 @@ type Result struct {
 }
 
 const (
-	SummaryReturnedFields = "returned_fields"
-	SummaryReturnedItems  = "returned_items"
-	SummaryReadChars      = "read_chars"
-	SummaryReadFiles      = "read_files"
-	SummaryChangedLines   = "changed_lines"
-	SummaryCancelled      = "cancelled"
+	SummaryReturnedFields  = "returned_fields"
+	SummaryReturnedItems   = "returned_items"
+	SummaryReadChars       = "read_chars"
+	SummaryReadFiles       = "read_files"
+	SummaryChangedLines    = "changed_lines"
+	SummaryCancelled       = "cancelled"
+	SummaryHandoffSteered  = "handoff_steered"
+	SummaryHandoffDecision = "handoff_decision"
 )
 
 type Runner interface {

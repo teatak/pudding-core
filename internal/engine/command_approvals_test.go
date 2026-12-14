@@ -5,11 +5,13 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -331,6 +333,71 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 				t.Fatalf("reason should be visible only in the review: %+v", result)
 			}
 		})
+	}
+}
+
+func TestNativeCommandReviewScope(t *testing.T) {
+	root, second, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, &resolvedModel{
+		providerName: "mock", model: "turn-model", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{CWD: root}},
+	})
+	db := storetest.New(t)
+	if err := db.CreateProject(ctx, &store.Project{ID: "p", RootDirs: []string{root, second}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "p", ApprovalMode: store.ApprovalAuto, ApprovalModel: &store.ApprovalModel{Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "s", TurnID: "t", UserMessageID: "u", ClientMessageID: "c", UserText: "Check the second project"}); err != nil {
+		t.Fatal(err)
+	}
+	client := &commandReviewClient{reply: provider.Chunk{Done: true, Finish: provider.FinishStop, Delta: "DENY\nOutside requested scope."}}
+	e := New(db, event.NewHub(), mapResolver{"mock": client}, db)
+	defer e.Stop()
+	// A shell-wrapped, multiline command with a here-document on a non-default root.
+	const script = "/opt/homebrew/bin/bash -lc \"set -e\npython3 - <<'PY'\nprint('sample')\nPY\ngit diff --exit-code -- sample.txt 2>/dev/null\""
+	call := tool.Call{SessionID: "s", TurnID: "t", CallID: "codex:one", Name: "codex.commandExecution"}
+	command := agentCommand{name: call.Name, command: script, cwd: second, host: true}
+	review := e.reviewAgentCommand(ctx, call, command, "Check sample")
+	if review == nil || review.Decision != "deny" || len(client.requests) != 1 {
+		t.Fatalf("missing review: %+v", review)
+	}
+	var got struct {
+		Tool                      string
+		UserMessages, ProjectDirs []string
+		Input                     struct{ Command, Cwd, Execution string }
+	}
+	cwd, err := filepath.EvalSymlinks(second)
+	if err != nil || json.Unmarshal([]byte(client.requests[0].Messages[0].Text), &got) != nil || got.Tool != call.Name ||
+		!reflect.DeepEqual(got.UserMessages, []string{"Check the second project"}) || !store.SameProjectDirs(got.ProjectDirs, []string{root, second}) ||
+		got.Input.Command != script || got.Input.Cwd != cwd || got.Input.Execution != "host" {
+		t.Fatalf("wrong command presented to reviewer: %+v, %v", got, err)
+	}
+	for _, cmd := range []agentCommand{
+		{command: "echo fixture", cwd: outside},
+		{command: "cat " + filepath.Join(outside, "file"), cwd: root, host: true},
+	} {
+		if e.reviewAgentCommand(ctx, call, cmd, "") != nil || len(client.requests) != 1 {
+			t.Fatal("sent an outside directory request for model review")
+		}
+	}
+}
+
+func TestNativeCommandReviewOptions(t *testing.T) {
+	options := []acp.PermissionOption{{ID: "remember", Kind: "allow_always"}, {ID: "deny", Kind: "reject_once"}}
+	if agentAllowOnce(options) != "" || agentAllowOnce(append(options, acp.PermissionOption{ID: "single", Kind: "allow_once"})) != "single" {
+		t.Fatal("native review must select only an offered one-time grant")
+	}
+	if agentAllowOnce(append(options, acp.PermissionOption{ID: "remember", Kind: "allow_once"})) != "" {
+		t.Fatal("ambiguous one-time grant")
+	}
+	if agyCommand(acp.Update{Name: "write_to_file", RawInput: json.RawMessage(`{"CommandLine":"echo test"}`)}) != nil ||
+		agyCommand(acp.Update{Name: "run_command", RawInput: json.RawMessage(`{"CommandLine":"echo test","grantRoot":"/outside"}`)}) != nil {
+		t.Fatal("non-command or additional grant reached the reviewer")
+	}
+	cmd := agyCommand(acp.Update{Name: "run_command", RawInput: json.RawMessage(`{"CommandLine":"echo test","BypassSandbox":true,"Cwd":"/sample"}`)})
+	if cmd == nil || !cmd.host || cmd.cwd != "/sample" || cmd.command != "echo test" {
+		t.Fatalf("lost native execution scope: %+v", cmd)
 	}
 }
 

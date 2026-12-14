@@ -62,6 +62,7 @@ func main() {
 	var sharedTask string
 	var ephemeral, planned, executedHere bool
 	pendingCommand := ""
+	const fixtureCommand = "/bin/sh -lc 'echo fixture'"
 	for scanner.Scan() {
 		var msg struct {
 			ID     any
@@ -331,7 +332,7 @@ func main() {
 						"threadId":       thread,
 						"turnId":         turn,
 						"itemId":         "fixture-item",
-						"command":        "/bin/sh -lc 'echo fixture'",
+						"command":        fixtureCommand,
 						"commandActions": []map[string]string{{"type": "unknown", "command": cmd}},
 						"availableDecisions": []any{
 							"accept",
@@ -356,6 +357,9 @@ func main() {
 					sessionApproved[pendingCommand] = true
 				}
 				pendingCommand = ""
+				notify("item/completed", map[string]any{"threadId": thread, "turnId": turn, "item": map[string]string{
+					"id": "fixture-item", "type": "commandExecution", "command": fixtureCommand, "status": "completed",
+				}})
 				text("approval decision " + msg.Result.Decision)
 				complete("completed")
 			}

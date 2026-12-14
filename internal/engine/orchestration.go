@@ -35,9 +35,9 @@ If a decision depends on an unknown project rule or behavior, check the relevant
 
 const reviewInstruction = `
 
-You are the planning model again. Check the receipt against each requirement and the latest user guidance. A complete receipt can suffice for wording or cosmetic changes.
+You are the planning model again. You decide whether the work meets each requirement and the latest user guidance. "completed" means the executor is ready for review. A complete receipt can suffice for wording or cosmetic changes.
 For behavior changes, independently inspect the final diff or source and relevant test assertions, even when tests passed. Start with builtin_git_diff or builtin_file_slice. Trace alternate entry points and edge cases, especially where permissions or saved state could change.
-Investigate missing or conflicting evidence. Reuse passing checks and run targeted tests only as needed. Distinguish inspection from testing. Resolve gaps or report what remains unverified.
+Use the recorded tools and any verificationNotes to assess gaps, failures and later fixes. Reuse relevant checks, including custom scripts. Run targeted tests only for material gaps. Distinguish inspection from testing and report what remains unverified.
 Stop for user decisions and never repeat completed work or an unchanged failed plan.`
 
 const handoffInstruction = `
@@ -62,10 +62,10 @@ Fix small gaps yourself and verify them. For substantial remaining work you may 
 
 const executionInstruction = `
 
-You are the execution model. Carry out only the supplied plan within the user's request, using the available tools. Preserve unrelated work and follow project instructions. Show progress with builtin_plan_update when available. Reuse the planner's findings, check actual edit sites and correct small local discrepancies. If evidence invalidates a key decision, the goal must change, permission is denied, or a required check cannot run, stop and explain the blocker. Do not delegate.
+You are the execution model. Carry out only the supplied plan within the user's request, using the available tools. Preserve unrelated work and follow project instructions. Show progress with builtin_plan_update when available. Reuse the planner's findings, check actual edit sites and correct small local discrepancies. If evidence invalidates a key decision, the goal must change, or permission is denied, stop and explain the blocker. Do not delegate.
 Finish by calling builtin_submit_review alone, even for a blocker or error. Do not send a text receipt. Example arguments:
 {"status":"completed","summary":"Updated search.ts and verified cancellation with tests.","verification":["<verification ID>"],"remaining":[]}
-Use "completed" only when verified, "blocked" for a decision, or "failed" for an execution error. Write summary as one string linking requirements, changed paths and check outcomes. In verification list only exact ID strings from tool replies for checks after the final edit or reads after each file's last change. If a command lacks verificationStatus "passed", also supply a post-edit read, diff or other passing check. List gaps, skipped checks and deviations in remaining. Do not include private reasoning.`
+Run the planned checks where possible. Use "completed" when your work is ready for planner review, "blocked" when you need a decision, or "failed" for an execution error. Summarize changes, paths and actual check outcomes in one string. Cite exact verification IDs from relevant tool replies in this execution, or use [] when none apply. List unresolved failures, skipped checks, gaps and deviations in remaining. Do not include private reasoning.`
 
 // The queue and the running turn use the same snapshot. Only ModelConfig is
 // passed to the planning provider, never the other provider's options.
@@ -278,6 +278,7 @@ func (o *orchestration) state() handoffState {
 
 const (
 	approvalDeclined = "The user declined approval. Stop and report the blocked operation. Do not retry via other tools."
+	executionSteered = "Execution paused for updated user guidance."
 	noMoreHandoffs   = "No more handoffs. If work remains, fix and verify only the outstanding items yourself. If you cannot finish, report the specific blocker."
 )
 
@@ -286,7 +287,7 @@ func (t *activeTurn) stopReasonLocked() string {
 		return approvalDeclined
 	}
 	if len(t.pendingSteers) > 0 {
-		return "Execution paused for updated user guidance."
+		return executionSteered
 	}
 	return ""
 }
@@ -370,28 +371,42 @@ func (e *Engine) runAcceptedPlan(ctx context.Context, o *orchestration, call too
 func executionResult(ctx context.Context, report executionReport, err error) tool.Result {
 	if err != nil {
 		report.Status = "failed"
+		report.summaryKind = ""
 		if ctx.Err() != nil {
 			report.Status = "cancelled"
+			report.summaryKind = tool.SummaryCancelled
 		}
 		report.Summary = err.Error()
 	}
-	// Validate against the full transcript before projecting the review receipt.
+	// Annotate citations before dropping uncited exploration from the planner's receipt.
 	if report.Status == "completed" {
+		report.VerificationNotes = report.verificationNotes()
 		report.Tools = report.reviewTools()
 	}
 	data, err := json.Marshal(report)
 	if err != nil {
 		return tool.Result{Content: err.Error()}
 	}
-	return tool.Result{Ok: report.Status == "completed", Content: string(data)}
+	return tool.Result{Ok: report.Status == "completed", Content: string(data), SummaryKind: report.summaryKind}
 }
 
 type executionReport struct {
-	Status       string              `json:"status"`
-	Summary      string              `json:"summary"`
-	Verification []string            `json:"verification,omitempty"`
-	Remaining    []string            `json:"remaining,omitempty"`
-	Tools        []executionEvidence `json:"tools,omitempty"`
+	Status            string              `json:"status"`
+	Summary           string              `json:"summary"`
+	Verification      []string            `json:"verification,omitempty"`
+	VerificationNotes []string            `json:"verificationNotes,omitempty"`
+	Remaining         []string            `json:"remaining,omitempty"`
+	Tools             []executionEvidence `json:"tools,omitempty"`
+	// Presentation only. Keep the checked receipt and planner control flow unchanged.
+	summaryKind string
+}
+
+func (report *executionReport) pause(reason string) {
+	report.Status, report.Summary = "blocked", reason
+	report.summaryKind = ""
+	if reason == executionSteered {
+		report.summaryKind = tool.SummaryHandoffSteered
+	}
 }
 
 type executionEvidence struct {
@@ -405,7 +420,7 @@ type executionEvidence struct {
 	Files              []struct {
 		Path string `json:"path"`
 	} `json:"files,omitempty"`
-	cwd         string // resolved command working directory
+	CWD         string `json:"cwd,omitempty"`
 	projectRoot string // for matching relative patch paths to absolute project reads
 	Path        string `json:"path,omitempty"`
 	From        string `json:"from,omitempty"`
@@ -438,12 +453,13 @@ func toolEvidence(result store.ContentPart) executionEvidence {
 		// Only keep the small set of fields needed for review, never a full diff or raw logs.
 		var data struct {
 			executionEvidence
-			CWD         string `json:"cwd"`
 			ProjectRoot string `json:"projectRoot"`
 		}
 		if json.Unmarshal([]byte(result.Content), &data) == nil {
 			evidence = data.executionEvidence
-			evidence.cwd = data.CWD
+			if evidence.VerificationStatus == "" {
+				evidence.CWD = ""
+			}
 			evidence.projectRoot = data.ProjectRoot
 		}
 	}
@@ -477,7 +493,11 @@ func (report executionReport) reviewTools() []executionEvidence {
 func (report *executionReport) submitReview(args json.RawMessage) tool.Result {
 	*report = parseExecutionReport(args, report.Tools)
 	// Keep both tool results consistent, including when evidence is missing.
-	return tool.Result{Ok: report.Status == "completed", Content: string(mustJSON(map[string]string{"status": report.Status}))}
+	return tool.Result{
+		Ok:          report.Status == "completed",
+		Content:     string(mustJSON(map[string]string{"status": report.Status})),
+		SummaryKind: report.summaryKind,
+	}
 }
 
 func parseExecutionReport(args json.RawMessage, evidence []executionEvidence) executionReport {
@@ -524,12 +544,9 @@ func parseExecutionReport(args json.RawMessage, evidence []executionEvidence) ex
 		response.Verification = append(response.Verification, id)
 	}
 	switch response.Status {
-	case "completed":
-		if !response.verified() {
-			response.Status = "blocked"
-			response.Summary = "Verification needs successful checks or post-edit reads. Executor reported: " + response.Summary
-		}
-	case "blocked", "failed":
+	case "completed", "failed":
+	case "blocked":
+		response.summaryKind = tool.SummaryHandoffDecision
 	default:
 		return invalid("expected status completed, blocked or failed")
 	}
@@ -546,15 +563,17 @@ func CanVerifyExecution(name string, ok bool) bool {
 	return false
 }
 
-func (report executionReport) verified() bool {
+// Flag gaps in cited evidence for the planner. Earlier failures remain in tools
+// alongside later fixes, even when the executor used a different check.
+func (report executionReport) verificationNotes() []string {
 	if len(report.Verification) == 0 {
-		return false
+		return []string{"No verification IDs cited."}
 	}
-	// File reads cover individual paths. Commands, diffs and diagnostics
-	// may cover the whole project and must follow the last edit.
 	lastEdit := make(map[string]int)
 	lastMutation := -1
+	byID := make(map[string]int, len(report.Tools))
 	for i, ev := range report.Tools {
+		byID[ev.CallID] = i
 		if !ev.OK {
 			continue
 		}
@@ -574,57 +593,45 @@ func (report executionReport) verified() bool {
 		}
 		lastMutation = i
 	}
-	// A cited call must be valid. At least one must also verify the final state.
-	valid := make(map[string]bool)
-	type commandCheck struct{ cwd, command string }
-	pendingChecks := make(map[commandCheck]bool)
-	for i, ev := range report.Tools {
-		ok := CanVerifyExecution(ev.Name, ev.OK)
-		final := i > lastMutation
-		switch ev.Name {
-		case tool.FileSlice:
-			// A move or copy can also replace an entire directory.
+	var notes []string
+	for _, id := range report.Verification {
+		i, found := byID[id]
+		if !found {
+			notes = append(notes, id+": no such call in this execution")
+			continue
+		}
+		ev := report.Tools[i]
+		var note string
+		switch {
+		case !ev.OK:
+			note = "tool failed"
+		case !CanVerifyExecution(ev.Name, ev.OK):
+			note = "not a verification tool"
+		case ev.Name == tool.FileSlice:
+			// A move or copy can replace an entire directory.
 			for path := ev.Path; path != ""; path = filepath.Dir(path) {
 				if lastEdit[path] > i {
-					ok = false
+					note = "path changed after read"
 					break
 				}
 				if filepath.Dir(path) == path {
 					break
 				}
 			}
-		case tool.CodeDiagnostics:
-			ok = ok && final && ev.VerificationStatus == "passed"
-		case tool.GitDiff:
-			ok = ok && final
-		case tool.CommandRun, tool.CommandSession:
-			ok = ok && !ev.Running && ev.ExitCode != nil && *ev.ExitCode == 0
-			if ev.VerificationStatus != "" {
-				check := commandCheck{ev.cwd, ev.Command}
-				ok = ok && ev.VerificationStatus == "passed"
-				if ok {
-					delete(pendingChecks, check)
-				} else {
-					pendingChecks[check] = true
-				}
-			}
-			ok = ok && final
-			// A zero exit code alone (e.g. date) cannot establish verification.
-			final = ev.VerificationStatus == "passed"
+		case i < lastMutation:
+			note = "before the last recorded edit"
+		case ev.Running:
+			note = "command still running"
+		case ev.VerificationStatus != "" && ev.VerificationStatus != "passed":
+			note = "check status " + ev.VerificationStatus
+		case (ev.Name == tool.CommandRun || ev.Name == tool.CommandSession) && (ev.ExitCode == nil || *ev.ExitCode != 0):
+			note = "no successful exit"
 		}
-		if ok {
-			valid[ev.CallID] = final
+		if note != "" {
+			notes = append(notes, id+": "+note)
 		}
 	}
-	finalCheck := false
-	for _, id := range report.Verification {
-		final, ok := valid[id]
-		if !ok {
-			return false
-		}
-		finalCheck = finalCheck || final
-	}
-	return finalCheck && len(pendingChecks) == 0
+	return notes
 }
 
 func (e *Engine) executionUserMessages(ctx context.Context, sid, tid string) ([]*store.Message, error) {
@@ -656,7 +663,8 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 		}
 	}
 	if reason := o.stopReason(); reason != "" {
-		return executionReport{Status: "blocked", Summary: reason}, nil
+		report.pause(reason)
+		return report, nil
 	}
 	m := o.model
 	if acp.IsProvider(m.Provider) {
@@ -698,7 +706,7 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 			return report, err
 		}
 		if reason := o.stopReason(); reason != "" {
-			report.Status, report.Summary = "blocked", reason
+			report.pause(reason)
 			return report, nil
 		}
 		prepared, err := e.prepareExecutionRequest(ctx, sid, tid, o, client, base, history, threshold)
@@ -711,7 +719,7 @@ func (e *Engine) executePlan(ctx context.Context, o *orchestration, sid, tid, pl
 			return report, err
 		}
 		if reason := o.stopReason(); reason != "" {
-			report.Status, report.Summary = "blocked", reason
+			report.pause(reason)
 			return report, nil
 		}
 		logger := slog.With("requestKind", "execution", "sessionID", sid, "turnID", tid, "provider", m.Provider, "model", m.Model)

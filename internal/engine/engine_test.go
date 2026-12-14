@@ -1564,6 +1564,15 @@ func TestOrchestrationProjectTurn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if kind, ok := map[string]string{"steer": "handoff_steered", "stop": tool.SummaryCancelled, "deny": ""}[action]; ok {
+				if !slices.ContainsFunc(turn.Messages, func(msg *store.Message) bool {
+					return slices.ContainsFunc(msg.Parts, func(p store.ContentPart) bool {
+						return p.Type == store.ContentPartToolResult && p.Name == handoffExecutionTool && !p.Ok && p.SummaryKind == kind
+					})
+				}) {
+					t.Fatalf("%s: missing unsuccessful handoff with summary kind %q", action, kind)
+				}
+			}
 			if action == "stop" {
 				checkFile("user edits")
 				if turn.Status != store.TurnCancelled || len(planning) != 1 || len(working) != 1 || len(eng.PendingApprovals(sid)) != 0 {
@@ -1945,8 +1954,8 @@ func TestOrchestrationReviewSubmission(t *testing.T) {
 		t.Helper()
 		result := eng.handoffPlan(ctx, flow, tool.Call{SessionID: sid, TurnID: tid, Args: mustJSON(map[string]string{"plan": plan})})
 		var report executionReport
-		if result.Ok || json.Unmarshal([]byte(result.Content), &report) != nil {
-			t.Fatalf("expected an unsuccessful review: %+v", result)
+		if json.Unmarshal([]byte(result.Content), &report) != nil || result.Ok != (report.Status == "completed") {
+			t.Fatalf("inconsistent review: %+v", result)
 		}
 		return report
 	}
@@ -1957,7 +1966,8 @@ func TestOrchestrationReviewSubmission(t *testing.T) {
 	if _, err := flow.acceptPlan(tool.Call{Args: json.RawMessage(`{"plan":"Inspect notes."}`)}); err == nil {
 		t.Fatal("duplicate plan accepted")
 	}
-	if revision := run("Check the final state again."); revision.Status != "blocked" || len(revision.Tools) != 0 || step != 4 {
+	if revision := run("Check the final state again."); revision.Status != "completed" || len(revision.Tools) != 0 || step != 4 ||
+		len(revision.VerificationNotes) != 1 || !strings.Contains(revision.VerificationNotes[0], runner.calls[0].CallID) {
 		t.Fatalf("stale evidence on revision: %+v, step=%d", revision, step)
 	}
 	if _, err := flow.acceptPlan(tool.Call{Args: json.RawMessage(`{"plan":"A third distinct plan"}`)}); err == nil {
@@ -2132,6 +2142,7 @@ func TestOrchestrationExecutorBudget(t *testing.T) {
 
 func TestOrchestrationVerification(t *testing.T) {
 	const receipt = `{"status":"completed","summary":"read back both files","verification":["read"]}`
+	const decision = `{"status":"blocked","summary":["need a decision"]}`
 	const fenced = "```json\n" + receipt + "\n```"
 	evidence := []executionEvidence{{Name: tool.FileSlice, CallID: "read", OK: true}}
 	for _, tc := range []struct {
@@ -2140,14 +2151,14 @@ func TestOrchestrationVerification(t *testing.T) {
 		{receipt, "completed"},
 		{fenced, "failed"},
 		{"Patched and read back both files.\n\n" + fenced, "failed"},
-		{strings.Replace(receipt, `"read"`, `"missing"`, 1), "blocked"},
+		{strings.Replace(receipt, `"read"`, `"missing"`, 1), "completed"},
 		{fenced + "\nVerification failed.", "failed"},
 		{fenced + "\n" + fenced, "failed"},
 		{"Example: " + receipt, "failed"},
-		{`{"status":"blocked","summary":["need a decision"]}`, "blocked"},
+		{decision, "blocked"},
 		{`{"status":"completed","summary":["checked"],"verification":["read"]}`, "completed"},
 		{`{"status":"completed","summary":"checked","verification":[{"id":"read"}]}`, "completed"},
-		{`{"status":"completed","summary":"checked","verification":[{"id":"unknown","result":"passed"}]}`, "blocked"},
+		{`{"status":"completed","summary":"checked","verification":[{"id":"unknown","result":"passed"}]}`, "completed"},
 		{`{"status":"completed","summary":"checked","verification":[{"result":"passed"}]}`, "failed"},
 		{`{"status":"completed","summary":["checked",{}],"verification":["read"]}`, "failed"},
 		{`{"status":"completed","summary":[],"verification":["read"]}`, "failed"},
@@ -2155,8 +2166,16 @@ func TestOrchestrationVerification(t *testing.T) {
 	} {
 		got := executionReport{Tools: evidence}
 		ack := got.submitReview(json.RawMessage(tc.raw))
+		wantKind := ""
+		if tc.raw == decision {
+			wantKind = "handoff_decision"
+		}
+		result := executionResult(context.Background(), got, nil)
+		if ack.SummaryKind != wantKind || result.SummaryKind != wantKind || strings.Contains(result.Content, "handoff_") {
+			t.Errorf("report %q: review and handoff should display %q without changing the planner receipt: %+v %+v", tc.raw, wantKind, ack, result)
+		}
 		var submitted executionReport
-		if got.Status != tc.want || ack.Ok != (tc.want == "completed") || json.Unmarshal([]byte(ack.Content), &submitted) != nil || submitted.Status != got.Status || len(submitted.Tools) != 0 {
+		if got.Status != tc.want || ack.Ok != (tc.want == "completed") || result.Ok != ack.Ok || json.Unmarshal([]byte(ack.Content), &submitted) != nil || submitted.Status != got.Status || len(submitted.Tools) != 0 {
 			t.Errorf("report %q: status %s, ack %+v, want %s", tc.raw, got.Status, ack, tc.want)
 		}
 		if tc.want == "failed" && (!strings.Contains(got.Summary, "Invalid execution receipt") || strings.Contains(got.Summary, tc.raw) || len(got.Tools) != 1) {
@@ -2164,7 +2183,22 @@ func TestOrchestrationVerification(t *testing.T) {
 		}
 	}
 
-	t.Run("normalize executor lists and verify only recorded results", func(t *testing.T) {
+	review := func(t *testing.T, raw string, tools []executionEvidence) executionReport {
+		t.Helper()
+		report := executionReport{Tools: tools}
+		ack := report.submitReview(json.RawMessage(raw))
+		result := executionResult(context.Background(), report, nil)
+		var got executionReport
+		if !ack.Ok || ack.Content != `{"status":"completed"}` || !result.Ok || json.Unmarshal([]byte(result.Content), &got) != nil || got.Status != "completed" {
+			t.Fatalf("submission %s, receipt %s", ack.Content, result.Content)
+		}
+		if strings.Contains(result.Content, "private source text") || strings.Contains(result.Content, "private excerpt") {
+			t.Fatalf("receipt included file content: %s", result.Content)
+		}
+		return got
+	}
+
+	t.Run("normalize executor lists and use only recorded results", func(t *testing.T) {
 		const raw = `{"status":"completed","summary":["Updated search.","Added tests."],
 			"verification":[{"id":"test","command":"claimed command","result":"11 passed"},{"id":"types","result":"passed"}],
 			"remaining":["Manual review"],"tools":[{"name":"builtin_file_slice","callID":"test","ok":true}]}`
@@ -2183,25 +2217,48 @@ func TestOrchestrationVerification(t *testing.T) {
 			t.Fatalf("normalized receipt: %s", result.Content)
 		}
 		tools[0].VerificationStatus = "failed"
-		if got := parseExecutionReport(json.RawMessage(raw), tools); got.Status != "blocked" {
+		if got := review(t, raw, tools); got.Tools[0].VerificationStatus != "failed" || len(got.VerificationNotes) != 1 || !strings.Contains(got.VerificationNotes[0], "test") {
 			t.Fatalf("claimed result overrode failed tool: %+v", got)
 		}
 	})
 
-	t.Run("a passing rerun clears only the failed check in its directory", func(t *testing.T) {
+	t.Run("planner sees failures and reruns by directory", func(t *testing.T) {
 		tools := []executionEvidence{
 			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "a", Ok: true,
 				Content: `{"cwd":"/a","command":"go test ./...","exitCode":1,"verificationStatus":"failed"}`}),
 			toolEvidence(store.ContentPart{Name: tool.CommandSession, CallID: "b", Ok: true,
 				Content: `{"cwd":"/b","command":"go test ./...","exitCode":0,"verificationStatus":"passed"}`}),
 		}
-		if got := parseExecutionReport(json.RawMessage(`{"status":"completed","summary":"checks","verification":["b"]}`), tools); got.Status != "blocked" {
-			t.Fatalf("a pass in /b cleared the failure in /a: %+v", got)
+		got := review(t, `{"status":"completed","summary":"checks","verification":["b"]}`, tools)
+		if len(got.Tools) != 2 || got.Tools[0].CWD != "/a" || got.Tools[0].VerificationStatus != "failed" ||
+			got.Tools[1].CWD != "/b" || got.Tools[1].VerificationStatus != "passed" {
+			t.Fatalf("lost the failure in /a or pass in /b: %+v", got)
 		}
 		tools = append(tools, toolEvidence(store.ContentPart{Name: tool.CommandSession, CallID: "rerun", Ok: true,
 			Content: `{"cwd":"/a","command":"go test ./...","exitCode":0,"verificationStatus":"passed"}`}))
-		if got := parseExecutionReport(json.RawMessage(`{"status":"completed","summary":"checks","verification":["b","rerun"]}`), tools); got.Status != "completed" {
-			t.Fatalf("a passing rerun in /a left the check blocked: %+v", got)
+		got = review(t, `{"status":"completed","summary":"checks","verification":["b","rerun"]}`, tools)
+		if len(got.Tools) != 3 || got.Tools[0].VerificationStatus != "failed" || got.Tools[2].CWD != "/a" || got.Tools[2].VerificationStatus != "passed" {
+			t.Fatalf("lost the check history in /a: %+v", got)
+		}
+	})
+
+	t.Run("a later build and custom script need no identical rerun", func(t *testing.T) {
+		tools := []executionEvidence{
+			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "first", Ok: true,
+				Content: `{"command":"go test ./...","exitCode":1,"verificationStatus":"failed"}`}),
+			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "retry", Ok: true,
+				Content: `{"command":"go test ./...","exitCode":0,"verificationStatus":"completed"}`}),
+			{Name: tool.FilePatch, CallID: "fix", OK: true},
+			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "script", Ok: true,
+				Content: `{"command":"sh test/product_subject.sh","exitCode":0}`}),
+			toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "build", Ok: true,
+				Content: `{"command":"go build -mod=vendor ./...","exitCode":0,"verificationStatus":"passed"}`}),
+		}
+		got := review(t, `{"status":"completed","summary":"Built and ran 8 tests","verification":["script","build"],"remaining":["Manual review"]}`, tools)
+		if got.Summary != "Built and ran 8 tests" || !slices.Equal(got.Remaining, []string{"Manual review"}) || len(got.VerificationNotes) != 0 ||
+			len(got.Tools) != 5 || got.Tools[0].VerificationStatus != "failed" || got.Tools[1].VerificationStatus != "completed" ||
+			got.Tools[3].VerificationStatus != "" || got.Tools[3].ExitCode == nil || *got.Tools[3].ExitCode != 0 || got.Tools[4].VerificationStatus != "passed" {
+			t.Fatalf("unexpected planner receipt: %+v", got)
 		}
 	})
 
@@ -2226,47 +2283,50 @@ func TestOrchestrationVerification(t *testing.T) {
 			toolEvidence(store.ContentPart{Name: tool.FileSlice, CallID: "slice", Ok: true,
 				Content: fmt.Sprintf(`{"path":%q,"truncated":true,"content":"private excerpt"}`, filepath.Join(root, "README.md"))}),
 		}
-		run := func(ids string) tool.Result {
-			raw := strings.Replace(receipt, `"read"`, ids, 1)
-			return executionResult(context.Background(), parseExecutionReport(json.RawMessage(raw), tools), nil)
+		run := func(ids ...string) executionReport {
+			t.Helper()
+			return review(t, strings.Replace(receipt, `["read"]`, string(mustJSON(ids)), 1), tools)
 		}
-		result := run(`"read","slice"`)
-		var review executionReport
-		if !result.Ok || json.Unmarshal([]byte(result.Content), &review) != nil || len(review.Tools) != 5 ||
-			strings.Contains(result.Content, "private") || review.Tools[0].CallID != "edit" ||
-			review.Tools[1].Path != file || review.Tools[1].CallID != "read" || review.Tools[2].CallID != "docs" ||
-			review.Tools[3].CallID != "missing" || review.Tools[3].OK || !review.Tools[4].Truncated {
-			t.Fatalf("review evidence: %s", result.Content)
+		flagged := func(ids ...string) bool { return len(run(ids...).VerificationNotes) != 0 }
+		got := run("read", "slice")
+		if len(got.VerificationNotes) != 0 || len(got.Tools) != 5 ||
+			got.Tools[0].CallID != "edit" ||
+			got.Tools[1].Path != file || got.Tools[1].CallID != "read" || got.Tools[2].CallID != "docs" ||
+			got.Tools[3].CallID != "missing" || got.Tools[3].OK || !got.Tools[4].Truncated {
+			t.Fatalf("review evidence: %+v", got)
 		}
-		for _, id := range []string{`"before"`, `"edit"`, `"missing"`} {
-			if result := run(id); result.Ok || !strings.Contains(result.Content, `"status":"blocked"`) {
-				t.Fatalf("accepted invalid evidence %s: %s", id, result.Content)
+		if got := review(t, `{"status":"completed","summary":"No checks","verification":[]}`, tools); len(got.VerificationNotes) == 0 {
+			t.Fatal("missing citations should be visible to the planner")
+		}
+		for _, id := range []string{"before", "edit", "missing", "unknown"} {
+			if notes := run(id).VerificationNotes; len(notes) != 1 || !strings.Contains(notes[0], id) {
+				t.Fatalf("missing advisory for %s: %v", id, notes)
 			}
 		}
 		tools = append(tools, patch("later", "app.go"))
-		if run(`"read"`).Ok {
-			t.Fatal("old read verified a subsequent edit")
+		if !flagged("read") {
+			t.Fatal("stale read not flagged")
 		}
 
 		check := toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "test", Ok: true,
 			Content: `{"command":"go test ./...","exitCode":0,"verificationStatus":"passed"}`})
 		tools = []executionEvidence{check, patch("edit", "app.go")}
-		if run(`"test"`).Ok {
-			t.Fatal("test before the edit verified the new code")
+		if !flagged("test") {
+			t.Fatal("pre-edit test not flagged")
 		}
 		check.CallID = "rerun"
 		tools = append(tools, check)
-		if !run(`"rerun"`).Ok || run(`"test","rerun"`).Ok {
-			t.Fatal("only the post-edit test should verify the new code")
+		if notes := run("test", "rerun").VerificationNotes; flagged("rerun") || len(notes) != 1 || !strings.Contains(notes[0], "test") {
+			t.Fatal("only the pre-edit test should be flagged")
 		}
 		tools = append(tools, toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "custom", Ok: true,
 			Content: `{"command":"node scripts/check.cjs","exitCode":0}`}))
-		if run(`"custom"`).Ok || !run(`"rerun","custom"`).Ok {
-			t.Fatal("an unclassified command may supplement a check, but cannot establish verification on its own")
+		if got := run("custom"); len(got.VerificationNotes) != 0 || got.Tools[3].VerificationStatus != "" || flagged("rerun", "custom") {
+			t.Fatal("leave unclassified commands to the planner without inventing a passing check")
 		}
 		for _, name := range []string{tool.TimeGetCurrent, tool.FileList, tool.FileSearch, tool.GitCommit, tool.PlanUpdate} {
 			tools = []executionEvidence{patch("edit", "app.go"), {Name: name, OK: true, CallID: "other"}}
-			if CanVerifyExecution(name, true) || run(`"other"`).Ok {
+			if CanVerifyExecution(name, true) || !flagged("other") {
 				t.Errorf("%s counted as verification", name)
 			}
 		}
@@ -2281,19 +2341,19 @@ func TestOrchestrationVerification(t *testing.T) {
 			move(tool.FileMove, root, root+"-new"), rename,
 		} {
 			tools = []executionEvidence{read("before"), change, read("after")}
-			if run(`"before"`).Ok || run(`"before","after"`).Ok || !run(`"after"`).Ok {
+			if !flagged("before") || !flagged("before", "after") || flagged("after") {
 				t.Errorf("wrong freshness after %s: %+v", change.Name, change)
 			}
 		}
 		tools = []executionEvidence{read("source"), move(tool.FileCopy, file, other), {Name: tool.FileSlice, CallID: "dest", Path: other, OK: true}}
-		if run(`"source"`).Ok || !run(`"source","dest"`).Ok {
+		if flagged("source") || flagged("source", "dest") {
 			t.Fatal("copying from a file invalidated an unchanged source")
 		}
 	})
 
 	for _, tc := range []struct {
-		payload  string
-		verified bool
+		payload string
+		clean   bool
 	}{
 		{`{"fresh":true,"diagnostics":[]}`, true},
 		{`{"fresh":true,"diagnostics":[{"severity":"warning"}]}`, true},
@@ -2304,29 +2364,30 @@ func TestOrchestrationVerification(t *testing.T) {
 	} {
 		ev := toolEvidence(store.ContentPart{Name: tool.CodeDiagnostics, CallID: "diag", Ok: true, Content: tc.payload})
 		report := executionReport{Tools: []executionEvidence{ev}, Verification: []string{"diag"}}
-		if report.verified() != tc.verified {
+		if (len(report.verificationNotes()) == 0) != tc.clean || (ev.VerificationStatus == "passed") != tc.clean {
 			t.Errorf("diagnostics %s: %+v", tc.payload, ev)
 		}
 	}
 
 	for _, tc := range []struct {
-		payload  string
-		verified bool
+		payload string
+		flagged bool
 	}{
-		{`{"command":"go test","exitCode":0,"verificationStatus":"passed"}`, true},
+		{`{"command":"go test","exitCode":0,"verificationStatus":"passed"}`, false},
 		{`{"command":"date","exitCode":0}`, false},
-		{`{"command":"go test","exitCode":1}`, false},
-		{`{"command":"go test","exitCode":0,"verificationStatus":"failed"}`, false},
-		{`{"running":true}`, false},
+		{`{"command":"go test","exitCode":1}`, true},
+		{`{"command":"go test","exitCode":0,"verificationStatus":"failed"}`, true},
+		{`{"command":"go test","exitCode":0,"verificationStatus":"completed"}`, true},
+		{`{"running":true}`, true},
 	} {
 		ev := toolEvidence(store.ContentPart{Name: tool.CommandRun, CallID: "run", Ok: true, Content: tc.payload})
 		report := executionReport{Tools: []executionEvidence{ev}, Verification: []string{"run"}}
-		if report.verified() != tc.verified {
+		if (len(report.verificationNotes()) != 0) != tc.flagged || (ev.Command == "date" && ev.VerificationStatus != "") {
 			t.Fatalf("evidence: %+v", ev)
 		}
 		report.Verification = []string{"not-run"}
-		if report.verified() {
-			t.Fatal("accepted missing evidence")
+		if len(report.verificationNotes()) == 0 {
+			t.Fatal("missing evidence not flagged")
 		}
 	}
 }

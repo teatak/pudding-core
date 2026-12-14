@@ -102,10 +102,15 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 	name := "fileChange"
 	input := map[string]any{}
 	var changePaths []string
+	var command *agentCommand
 	if method == "item/commandExecution/requestApproval" {
 		name = "commandExecution"
 		input["command"] = p.Command
 		input["cwd"] = p.Cwd
+		if p.AllowsCommandReview() {
+			// An on-request approval can allow Codex to leave its sandbox.
+			command = &agentCommand{name: "codex.commandExecution", command: p.Command, cwd: p.Cwd, host: true}
+		}
 	} else if call, ok := t.calls[p.ItemID]; ok {
 		// Preserve the proposed paths and diff in the native file approval.
 		var proposal struct{ Changes json.RawMessage }
@@ -122,6 +127,9 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 	}
 	if p.GrantRoot != "" {
 		input["grantRoot"] = p.GrantRoot
+	}
+	if p.AdditionalPermissions != nil {
+		input["additionalPermissions"] = p.AdditionalPermissions
 	}
 	if p.Reason != "" {
 		input["reason"] = p.Reason
@@ -141,7 +149,7 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 		ToolCall: acp.Update{ToolCallID: p.ItemID, Name: name, Title: p.Reason, RawInput: mustJSON(input)},
 		Options:  options,
 	}
-	out := t.engine.requestAgentPermission(ctx, t.sessionID, t.turnID, "Codex", "codex:"+p.ItemID, permission)
+	out := t.engine.requestAgentPermission(ctx, t.sessionID, t.turnID, "Codex", "codex:"+p.ItemID, permission, command)
 	if out.Outcome == "selected" {
 		return out.OptionID
 	}
