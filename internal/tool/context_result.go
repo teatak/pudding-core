@@ -48,6 +48,11 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 			return tree
 		}
 	}
+	if name == BrowserScroll && ok && strings.Contains(content, `"textMode"`) {
+		if view, formatted := modelBrowserScroll(content, ref, canRead); formatted {
+			return view
+		}
+	}
 	if name == ComputerObserve && ok {
 		if tree, formatted := modelComputerObservation(content, ref, canRead); formatted {
 			return tree

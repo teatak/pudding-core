@@ -259,6 +259,68 @@ func TestCancelledFirstTurnShutsDownPromptly(t *testing.T) {
 	}
 }
 
+func TestStopPersistsPartialModelTurnAndLeavesQueueForRestart(t *testing.T) {
+	eng, db, hub, sid := newTestEngine(t)
+	ctx := t.Context()
+	chunks := make(chan provider.Chunk, 1)
+	chunks <- provider.Chunk{Delta: "unfinished answer"}
+	eng.resolver = registry.Static(compactClientFunc(func(context.Context, provider.Request) (<-chan provider.Chunk, error) {
+		return chunks, nil
+	}))
+	defer close(chunks)
+	events, unsubscribe := hub.Subscribe(sid)
+	defer unsubscribe()
+	req, disconnect := context.WithCancel(ctx)
+	first, err := eng.Submit(req, SubmitInput{SessionID: sid, ClientMessageID: "first", Text: "go"})
+	disconnect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTurnDelta(t, events, first.TurnID)
+	next, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "next", Text: "later"})
+	if err != nil || !next.Queued {
+		t.Fatalf("queue next: %+v, %v", next, err)
+	}
+	eng.Stop()
+	done := make(chan struct{})
+	go func() { eng.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not interrupt the model stream")
+	}
+	turn, err := db.GetConversationTurn(ctx, sid, first.TurnID)
+	if err != nil || turn.Status != store.TurnCancelled || len(turn.Messages) != 2 ||
+		turn.Messages[1].Text != "unfinished answer" || !turn.Messages[1].Interrupted {
+		t.Fatalf("partial turn after Stop: %+v, %v", turn, err)
+	}
+	if promoted, queued, err := db.LookupSubmission(ctx, sid, "next"); err != nil || promoted != nil || queued == nil {
+		t.Fatalf("shutdown consumed queued input: %+v, %+v, %v", promoted, queued, err)
+	}
+	if _, err := eng.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "late", Text: "late"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Submit after Stop: %v", err)
+	}
+}
+
+func waitTurnDelta(t *testing.T, events <-chan event.Event, turnID string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case ev := <-events:
+			if ev.TurnID == turnID && ev.Kind == event.TurnDelta {
+				return
+			}
+			if ev.Kind == event.TurnFailed {
+				t.Fatalf("turn failed before streaming: %s", ev.Error)
+			}
+		case <-timeout.C:
+			t.Fatal("no streamed output")
+		}
+	}
+}
+
 func TestSubmitHappyPath(t *testing.T) {
 	eng, ms, hub, sid := newTestEngine(t, mock.WithScript([]string{"你好", ",", "世界"}), mock.WithDelay(time.Millisecond))
 	sub, unsub := hub.Subscribe(sid)

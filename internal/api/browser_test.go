@@ -52,18 +52,23 @@ func TestBrowserObservePagination(t *testing.T) {
 	opened := req(t, http.MethodPost, srv.URL+"/sessions/sess_observe/browser/open", map[string]string{"url": "example.org"})
 	tab := decodeJSON[browser.TabSnapshot](t, opened)
 	endpoint := srv.URL + "/sessions/sess_observe/browser/tabs/" + tab.ID + "/observe"
-	resp := req(t, http.MethodPost, endpoint, map[string]any{"offset": 100, "maxElements": 25, "textMode": "document", "textOffset": 6000, "optionOffset": 0})
+	resp := req(t, http.MethodPost, endpoint, map[string]any{"offset": 100, "maxElements": 25, "textMode": "document", "textOffset": 6000, "optionOffset": 0, "linkFilter": "*"})
 	out := decodeJSON[browser.ObserveResult](t, resp)
 	if resp.StatusCode != http.StatusOK || svc.observeOptions.Offset != 100 || svc.observeOptions.MaxElements != 25 || out.TotalElements != 125 || out.NextOffset != nil {
 		t.Fatalf("observation pagination lost: status=%d options=%+v result=%+v", resp.StatusCode, svc.observeOptions, out)
 	}
-	if svc.observeOptions.TextMode != "document" || svc.observeOptions.TextOffset != 6000 || out.TextMode != "document" || out.TextOffset != 6000 || out.NextTextOffset == nil || *out.NextTextOffset != nextText {
+	if svc.observeOptions.TextMode != "document" || svc.observeOptions.LinkFilter != "*" || svc.observeOptions.TextOffset != 6000 || out.TextMode != "document" || out.TextOffset != 6000 || out.NextTextOffset == nil || *out.NextTextOffset != nextText {
 		t.Fatalf("text pagination lost: options=%+v result=%+v", svc.observeOptions, out)
 	}
 	if svc.observeOptions.OptionOffset == nil || *svc.observeOptions.OptionOffset != 0 {
 		t.Fatal("first option page was mistaken for a default observation")
 	}
-	for _, invalid := range []map[string]any{{"offset": -1}, {"textOffset": -1}, {"optionOffset": -1}, {"textMode": "other"}, {"include": "unknown"}, {"query": "  "}, {"tableIndex": 1}, {"include": "table", "tableIndex": -1}} {
+	resp = req(t, http.MethodPost, endpoint, map[string]any{"offset": 100, "query": "news", "include": "text", "mainOnly": true, "wholeBlock": true})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !svc.observeOptions.MainOnly || !svc.observeOptions.WholeBlock {
+		t.Fatalf("lost text filters: %+v", svc.observeOptions)
+	}
+	for _, invalid := range []map[string]any{{"offset": -1}, {"textOffset": -1}, {"optionOffset": -1}, {"textMode": "other"}, {"include": "unknown"}, {"query": "  "}, {"tableIndex": 1}, {"include": "table", "tableIndex": -1}, {"linkFilter": " "}, {"include": "controls", "linkFilter": "*"}, {"mainOnly": true, "include": "table"}, {"wholeBlock": true}, {"include": "controls", "query": "a", "wholeBlock": true}} {
 		resp = req(t, http.MethodPost, endpoint, invalid)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusBadRequest || svc.observeOptions.Offset != 100 {
@@ -203,6 +208,11 @@ func TestBrowserTabsAreSessionScoped(t *testing.T) {
 	scrolled := decodeJSON[browser.ActionResult](t, resp)
 	if resp.StatusCode != http.StatusOK || scrolled.Action != "scroll" || browserSvc.scrollY != 400 {
 		t.Fatalf("scroll status=%d result=%+v deltaY=%v", resp.StatusCode, scrolled, browserSvc.scrollY)
+	}
+	resp = req(t, http.MethodPost, srv.URL+"/sessions/sess_a/browser/tabs/"+tab.ID+"/scroll", map[string]any{"deltaY": 200, "mainOnly": true})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || browserSvc.scrollY != 400 {
+		t.Fatal("scroll with invalid read options must be rejected before moving")
 	}
 
 	resp = req(t, http.MethodPost, srv.URL+"/sessions/sess_b/browser/tabs/"+tab.ID+"/click", map[string]string{"selector": "#save"})

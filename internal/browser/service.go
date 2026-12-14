@@ -85,6 +85,9 @@ type ObserveOptions struct {
 	Include      string `json:"include,omitempty"`
 	TableIndex   *int   `json:"tableIndex,omitempty"`
 	Query        string `json:"query,omitempty"`
+	LinkFilter   string `json:"linkFilter,omitempty"`
+	MainOnly     bool   `json:"mainOnly,omitempty"`
+	WholeBlock   bool   `json:"wholeBlock,omitempty"`
 	FrameID      string `json:"frameID,omitempty"`
 	WindowID     string `json:"windowID,omitempty"`
 	TextMode     string `json:"textMode,omitempty"`
@@ -104,6 +107,16 @@ func (opts ObserveOptions) Validate() error {
 	}
 	if opts.Query != "" && strings.TrimSpace(opts.Query) == "" {
 		return errors.New("query must contain a keyword")
+	}
+	hasText := opts.Include != "controls" && opts.Include != "table"
+	if opts.LinkFilter != "" && (strings.TrimSpace(opts.LinkFilter) == "" || !hasText) {
+		return errors.New("linkFilter requires a URL substring or * and text output")
+	}
+	if opts.MainOnly && !hasText {
+		return errors.New("mainOnly requires text output")
+	}
+	if opts.WholeBlock && (!hasText || opts.Query == "") {
+		return errors.New("wholeBlock requires a text query")
 	}
 	if opts.Offset < 0 {
 		return errors.New("offset must be non-negative")
@@ -162,6 +175,9 @@ type ObserveResult struct {
 	Include           string            `json:"include,omitempty"`
 	Table             *ObservedTable    `json:"table,omitempty"`
 	Query             string            `json:"query,omitempty"`
+	LinkFilter        string            `json:"linkFilter,omitempty"`
+	MainOnly          bool              `json:"mainOnly,omitempty"`
+	WholeBlock        bool              `json:"wholeBlock,omitempty"`
 	FrameID           string            `json:"frameID,omitempty"`
 	WindowID          string            `json:"windowID,omitempty"`
 	Frames            []FrameInfo       `json:"frames"`
@@ -364,12 +380,26 @@ type DragInput struct {
 }
 
 type ScrollInput struct {
-	FrameID  string  `json:"frameID,omitempty"`
-	WindowID string  `json:"windowID,omitempty"`
-	TabID    string  `json:"tabID,omitempty"`
-	Selector string  `json:"selector,omitempty"`
-	DeltaX   float64 `json:"deltaX,omitempty"`
-	DeltaY   float64 `json:"deltaY,omitempty"`
+	FrameID      string  `json:"frameID,omitempty"`
+	WindowID     string  `json:"windowID,omitempty"`
+	TabID        string  `json:"tabID,omitempty"`
+	Selector     string  `json:"selector,omitempty"`
+	DeltaX       float64 `json:"deltaX,omitempty"`
+	DeltaY       float64 `json:"deltaY,omitempty"`
+	ReadText     bool    `json:"readText,omitempty"`
+	MainOnly     bool    `json:"mainOnly,omitempty"`
+	LinkFilter   string  `json:"linkFilter,omitempty"`
+	MaxTextChars int     `json:"maxTextChars,omitempty"`
+}
+
+func (in ScrollInput) Validate() error {
+	if !in.ReadText && (in.MainOnly || in.LinkFilter != "" || in.MaxTextChars != 0) {
+		return errors.New("mainOnly, linkFilter and maxTextChars require readText")
+	}
+	if in.LinkFilter != "" && strings.TrimSpace(in.LinkFilter) == "" {
+		return errors.New("linkFilter requires a URL substring or *")
+	}
+	return nil
 }
 
 type ActionResult struct {

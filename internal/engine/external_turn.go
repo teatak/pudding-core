@@ -62,6 +62,9 @@ func (e *Engine) RedeemExternalAgentInvite(ctx context.Context, invite, credenti
 func (e *Engine) BeginExternalTurn(ctx context.Context, credentialHash, task string) (string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.auxCtx.Err(); err != nil {
+		return "", err
+	}
 	b, err := e.store.AgentBinding(ctx, credentialHash)
 	if err != nil {
 		return "", err

@@ -601,7 +601,7 @@ func (e *Engine) widgetTick(now time.Time) {
 					continue
 				}
 				e.mu.Lock()
-				if e.running[p.SessionID] != nil || e.compacting[p.SessionID] {
+				if e.auxCtx.Err() != nil || e.running[p.SessionID] != nil || e.compacting[p.SessionID] {
 					e.mu.Unlock()
 					continue
 				}
@@ -621,14 +621,10 @@ func (e *Engine) widgetTick(now time.Time) {
 					e.mu.Unlock()
 					continue
 				}
-				turnCtx := plugin.WithRuntimeID(context.Background(), run.runtimeID)
+				turnCtx, active := e.registerModelTurnLocked(p.SessionID, res.Turn.ID, resolved.providerName, run.runtimeID)
 				turnCtx = plugin.WithWidgetRequest(turnCtx, plugin.WidgetRequest{RunID: run.ID, NotificationID: r.ID})
-				turnCtx, cancel := context.WithCancel(turnCtx)
-				active := newActiveTurn(res.Turn.ID, cancel)
-				e.running[p.SessionID] = active
 				e.mu.Unlock()
 
-				e.wg.Add(1)
 				go e.runTurn(turnCtx, p.SessionID, res.Turn.ID, resolved, client, active)
 			}
 		}

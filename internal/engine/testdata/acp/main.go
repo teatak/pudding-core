@@ -72,6 +72,7 @@ func main() {
 	var pending any
 	var formSupported bool
 	failedToolOnCancel := false
+	slowExit := false
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	for scanner.Scan() {
@@ -187,7 +188,7 @@ func main() {
 				text += part.Text
 			}
 			if strings.HasPrefix(text, "Review a single proposed operation") {
-				if collaboration.url != "" || model != "flash" {
+				if collaboration.url != "" || model != "flash" || effort != "low" {
 					os.Exit(17)
 				}
 				if strings.HasSuffix(text, "try-tool") {
@@ -395,6 +396,13 @@ func main() {
 			if text == "crash" {
 				os.Exit(7)
 			}
+			slowExit = strings.HasSuffix(text, "slow-exit")
+			if strings.HasSuffix(text, "ignore-shutdown") {
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "partial"}})
+				// Simulate an agent that no longer reads cancellation or EOF.
+				time.Sleep(20 * time.Second)
+				return
+			}
 			if strings.HasSuffix(text, "hold") {
 				pending = m.ID
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "HOLD_READY"}})
@@ -446,5 +454,11 @@ func main() {
 		case "session/close":
 			reply(m.ID, map[string]any{})
 		}
+	}
+	if slowExit {
+		if err := os.WriteFile("stdin-closed", nil, 0600); err != nil {
+			panic(err)
+		}
+		time.Sleep(20 * time.Second)
 	}
 }

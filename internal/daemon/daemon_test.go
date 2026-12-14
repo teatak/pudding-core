@@ -1,8 +1,12 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,8 +15,131 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/config"
+	"github.com/teatak/pudding-core/internal/engine"
+	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/home"
+	"github.com/teatak/pudding-core/internal/provider"
+	"github.com/teatak/pudding-core/internal/provider/registry"
+	"github.com/teatak/pudding-core/internal/store"
+	"github.com/teatak/pudding-core/internal/store/sqlitestore"
 )
+
+func TestShutdownClosesIncompleteHTTPRequest(t *testing.T) {
+	d, err := Start(Options{Home: t.TempDir(), Addr: "127.0.0.1:0", Mock: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Shutdown(context.Background())
+	conn, err := net.DialTimeout("tcp", d.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A cancelled request context alone cannot interrupt a pending body read.
+	_, err = fmt.Fprintf(conn, "POST /sessions HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Length: 128\r\nExpect: 100-continue\r\n\r\n", d.Addr(), d.Token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != http.StatusContinue {
+		t.Fatalf("pending body read: %v, %v", resp, err)
+	}
+	resp.Body.Close()
+	started := time.Now()
+	if err := d.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+		t.Fatalf("incomplete request delayed shutdown by %s", elapsed)
+	}
+	if _, err := reader.ReadByte(); err == nil || os.IsTimeout(err) {
+		t.Fatalf("HTTP connection not closed: %v", err)
+	}
+}
+
+// The provider does not observe cancellation until its initial request returns.
+type slowProvider struct {
+	started  chan struct{}
+	returned chan struct{}
+}
+
+func (*slowProvider) Name() string { return "slow" }
+func (p *slowProvider) Stream(ctx context.Context, _ provider.Request) (<-chan provider.Chunk, error) {
+	close(p.started)
+	<-p.returned
+	return nil, ctx.Err()
+}
+
+func TestShutdownDeadlineKeepsSQLiteUntilTurnFinishes(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	cfg := config.NewManager(dir)
+	if err := cfg.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	p := &slowProvider{started: make(chan struct{}), returned: make(chan struct{})}
+	if err := cfg.PutProviderProfile(ctx, &store.ProviderProfile{ID: p.Name(), Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "model"}}}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "pudding.db")
+	db, err := sqlitestore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{store: db, server: &http.Server{}, stopSSE: func() {},
+		engine: engine.New(db, event.NewHub(), registry.Static(p), cfg)}
+	release := sync.OnceFunc(func() { close(p.returned) })
+	defer func() { release(); d.Shutdown(context.Background()) }()
+	if err := db.CreateSession(ctx, &store.Session{ID: "s", Provider: p.Name(), Model: "model"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.engine.Submit(ctx, engine.SubmitInput{SessionID: "s", ClientMessageID: "first", Text: "start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.started:
+	case <-time.After(3 * time.Second):
+		turn, err := db.GetConversationTurn(ctx, "s", res.TurnID)
+		t.Fatalf("provider did not start: %+v, %v", turn, err)
+	}
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- d.Shutdown(short) }()
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown with blocked provider: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown ignored caller deadline")
+	}
+	if _, err := db.RunningTurn(ctx, "s"); err != nil {
+		t.Fatalf("SQLite closed before the turn finished: %v", err)
+	}
+	release()
+	if err := d.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetSession(ctx, "s"); err == nil {
+		t.Fatal("SQLite still open after shutdown")
+	}
+	reopened, err := sqlitestore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	turn, err := reopened.GetConversationTurn(ctx, "s", res.TurnID)
+	if err != nil || turn.Status != store.TurnCancelled {
+		t.Fatalf("interrupted turn after reopening SQLite: %+v, %v", turn, err)
+	}
+}
 
 func TestStartClaimsPortBeforeOpeningRuntimeState(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

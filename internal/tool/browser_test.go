@@ -60,14 +60,26 @@ func TestBuiltinBrowserObservePagination(t *testing.T) {
 			t.Fatalf("invalid arguments reached browser: %+v result=%+v", fake.observeOptions, res)
 		}
 	}
-	fake.observation = browser.ObserveResult{Include: "text", Query: "骑车", Text: "[0] 骑车🚲"}
-	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","include":"text","query":"骑车"}`)})
-	if !res.Ok || fake.observeOptions.Include != "text" || fake.observeOptions.Query != "骑车" || res.SummaryKind != SummaryReadChars || res.SummaryCount != 7 {
+	const post = "[0] 骑车🚲 <https://feed.example/u/status/1>"
+	fake.observation = browser.ObserveResult{Include: "text", Query: "骑车", LinkFilter: "/status/", Text: post}
+	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","include":"text","query":"骑车","linkFilter":"/status/"}`)})
+	if !res.Ok || fake.observeOptions.Include != "text" || fake.observeOptions.Query != "骑车" || fake.observeOptions.LinkFilter != "/status/" || res.SummaryKind != SummaryReadChars || res.SummaryCount != len([]rune(post)) {
 		t.Fatalf("text-only observe lost filters or character count: %+v result=%+v", fake.observeOptions, res)
 	}
 	observation = decodeToolResult(t, res)["observation"].(map[string]any)
-	if observation["include"] != "text" || observation["query"] != "骑车" || observation["text"] != "[0] 骑车🚲" {
+	if observation["include"] != "text" || observation["query"] != "骑车" || observation["text"] != post {
 		t.Fatalf("lost search result: %+v", observation)
+	}
+	view := ModelResultContent(BrowserObserve, true, res.Content, "turn", "read", true)
+	if !strings.Contains(view, post) || strings.Contains(view, "Controls:") {
+		t.Fatalf("missing inline link or unexpected controls in %s", view)
+	}
+	fake.observation.MainOnly, fake.observation.WholeBlock = true, true
+	fake.observation.Text = "骑车🚲\n经过大桥"
+	res = runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserObserve, Args: json.RawMessage(`{"tabID":"tab_1","include":"text","query":"骑车","mainOnly":true,"wholeBlock":true}`)})
+	view = ModelResultContent(BrowserObserve, true, res.Content, "turn", "block", true)
+	if !res.Ok || !fake.observeOptions.WholeBlock || !fake.observeOptions.MainOnly || !strings.Contains(view, "Matching blocks:\n"+fake.observation.Text) || strings.Contains(view, "source offset") {
+		t.Fatalf("expected a complete block without an excerpt offset: %s", view)
 	}
 	fake.observation = browser.ObserveResult{Include: "table", Table: &browser.ObservedTable{
 		Index: 1, Count: 2, Headers: []string{"Order", "Cost"}, Rows: [][]string{{"A", "12"}, {"B", "16"}}, TotalRows: 2,
@@ -493,8 +505,22 @@ func (f *fakeToolBrowser) Type(context.Context, string, string, browser.TypeInpu
 	return browser.ActionResult{}, nil
 }
 
-func (f *fakeToolBrowser) Scroll(context.Context, string, string, browser.ScrollInput) (browser.ActionResult, error) {
-	return browser.ActionResult{}, nil
+func (f *fakeToolBrowser) Scroll(_ context.Context, _, _ string, in browser.ScrollInput) (browser.ActionResult, error) {
+	result := map[string]any{"moved": true}
+	if in.ReadText {
+		result["text"], result["textMode"] = "🚲 <https://feed.example/status/1>", "viewport"
+	}
+	return browser.ActionResult{Action: "scroll", Result: result}, nil
+}
+
+func TestBuiltinBrowserScrollText(t *testing.T) {
+	runner := NewBuiltinRunner(WithBrowser(&fakeToolBrowser{}))
+	res := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserScroll, Args: json.RawMessage(`{"tabID":"tab_1","readText":true,"mainOnly":true,"linkFilter":"/status/"}`)})
+	const body = "🚲 <https://feed.example/status/1>"
+	view := ModelResultContent(BrowserScroll, res.Ok, res.Content, "turn", "read", true)
+	if !res.Ok || res.SummaryKind != SummaryReadChars || res.SummaryCount != len([]rune(body)) || !strings.Contains(view, `"moved":true`) || !strings.HasSuffix(view, body) {
+		t.Fatalf("scroll outcome or inline text lost: %+v %s", res, view)
+	}
 }
 
 func (f *fakeToolBrowser) Close() error { return nil }

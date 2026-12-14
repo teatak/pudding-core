@@ -697,6 +697,7 @@ export const toolApproval = z.object({
   review: z.object({
     model: z.string(),
     decision: z.enum(["allow", "deny", "ask", "failed", "invalid", "timeout"]),
+    reason: z.string().optional(),
     durationMs: z.number(),
     inputTokens: z.number().optional(),
     outputTokens: z.number().optional(),
@@ -1200,6 +1201,9 @@ export const observedBrowserElement = z.object({
 const browserObservationFilter = {
   include: z.enum(["both", "text", "controls", "table"]).optional(),
   query: z.string().trim().min(1).optional(),
+  linkFilter: z.string().trim().min(1).optional(),
+  mainOnly: z.boolean().optional(),
+  wholeBlock: z.boolean().optional(),
 };
 export const browserObservation = z.object({
   ...browserObservationFilter,
@@ -1328,6 +1332,12 @@ export const browserObserveRequest = z.object({
   offset: z.number().int().nonnegative().optional(),
 }).refine(req => req.tableIndex === undefined || req.include === "table", {
   path: ["tableIndex"], message: "tableIndex requires include=table",
+}).refine(req => !req.linkFilter || (req.include !== "controls" && req.include !== "table"), {
+  path: ["linkFilter"], message: "linkFilter requires text output",
+}).refine(req => !req.mainOnly || (req.include !== "controls" && req.include !== "table"), {
+  path: ["mainOnly"], message: "mainOnly requires text output",
+}).refine(req => !req.wholeBlock || (req.query && req.include !== "controls" && req.include !== "table"), {
+  path: ["wholeBlock"], message: "wholeBlock requires a text query",
 });
 export const browserScreenshotRequest = z.object({
   clip: z.object({
@@ -1362,6 +1372,12 @@ export const browserScrollRequest = z.object({
   selector: z.string().optional(),
   deltaX: z.number().optional(),
   deltaY: z.number().optional(),
+  readText: z.boolean().optional(),
+  mainOnly: z.boolean().optional(),
+  linkFilter: z.string().trim().min(1).optional(),
+  maxTextChars: z.number().optional(),
+}).refine(req => req.readText || !(req.mainOnly || req.linkFilter || req.maxTextChars), {
+  path: ["readText"], message: "mainOnly, linkFilter and maxTextChars require readText",
 });
 
 export const listSessionsResponse = z.object({ sessions: z.array(session) });

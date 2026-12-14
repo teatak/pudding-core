@@ -63,14 +63,15 @@ func WithReapInterval(interval time.Duration) ManagerOption {
 }
 
 type managerEntry struct {
-	spec     ServerSpec
-	process  *Process
-	ready    chan struct{}
-	err      error
-	lastUsed time.Time
-	flushMu  chan struct{}
-	files    map[string]int // guarded by Manager.mu; never held during protocol IO
-	invalid  atomic.Bool
+	spec        ServerSpec
+	process     *Process
+	ready       chan struct{}
+	cancelStart context.CancelFunc
+	err         error
+	lastUsed    time.Time
+	flushMu     chan struct{}
+	files       map[string]int // guarded by Manager.mu; never held during protocol IO
+	invalid     atomic.Bool
 }
 
 // Manager owns and shares LSP processes by canonical language root and server kind.
@@ -78,6 +79,7 @@ type Manager struct {
 	mu                sync.Mutex
 	entries           map[ProcessKey]*managerEntry
 	closed            bool
+	children          sync.WaitGroup
 	stop              chan struct{}
 	stopOnce          sync.Once
 	idleTimeout       time.Duration
@@ -236,15 +238,18 @@ func (m *Manager) Acquire(ctx context.Context, spec ServerSpec) (*Process, error
 			m.mu.Unlock()
 			return nil, ErrCapacity
 		}
-		entry := &managerEntry{spec: normalized, ready: make(chan struct{}), lastUsed: time.Now(), flushMu: make(chan struct{}, 1)}
+		startCtx, cancelStart := context.WithCancel(ctx)
+		entry := &managerEntry{spec: normalized, ready: make(chan struct{}), cancelStart: cancelStart, lastUsed: time.Now(), flushMu: make(chan struct{}, 1)}
 		ready := entry.ready
 		m.entries[key] = entry
+		m.children.Add(1)
 		m.mu.Unlock()
 
 		if victim != nil {
 			m.closeWithManagerTimeout(victim)
 		}
-		process, startErr := startProcess(ctx, normalized, m.opts)
+		process, startErr := startProcess(startCtx, normalized, m.opts)
+		cancelStart()
 
 		m.mu.Lock()
 		if current := m.entries[key]; current == entry {
@@ -258,17 +263,20 @@ func (m *Manager) Acquire(ctx context.Context, spec ServerSpec) (*Process, error
 			entry.err = ErrClosed
 		}
 		entry.ready = nil
+		entry.cancelStart = nil
 		m.mu.Unlock()
 		close(ready)
 
 		if startErr != nil {
+			m.children.Done()
 			return nil, startErr
 		}
-		if m.isClosed() {
-			m.closeWithManagerTimeout(process)
+		go m.watchProcess(key, entry, process)
+		if entry.err == ErrClosed {
+			// Close saw this entry while it was still initializing.
+			process.forceTerminate()
 			return nil, ErrClosed
 		}
-		go m.watchProcess(key, entry, process)
 		// Mutations can arrive while initialize is loading the workspace.
 		// Recheck a bounded-queue invalidation before exposing that process.
 		if !entry.invalid.Load() {
@@ -324,6 +332,8 @@ func (m *Manager) watchProcess(key ProcessKey, entry *managerEntry, process *Pro
 		delete(m.entries, key)
 	}
 	m.mu.Unlock()
+	<-process.reaped
+	m.children.Done()
 }
 
 func (m *Manager) reapLoop() {
@@ -368,6 +378,9 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.closed = true
 	var processes []*Process
 	for _, entry := range m.entries {
+		if entry.cancelStart != nil {
+			entry.cancelStart()
+		}
 		if entry.process != nil {
 			processes = append(processes, entry.process)
 		}
@@ -377,6 +390,10 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.stopOnce.Do(func() { close(m.stop) })
 	return closeProcesses(ctx, processes)
 }
+
+// Wait joins OS process reaping after Close, including servers already
+// removed from the acquisition map by an idle sweep or protocol failure.
+func (m *Manager) Wait() { m.children.Wait() }
 
 func (m *Manager) ProcessCount() int {
 	m.mu.Lock()
@@ -396,20 +413,19 @@ func (m *Manager) closeWithManagerTimeout(process *Process) {
 	_ = process.Close(ctx)
 }
 
-func (m *Manager) isClosed() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.closed
-}
-
 func closeProcesses(ctx context.Context, processes []*Process) error {
-	var firstErr error
-	for _, process := range processes {
-		if err := process.Close(ctx); err != nil && !errors.Is(err, context.Canceled) && firstErr == nil {
-			firstErr = err
+	errs := make([]error, len(processes))
+	var wg sync.WaitGroup
+	for i, process := range processes {
+		wg.Go(func() { errs[i] = process.Close(ctx) })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
 		}
 	}
-	return firstErr
+	return nil
 }
 
 func normalizeSpec(spec ServerSpec) (ServerSpec, error) {

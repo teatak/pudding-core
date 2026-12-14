@@ -75,7 +75,7 @@ func TestRedactAttrRemovesCredentialsAndUserText(t *testing.T) {
 	if got := redactAttr(nil, slog.String("text", "private message")).Value.String(); got != "[REDACTED]" {
 		t.Fatalf("text = %q", got)
 	}
-	got := redactText("GET /?token=abc&x=1 Authorization: Bearer xyz")
+	got := RedactText("GET /?token=abc&x=1 Authorization: Bearer xyz")
 	if strings.Contains(got, "abc") || strings.Contains(got, "xyz") {
 		t.Fatalf("credentials were not redacted: %s", got)
 	}

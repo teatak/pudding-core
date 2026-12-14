@@ -36,6 +36,16 @@ func (e *Engine) localCommitMessage(ctx context.Context, providerID, model, prom
 type localReviewRequest struct {
 	accountID string
 	usage     *provider.UsageInfo
+	ready     chan<- time.Time
+}
+
+func (r *localReviewRequest) begin(ctx context.Context) error {
+	select {
+	case r.ready <- time.Now():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Drafts and reviews have their own working directory, agent context and
@@ -60,29 +70,34 @@ func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt str
 	}
 }
 
+func hasAgyChoice(options []acp.ConfigOption, id, value string) bool {
+	for _, opt := range options {
+		if opt.ID == id {
+			return slices.ContainsFunc(opt.Options, func(choice acp.Choice) bool { return choice.Value == value })
+		}
+	}
+	return false
+}
+
 func (e *Engine) agyIsolatedText(ctx context.Context, cwd, model, prompt string, review *localReviewRequest) (string, error) {
 	paths := e.localAgentCandidates()
 	if len(paths) == 0 {
 		return "", ErrNoModel
 	}
 	var message string
-	err := e.withTemporaryAgySession(ctx, paths, cwd, []string{"--sandbox", "--include-default-customizations=false"}, func(c *acp.Client, session acp.SessionResult) error {
-		available := false
-		for _, opt := range session.ConfigOptions {
-			if opt.ID == "model" {
-				for _, m := range opt.Options {
-					if m.Value == model {
-						available = true
-						break
-					}
-				}
-			}
-		}
-		if !available {
+	err := e.withTemporaryAgySession(ctx, paths, cwd, &e.agyText, func(c *acp.Client, session acp.SessionResult) error {
+		if !hasAgyChoice(session.ConfigOptions, "model", model) {
 			return ErrNoModel
 		}
-		if _, err := c.Configure(ctx, session.SessionID, model, "", ""); err != nil {
+		// The available thinking levels depend on the selected model.
+		options, err := c.Configure(ctx, session.SessionID, model, "", "")
+		if err != nil {
 			return err
+		}
+		if hasAgyChoice(options, "thought_level", isolatedTextReasoningEffort) {
+			if _, err := c.Configure(ctx, session.SessionID, "", isolatedTextReasoningEffort, ""); err != nil {
+				return err
+			}
 		}
 		var text strings.Builder
 		promptCtx, cancel := context.WithCancel(ctx)
@@ -103,6 +118,9 @@ func (e *Engine) agyIsolatedText(ctx context.Context, cwd, model, prompt string,
 			handlers.Permission = func(context.Context, acp.Permission) acp.Outcome {
 				cancel()
 				return acp.Outcome{Outcome: "cancelled"}
+			}
+			if err := review.begin(promptCtx); err != nil {
+				return err
 			}
 		}
 		result, err := c.Prompt(promptCtx, session.SessionID, []acp.Content{{Type: "text", Text: prompt}}, handlers)
@@ -173,7 +191,7 @@ func (e *Engine) codexIsolatedText(ctx context.Context, cwd, home, model, prompt
 		return "", err
 	}
 	defer release()
-	c, err := codexruntime.Open(ctx, codexaccount.Executable(), home, cwd, credential.Token, "")
+	c, err := codexruntime.Open(ctx, e.auxCtx, codexaccount.Executable(), home, cwd, credential.Token, "")
 	if err != nil {
 		return "", err
 	}
@@ -205,8 +223,11 @@ func (e *Engine) codexIsolatedText(ctx context.Context, cwd, home, model, prompt
 			}
 			return errors.New("unexpected review tool")
 		}
+		if err := review.begin(ctx); err != nil {
+			return "", err
+		}
 	}
-	result, err := c.Run(ctx, thread, model, "", []codexruntime.Input{{Type: "text", Text: prompt}}, handlers)
+	result, err := c.Run(ctx, thread, model, isolatedTextReasoningEffort, []codexruntime.Input{{Type: "text", Text: prompt}}, handlers)
 	if review != nil && result.HasUsage {
 		*review.usage = codexUsageInfo(result.Usage.Total)
 	}

@@ -7,14 +7,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/engine/testdata/host"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "hold-stdout" {
+		time.Sleep(20 * time.Second)
+		return
+	}
 	// The app-server must not inherit the parent CLI's history database.
 	if !filepath.IsAbs(os.Getenv("CODEX_HOME")) || os.Getenv("CODEX_SQLITE_HOME") != "" {
 		os.Exit(18)
@@ -117,11 +123,14 @@ func main() {
 			reply(msg.ID, map[string]any{"turn": map[string]string{"id": turn, "status": "inProgress"}})
 			switch {
 			case strings.HasPrefix(input, "Review a single proposed operation"):
-				if !ephemeral || continued || hostURL != "" || len(msg.Params.Input) != 1 {
+				if !ephemeral || continued || hostURL != "" || len(msg.Params.Input) != 1 || msg.Params.Effort != "low" {
 					os.Exit(17)
 				}
-				text("ASK")
+				text("ASK\nHost access needs confirmation.")
 				usage(20, 20)
+				complete("completed")
+			case strings.Contains(input, "<git_diff>"):
+				text("fixture reply " + msg.Params.Effort + " " + input)
 				complete("completed")
 			case strings.HasSuffix(input, host.InspectPlan):
 				// The interrupt left the first request on this thread. The
@@ -295,6 +304,17 @@ func main() {
 				} else {
 					complete("failed")
 				}
+			case input == "ignore-shutdown":
+				// Killing only the app-server would leave this descendant
+				// holding the transport open until its own exit.
+				child := exec.Command(os.Args[0], "hold-stdout")
+				child.Stdout = os.Stdout
+				if err := child.Start(); err != nil {
+					panic(err)
+				}
+				text("partial")
+				_ = child.Wait()
+				return
 			case strings.HasSuffix(input, "permission-test"):
 				const cmd = "echo fixture"
 				if sessionApproved[cmd] {

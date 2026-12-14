@@ -112,6 +112,7 @@ type ToolApproval struct {
 type ToolReview struct {
 	Model        string   `json:"model"`
 	Decision     string   `json:"decision"`
+	Reason       string   `json:"reason,omitempty"` // Short, user-facing explanation for ASK or DENY.
 	DurationMS   int64    `json:"durationMs"`
 	InputTokens  *int     `json:"inputTokens,omitempty"`
 	OutputTokens *int     `json:"outputTokens,omitempty"`

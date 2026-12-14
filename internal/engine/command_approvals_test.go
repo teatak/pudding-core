@@ -54,7 +54,7 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 		name, toolName, args, reply, decision string
 		askMode, manual, reject, executor     bool
 		aiOff                                 bool
-		reviewer                              string
+		reviewer, reason                      string
 	}{
 		{name: "default skips AI even with a turn model", aiOff: true, args: host, reply: "ALLOW", manual: true, reject: true},
 		{name: "disabled skips remembered reviewer", aiOff: true, reviewer: "safety", args: host, reply: "ALLOW", manual: true, reject: true},
@@ -76,9 +76,10 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 		{name: "review credentials", args: `{"scope":"project","command":"security find-generic-password","execution":"host","host_access_reason":"account check"}`, reply: "DENY", decision: "deny", manual: true, reject: true},
 		{name: "allow exact host command once", args: host, reply: "ALLOW", decision: "allow"},
 		{name: "review sandbox inspection", args: `{"scope":"project","command":"git show-ref --verify refs/heads/main"}`, reply: "ALLOW", decision: "allow"},
-		{name: "deny then user approves", args: host, reply: "DENY", decision: "deny", manual: true},
-		{name: "uncertain then user denies", args: host, reply: "ASK", decision: "ask", manual: true, reject: true},
+		{name: "deny then user approves", args: host, reply: "DENY\n范围超出本次任务。", decision: "deny", reason: "范围超出本次任务。", manual: true},
+		{name: "uncertain then user denies", args: host, reply: "ASK\r\n  Host access needs confirmation.  ", decision: "ask", reason: "Host access needs confirmation.", manual: true, reject: true},
 		{name: "malformed", args: host, reply: "ALLOW if safe", decision: "invalid", manual: true, reject: true},
+		{name: "qualified allow on second line", args: host, reply: "ALLOW\nOnly if the user agrees.", decision: "invalid", manual: true, reject: true},
 		{name: "executor review", toolName: tool.FileDelete, args: `{"scope":"project","path":"demo.txt"}`, reply: "ALLOW", decision: "allow", executor: true},
 		{name: "timeout", args: host, decision: "timeout", manual: true, reject: true},
 		{name: "executor review timeout", args: host, decision: "timeout", manual: true, reject: true, executor: true},
@@ -165,6 +166,10 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 					case event.ApprovalRequested:
 						if manual || !tc.manual || strings.Contains(string(ev.Payload), "modelReview") != (tc.decision != "") {
 							t.Fatalf("unexpected approval %s", ev.Payload)
+						}
+						var pending struct{ ModelReview event.ToolReview }
+						if json.Unmarshal(ev.Payload, &pending) != nil || pending.ModelReview.Reason != tc.reason {
+							t.Fatalf("wrong pending reason: %+v", pending.ModelReview)
 						}
 						manual = true
 						var err error
@@ -322,7 +327,24 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 			if r == nil || r.Decision != tc.decision || r.Model != wantReviewer || r.DurationMS < 0 || r.Cost == nil || *r.Cost != cost || r.InputTokens == nil || *r.InputTokens != 132 || r.OutputTokens == nil || *r.OutputTokens != 6 {
 				t.Fatalf("wrong review: %+v", r)
 			}
+			if r.Reason != tc.reason || (tc.reason != "" && strings.Contains(result.Content, tc.reason)) {
+				t.Fatalf("reason should be visible only in the review: %+v", result)
+			}
 		})
+	}
+}
+
+func TestToolReviewReason(t *testing.T) {
+	long := strings.Repeat("长", 200)
+	for _, tc := range []struct{ reply, decision, reason string }{
+		{"ASK\nThe URL exposes an access_token=example", "ask", "The URL exposes an access_token=[REDACTED]"},
+		{"DENY\n" + long + "。", "deny", strings.Repeat("长", 199) + "…"},
+		{"ASK\nMissing permission.\nOther output.", "invalid", ""},
+	} {
+		decision, reason := parseToolReview(tc.reply)
+		if decision != tc.decision || reason != tc.reason {
+			t.Errorf("got %q %q, want %q %q", decision, reason, tc.decision, tc.reason)
+		}
 	}
 }
 

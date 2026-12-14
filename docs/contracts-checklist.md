@@ -133,7 +133,8 @@ messages（包括工具结果、已交付的提问回答和中断输出）继续
 | `builtin_plugin_save` | `code` | `{operation:create|update,plugin_id,version,files[]}` | 完整文本包经隔离校验后替换已安装插件；失败保留旧版本；不接受凭据 |
 | `builtin_command_run` | `code` | `{scope:"project", command:string, cwd?, env?, timeout_ms?, background?, tty?}` | 前台返回 `{ok, command, shell, cwd, exitCode, stdout, stderr, ...}`;`background:true` 返回 `{ok, processID, status, running, command, tty, ...}` |
 | `builtin_command_session` | `code` | `{action:"poll"|"write"|"stop", process_id, offset?, max_bytes?, tail_bytes?, wait_ms?, data?}` | poll 返回有界输出与 offset;write 返回 `bytesWritten`;stop 返回终态 |
-| `builtin_browser_observe` | `browser` 插件 | `{tabID?,windowID?,frameID?,include?,query?,tableIndex?,textMode?,textOffset?,maxTextChars?,offset?,maxElements?,optionOffset?}` | 默认读正文和控件，可指定 `text`、`controls` 或 `table`。关键词先匹配再分页，表格按数据行续读 |
+| `builtin_browser_observe` | `browser` 插件 | `{tabID?,windowID?,frameID?,include?,query?,mainOnly?,wholeBlock?,linkFilter?,tableIndex?,textMode?,textOffset?,maxTextChars?,offset?,maxElements?,optionOffset?}` | 默认读正文和控件，可指定 `text`、`controls` 或 `table`。文字可限定主区域、附加网址或按完整内容块搜索。关键词先匹配再分页，表格按数据行续读 |
+| `builtin_browser_scroll` | `browser` 插件 | `{tabID?,windowID?,frameID?,selector?,deltaX?,deltaY?,readText?,mainOnly?,linkFilter?,maxTextChars?}` | 默认返回滚动结果，开启 `readText` 后同时返回新视口的文字和分页游标 |
 | `builtin_browser_screenshot` | `browser` 插件 | `{tabID?,windowID?,clip?:{x,y,width,height}}` | 默认截取当前视口，局部截图使用视口 CSS 像素，按实际 `captureBounds` 换算点击位置 |
 | `builtin_browser_select` | `browser` 插件 | `{tabID?,selector,label?\|value?}`；label/value 必须且只能选一个，允许空选项值 | 原生单选下拉按精确标签/值选择，返回读回的值；歧义、禁用和不支持的控件明确报错 |
 | `builtin_set_turn_topic` | `chat` | `{title}` | 当前轮主题打点；后续未设置新主题的轮次继承；当前主题上下文含 `startMessageID` 和 `startedAt` 供历史查询 |
@@ -163,6 +164,8 @@ executable。cwd 必须位于当前 Project/turn grant 授权目录中;前台默
 AI 审批默认关闭。在 `auto` 模式下，桌面端可传 `approvalModel: {enabled: true}` 让本轮模型审核仍待确认的[工具调用](code-cli-sandbox-design.md#5-审批规则)，也可同时指定 `provider` 和 `model`。PATCH 省略该对象时保留原设置。目录和 Computer Use 的 App 授权仍需人工确认。
 转交人工时，`approval.requested.payload.modelReview` 携带模型意见。最终决定记录在同一
 `callID` 的 `turn.tool.approval` 与 `tool_result.approval`，不拼入给模型的工具输出。
+模型返回 `ask` 或 `deny` 时，`modelReview.reason` 和最终的 `approval.review.reason` 可携带同一句简短说明。
+人工决定不覆盖这条说明。旧记录和没有说明的审核省略该字段。
 `review.cost` 仅记录服务商返回的金额，未提供时省略。审批记录不作为后续授权依据。
 
 macOS desktop daemon 启动时通过用户交互式登录 shell 捕获一次开发环境快照,仅保留

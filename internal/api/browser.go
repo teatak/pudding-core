@@ -38,6 +38,9 @@ type browserObserveReq struct {
 	Include      string `json:"include"`
 	TableIndex   *int   `json:"tableIndex"`
 	Query        string `json:"query"`
+	LinkFilter   string `json:"linkFilter"`
+	MainOnly     bool   `json:"mainOnly"`
+	WholeBlock   bool   `json:"wholeBlock"`
 	TextMode     string `json:"textMode"`
 	TextOffset   int    `json:"textOffset"`
 	OptionOffset *int   `json:"optionOffset"`
@@ -855,6 +858,9 @@ func (s *Server) observeBrowserTab(c *cart.Context) error {
 		Include:      req.Include,
 		TableIndex:   req.TableIndex,
 		Query:        req.Query,
+		LinkFilter:   req.LinkFilter,
+		MainOnly:     req.MainOnly,
+		WholeBlock:   req.WholeBlock,
 		TextMode:     req.TextMode,
 		TextOffset:   req.TextOffset,
 		OptionOffset: req.OptionOffset,
@@ -1001,6 +1007,9 @@ func (s *Server) scrollBrowserTab(c *cart.Context) error {
 	var req browser.ScrollInput
 	if err := decode(c, &req); err != nil && !errors.Is(err, io.EOF) {
 		return badRequest(c, "invalid json body")
+	}
+	if err := req.Validate(); err != nil {
+		return badRequest(c, err.Error())
 	}
 	result, err := s.browser.Scroll(c.Request.Context(), sessionID, tabID, req)
 	if err != nil {

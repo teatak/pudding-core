@@ -79,13 +79,8 @@ type electronBridgeTypeRequest struct {
 }
 
 type electronBridgeScrollRequest struct {
-	FrameID   string  `json:"frameID,omitempty"`
-	WindowID  string  `json:"windowID,omitempty"`
-	SessionID string  `json:"sessionID"`
-	TabID     string  `json:"tabID,omitempty"`
-	Selector  string  `json:"selector,omitempty"`
-	DeltaX    float64 `json:"deltaX,omitempty"`
-	DeltaY    float64 `json:"deltaY,omitempty"`
+	ScrollInput
+	SessionID string `json:"sessionID"`
 }
 
 type electronBridgeTabsResponse struct {
@@ -166,6 +161,9 @@ type electronBridgeObserveResponse struct {
 	Include           string                 `json:"include,omitempty"`
 	Table             *ObservedTable         `json:"table,omitempty"`
 	Query             string                 `json:"query,omitempty"`
+	LinkFilter        string                 `json:"linkFilter,omitempty"`
+	MainOnly          bool                   `json:"mainOnly,omitempty"`
+	WholeBlock        bool                   `json:"wholeBlock,omitempty"`
 	FrameID           string                 `json:"frameID,omitempty"`
 	WindowID          string                 `json:"windowID,omitempty"`
 	Frames            []FrameInfo            `json:"frames"`
@@ -534,13 +532,9 @@ func (s *ElectronBridgeService) Scroll(ctx context.Context, sessionID, tabID str
 		return ActionResult{}, err
 	}
 	var out electronBridgeActionResponse
+	in.TabID = tabID
 	if err := s.post(ctx, "/browser/tabs/scroll", electronBridgeScrollRequest{
-		FrameID: in.FrameID, WindowID: in.WindowID,
-		SessionID: sessionID,
-		TabID:     tabID,
-		Selector:  in.Selector,
-		DeltaX:    in.DeltaX,
-		DeltaY:    in.DeltaY,
+		SessionID: sessionID, ScrollInput: in,
 	}, &out); err != nil {
 		return ActionResult{}, err
 	}
@@ -802,7 +796,8 @@ func parseElectronBridgeTime(value string, fallback time.Time) time.Time {
 
 func (out electronBridgeObserveResponse) result() ObserveResult {
 	return ObserveResult{
-		Include: out.Include, Query: out.Query, Table: out.Table,
+		Include: out.Include, Query: out.Query, LinkFilter: out.LinkFilter, Table: out.Table,
+		MainOnly: out.MainOnly, WholeBlock: out.WholeBlock,
 		FrameID: out.FrameID, WindowID: out.WindowID, Frames: out.Frames, Windows: out.Windows,
 		ObservationID:     out.ObservationID,
 		CoordinateSpace:   out.CoordinateSpace,

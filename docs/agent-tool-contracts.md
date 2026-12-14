@@ -562,15 +562,22 @@ SVG 几何查询仍不在此工具契约中。
 先从标签信息中去掉 `faviconURL`，再计算文本预算。页面内容、元素引用和截图附件保持原样。
 
 `builtin_browser_observe` 默认返回正文和控件。只读文字时传 `include=text`，只找操作目标时传 `include=controls`。
+阅读文章或信息流时可加 `mainOnly=true`，从首个可见的 `main` 或 `role=main` 读取，跳过导航、侧栏和站点页眉页脚。没有主区域标记时在整个页面中过滤。此选项仅影响文字。
+读信息流时可传 `{"include":"text","linkFilter":"/status/"}`，一次拿到正文和带该路径片段的帖子网址。
+`linkFilter` 对解析后的 HTTP(S) 网址做区分大小写的字面匹配，`"*"` 选取所有带可见文字的网页链接。
+默认关闭。网址跟在对应文字后，参与搜索和分页。续读和展开片段时保留相同的 `linkFilter`。
 读取表格用 `include=table` 和从 0 开始的 `tableIndex`。先看 `table.count`，再按需读取其他表格。
 `query` 筛选已加载的数据行，`maxElements` 限制行数。保持相同的表格和关键词，传 `offset=nextOffset` 继续。
 模型预览只展示能放下的完整行并相应调整续读位置。单行超出预算时可用结果引用回读原始内容。
 关键词 `query` 在当前已加载的内容中按字面匹配，忽略大小写和空白差异。搜控件名可拿到引用，搜订单号能定位同一行或列表项内的操作。
-匹配结果独立分页，续读时保持相同的关键词和目标。正文结果是合并了相邻命中的片段，每段开头的数字为该段在原文中的起点。
+匹配结果独立分页，续读时保持相同的关键词和目标。正文默认合并相邻命中的片段，每段开头的数字为该段在原文中的起点。
 去掉 `query` 并用这个数字作为 `textOffset` 即可展开原文。更换查询时重置翻页位置。
+需要完整帖子或评论时可用 `{"include":"text","query":"关键词","wholeBlock":true}`，按文章、列表项、评论或段落分块匹配，块间留空行，每块只返回一次。块模式省略原文起点，续读偏移按拼接结果计算。单块超出字数上限时继续分页。视口模式只搜索可见部分。
 正文默认按文档读取，续读时传 `textOffset=nextTextOffset`，直到返回 null。
 模型预览如果进一步截短正文，续读位置按模型实际看到的字数计算，原始结果保留原始分页。
 滚动后可用 `textMode=viewport` 仅看当前视口。续读时保持目标和模式一致，内容或视口变化后从头读。
+连续翻屏用 `builtin_browser_scroll` 加 `{"readText":true,"mainOnly":true,"linkFilter":"/status/"}`。滚动结果 `action.result` 同时提供 `moved`、当前视口文字和分页信息，可用 `maxTextChars` 控制长度。
+若 `nextTextOffset` 非空，用 `builtin_browser_observe`、`include=text`、`textMode=viewport` 和相同筛选条件续读当前屏。滚动后如网站仍在加载，可等待目标出现后再读取。
 控件单独用 `offset=nextOffset` 翻页。模型预览截短控件树时，`nextOffset` 指向第一个尚未展示的控件，原始结果的分页位置不变。
 控件按可见区域优先排列，滚动后重新从头读取。跨域 iframe 仍需指定 `frameID`。
 原生下拉框的选项不进入正文。默认观察时，10 项以内的 `options` 列出全部选项，超过 10 项的只列出已选项，并返回 `nextOptionOffset=0`。

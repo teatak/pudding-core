@@ -304,6 +304,9 @@ func (r *BuiltinRunner) browserScroll(ctx context.Context, call Call) Result {
 	if err := decodeStructToolArgs(call.Args, &args); err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
+	if err := args.Validate(); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
 	tabID, err := r.browserResolveTabID(ctx, call.SessionID, args.TabID)
 	if err != nil {
 		return browserToolError(out, err)
@@ -320,6 +323,10 @@ func (r *BuiltinRunner) browserScroll(ctx context.Context, call Call) Result {
 	out.Content = jsonString(map[string]any{"ok": true, "action": result})
 	out.SummaryKind = SummaryReturnedFields
 	out.SummaryCount = 2
+	if text, ok := result.Result["text"].(string); ok {
+		out.SummaryKind = SummaryReadChars
+		out.SummaryCount = utf8.RuneCountInString(text)
+	}
 	return out
 }
 

@@ -165,16 +165,17 @@ func redactAttr(_ []string, attr slog.Attr) slog.Attr {
 	}
 	switch attr.Value.Kind() {
 	case slog.KindString:
-		return slog.String(attr.Key, redactText(attr.Value.String()))
+		return slog.String(attr.Key, RedactText(attr.Value.String()))
 	case slog.KindAny:
 		if err, ok := attr.Value.Any().(error); ok {
-			return slog.String(attr.Key, redactText(err.Error()))
+			return slog.String(attr.Key, RedactText(err.Error()))
 		}
 	}
 	return attr
 }
 
-func redactText(value string) string {
+// RedactText masks common credential patterns in logs and approval records.
+func RedactText(value string) string {
 	value = querySecretPattern.ReplaceAllString(value, `${1}[REDACTED]`)
 	value = bearerPattern.ReplaceAllString(value, `${1}[REDACTED]`)
 	return fieldSecretPattern.ReplaceAllString(value, `${1}[REDACTED]`)

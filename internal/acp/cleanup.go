@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+
+	"github.com/teatak/pudding-core/internal/agentprocess"
 )
 
 var conversationUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -21,7 +23,8 @@ func CleanConversation(ctx context.Context, paths []string, id string) error {
 	}
 	for _, path := range paths {
 		cmd := exec.CommandContext(ctx, path, "conversations", "clean", "--yes", "--", id)
-		configureProcess(cmd)
+		agentprocess.Configure(cmd)
+		cmd.Cancel = func() error { return agentprocess.Terminate(cmd) }
 		output, err := cmd.Output()
 		if errors.Is(err, os.ErrNotExist) {
 			continue

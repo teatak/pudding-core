@@ -340,7 +340,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		body := map[string]string{"rootID": tree.Roots[0].ID, "language": "en"}
 		path += "git/commit/draft"
 		requestFrom(t, "desktop", "POST", path, body, 400, nil)
-		for _, test := range []struct{ provider, model, prefix string }{{codexaccount.Provider, "fixture-model", "fixture reply"}, {acp.Provider, "pro", "pro/"}} {
+		for _, test := range []struct{ provider, model, prefix string }{{codexaccount.Provider, "fixture-model", "fixture reply low "}, {acp.Provider, "pro", "pro/low: "}} {
 			body["provider"], body["model"] = test.provider, test.model
 			requestFrom(t, "remote", "POST", path, body, 403, nil)
 			var result projectGitGenerateCommitMessageResp

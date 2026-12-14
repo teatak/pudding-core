@@ -1,6 +1,6 @@
 //go:build windows
 
-package acp
+package agentprocess
 
 import (
 	"context"
@@ -12,14 +12,14 @@ import (
 
 const createNoWindow = 0x08000000
 
-func configureProcess(cmd *exec.Cmd) {
+func Configure(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
 	}
 }
 
-func terminateProcess(cmd *exec.Cmd) error {
+func Terminate(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
@@ -28,7 +28,7 @@ func terminateProcess(cmd *exec.Cmd) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	kill := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
-	configureProcess(kill)
+	Configure(kill)
 	if err := kill.Run(); err == nil {
 		return nil
 	}

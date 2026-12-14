@@ -66,7 +66,10 @@ type Daemon struct {
 	stopSSE   context.CancelFunc
 	serveErr  chan error
 
-	startupCleanup sync.WaitGroup
+	background   sync.WaitGroup
+	shutdownOnce sync.Once
+	shutdownDone chan struct{}
+	shutdownErr  error
 }
 
 // Start 完成启动并开始 serve;返回时端口已监听、恢复已完成。
@@ -238,15 +241,25 @@ func Start(opts Options) (*Daemon, error) {
 		stopSSE:   stopSSE,
 		serveErr:  make(chan error, 1),
 	}
+	// Server.Close drops the sockets but does not join their handlers. A
+	// handler can still be finishing a database write after the HTTP grace.
+	server.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			d.background.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			d.background.Done()
+		}
+	}
 	listenerOwned = true
 	eng.StartScheduledTasks()
 	eng.StartAgyCleanup()
-	go apiServer.RunArchiveJanitor(sseCtx)
+	d.background.Go(func() { apiServer.RunArchiveJanitor(sseCtx) })
 	go func() { d.serveErr <- server.Serve(ln) }()
 	// Only macOS used per-project sandbox tmp directories. Wait until this
 	// daemon owns the port, and keep bulk filesystem cleanup off the ready path.
 	if runtime.GOOS == "darwin" {
-		d.startupCleanup.Go(func() {
+		d.background.Go(func() {
 			if err := home.CleanupLegacyCommandTemp(dir, time.Now()); err != nil {
 				slog.Warn("daemon: legacy sandbox temp cleanup incomplete, eligible for retry before expiry", "err", err)
 			}
@@ -308,38 +321,70 @@ func (d *Daemon) Home() string { return d.homeDir }
 // ServeErr 在 serve 异常退出时收到错误(正常 Shutdown 收到 http.ErrServerClosed)。
 func (d *Daemon) ServeErr() <-chan error { return d.serveErr }
 
-// Shutdown 优雅关闭:SSE 退出 → server 关闭 → 等 turn 收尾 → 关存储。
+const (
+	shutdownTimeout = 5 * time.Second
+	httpGrace       = 1250 * time.Millisecond
+	lspGrace        = 1250 * time.Millisecond
+)
+
+// Shutdown bounds the caller's wait. If a task ignores cancellation, the
+// same cleanup continues to own SQLite until the last writer has returned.
 func (d *Daemon) Shutdown(ctx context.Context) error {
-	defer d.startupCleanup.Wait()
+	ctx, cancel := context.WithTimeout(ctx, shutdownTimeout)
+	defer cancel()
+	d.shutdownOnce.Do(func() {
+		d.stopSSE()
+		d.shutdownDone = make(chan struct{})
+		go func() {
+			d.shutdownErr = d.shutdown(ctx)
+			close(d.shutdownDone)
+		}()
+	})
+	select {
+	case <-d.shutdownDone:
+		return d.shutdownErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *Daemon) shutdown(ctx context.Context) error {
+	var wg sync.WaitGroup
+	var serverErr, voiceErr, browserErr, lspErr error
+	wg.Go(d.engine.Stop)
+	wg.Go(func() { serverErr = d.shutdownHTTP(ctx) })
 	if d.voice != nil {
-		_ = d.voice.Close()
+		wg.Go(func() { voiceErr = d.voice.Close() })
 	}
 	if d.browser != nil {
-		_ = d.browser.Close()
+		wg.Go(func() { browserErr = d.browser.Close() })
 	}
-	d.stopSSE()
-	err := d.server.Shutdown(ctx)
-	if err != nil {
-		if !errors.Is(err, context.DeadlineExceeded) {
-			_ = d.store.Close()
-			return err
-		}
-		slog.Warn("daemon: shutdown timeout, closing active connections")
-		if cerr := d.server.Close(); cerr != nil {
-			_ = d.store.Close()
-			return cerr
-		}
-	}
-	// Stop background work before waiting for in-flight turns to finish persisting their results.
-	d.engine.Stop()
-	d.engine.Wait()
 	if d.lsp != nil {
-		if err := d.lsp.Close(ctx); err != nil {
-			_ = d.store.Close()
-			return err
-		}
+		wg.Go(func() {
+			lspCtx, cancel := context.WithTimeout(ctx, lspGrace)
+			defer cancel()
+			lspErr = d.lsp.Close(lspCtx)
+			d.lsp.Wait()
+		})
 	}
-	return d.store.Close()
+	wg.Wait()
+	d.background.Wait()
+	d.engine.Wait()
+	return errors.Join(serverErr, voiceErr, browserErr, lspErr, d.store.Close())
+}
+
+func (d *Daemon) shutdownHTTP(ctx context.Context) error {
+	httpCtx, cancel := context.WithTimeout(ctx, httpGrace)
+	defer cancel()
+	err := d.server.Shutdown(httpCtx)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		slog.Warn("daemon: HTTP shutdown timeout, closing active connections")
+		err = nil
+	}
+	return errors.Join(err, d.server.Close())
 }
 
 // loadOrCreateToken 读取或生成 daemon token(0600);

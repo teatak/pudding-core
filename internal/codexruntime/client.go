@@ -13,9 +13,9 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/teatak/pudding-core/internal/agenthost"
+	"github.com/teatak/pudding-core/internal/agentprocess"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -34,7 +34,7 @@ type rpcError struct {
 func (e *rpcError) Error() string { return fmt.Sprintf("Codex (%d): %s", e.Code, e.Message) }
 
 type Client struct {
-	cmd       *exec.Cmd
+	process   *agentprocess.Process
 	auth      *http.Server
 	in        io.WriteCloser
 	writeMu   sync.Mutex
@@ -52,7 +52,7 @@ type Client struct {
 }
 
 // Open keeps the account helper and the MCP host on separate credentials.
-func Open(ctx context.Context, binary, home, cwd string, token func() (string, error), hostToken string) (*Client, error) {
+func Open(ctx, lifetime context.Context, binary, home, cwd string, token func() (string, error), hostToken string) (*Client, error) {
 	if binary == "" {
 		return nil, errors.New("Codex CLI not installed")
 	}
@@ -80,6 +80,7 @@ func Open(ctx context.Context, binary, home, cwd string, token func() (string, e
 		args = append(args, "-c", v)
 	}
 	cmd := exec.Command(binary, args...)
+	agentprocess.Configure(cmd)
 	cmd.Dir = cwd
 	// Exclude CLI credentials, cloud keys, and the host's Codex configuration.
 	for _, key := range []string{"PATH", "HOME", "USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "TMPDIR", "TMP", "TEMP", "LANG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"} {
@@ -100,7 +101,7 @@ func Open(ctx context.Context, binary, home, cwd string, token func() (string, e
 		in.Close()
 		return nil, err
 	}
-	c := &Client{cmd: cmd, in: in, tokenFn: token, messages: make(chan message, 32), stop: make(chan struct{}), done: make(chan struct{})}
+	c := &Client{in: in, tokenFn: token, messages: make(chan message, 32), stop: make(chan struct{}), done: make(chan struct{})}
 	auth, capability, err := serveAccessToken(c.currentToken)
 	if err != nil {
 		in.Close()
@@ -116,6 +117,7 @@ func Open(ctx context.Context, binary, home, cwd string, token func() (string, e
 		return nil, err
 	}
 	cmd.Env = nil
+	c.process = agentprocess.Watch(lifetime, cmd, c.done)
 	go c.read(out)
 	err = c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "pudding", "title": "Pudding", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": false}}, nil)
 	if err == nil {
@@ -192,9 +194,9 @@ read:
 		c.err = err
 	}
 	if c.err != nil {
-		_ = c.cmd.Process.Kill()
+		c.process.Kill()
 	}
-	err := c.cmd.Wait()
+	err := c.process.Wait()
 	if c.err == nil {
 		c.err = err
 	}
@@ -217,15 +219,8 @@ func (c *Client) Close() {
 		if c.stop != nil {
 			close(c.stop)
 		}
-		if c.done != nil {
-			select {
-			case <-c.done:
-			case <-time.After(2 * time.Second):
-				if c.cmd != nil && c.cmd.Process != nil {
-					_ = c.cmd.Process.Kill()
-				}
-				<-c.done
-			}
+		if c.process != nil {
+			c.process.Close()
 		}
 	})
 }

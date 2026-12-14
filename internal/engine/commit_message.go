@@ -56,9 +56,10 @@ const commitMessageUserTemplate = `<git_diff>
 Return only the commit message.`
 
 const (
-	commitMessageTimeout         = 45 * time.Second
-	commitMessageMaxOutputTokens = 512
-	commitMessageMaxDiffBytes    = 64 * 1024
+	commitMessageTimeout        = 45 * time.Second
+	commitMessageMaxDiffBytes   = 64 * 1024
+	isolatedTextReasoningEffort = "low"
+	isolatedTextMaxOutputTokens = 512
 )
 
 func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID, diffText, language string) (string, error) {
@@ -96,7 +97,7 @@ func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID,
 	genCtx, cancel := context.WithTimeout(ctx, commitMessageTimeout)
 	defer cancel()
 
-	cfg := isolatedTextConfig(modelConfigFromEntry(entry))
+	cfg := isolatedTextConfig(profile.Protocol, modelID, modelConfigFromEntry(entry))
 	req := provider.Request{
 		Model:  modelID,
 		System: system,
@@ -129,21 +130,36 @@ func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID,
 	return cleanCommitMessage(buf.String()), nil
 }
 
-func isolatedTextConfig(base provider.ModelConfig) provider.ModelConfig {
+// Reviews and commit drafts never inherit the conversation's reasoning settings.
+func isolatedTextConfig(protocol, model string, base provider.ModelConfig) provider.ModelConfig {
 	cfg := provider.ModelConfig{
-		ContextWindow: base.ContextWindow,
+		ContextWindow:   base.ContextWindow,
+		ProviderOptions: &provider.ModelProviderOptions{},
 	}
 	if base.Capabilities != nil {
-		cfg.Capabilities = &provider.ModelCapabilities{
-			Image: false,
-			Audio: false,
-			Tools: false,
+		cfg.Capabilities = &provider.ModelCapabilities{}
+	}
+	output := isolatedTextMaxOutputTokens
+	switch protocol {
+	case "google":
+		cfg.ProviderOptions.Google = map[string]any{"thinking": map[string]any{
+			"level": isolatedTextReasoningEffort, "include_thoughts": false,
+		}}
+		// Budget-based Gemini models count the 1,024-token Low budget as output.
+		output += 1024
+	case "anthropic":
+		cfg.ProviderOptions.Anthropic = map[string]any{"output_config": map[string]any{"effort": isolatedTextReasoningEffort}}
+	case "openai-compatible", "openai-responses":
+		cfg.ProviderOptions.OpenAI = map[string]any{"reasoning_effort": isolatedTextReasoningEffort}
+		// Qwen rejects max_completion_tokens <= its 8,192-token Low budget.
+		if strings.TrimPrefix(strings.ToLower(model), "qwen/") == "qwen3.6-flash" {
+			output += 8192
 		}
 	}
-	cfg.Limits = &provider.ModelLimits{MaxOutputTokens: commitMessageMaxOutputTokens}
-	cfg.ProviderOptions = &provider.ModelProviderOptions{
-		OpenAI: map[string]any{"reasoning_effort": "low"},
+	if limit, ok := base.MaxOutputTokens(); ok {
+		output = min(output, limit)
 	}
+	cfg.Limits = &provider.ModelLimits{MaxOutputTokens: output}
 	return cfg
 }
 

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/teatak/pudding-core/internal/agentprocess"
 )
 
 var ErrQuotaCLIUnavailable = errors.New("Antigravity CLI is unavailable")
@@ -88,8 +90,8 @@ func supportsQuota(version string) bool {
 func runQuotaCLI(ctx context.Context, path, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
-	configureProcess(cmd)
-	cmd.Cancel = func() error { return terminateProcess(cmd) }
+	agentprocess.Configure(cmd)
+	cmd.Cancel = func() error { return agentprocess.Terminate(cmd) }
 	cmd.WaitDelay = time.Second
 	return cmd.Output()
 }

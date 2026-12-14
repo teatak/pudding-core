@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -88,6 +92,94 @@ func TestGenerateCommitMessageWithMock(t *testing.T) {
 	}
 }
 
+func TestIsolatedAPIReasoning(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		protocol, model, field, response string
+		want                             any
+	}{
+		{"openai-compatible", "qwen3.6-flash", "reasoning_effort", "[DONE]", "low"},
+		{"openai-responses", "gpt-5.5", "reasoning.effort", `{"type":"response.completed"}`, "low"},
+		{"anthropic", "claude-sonnet-4-6", "output_config.effort", `{"type":"message_stop"}`, "low"},
+		{"google", "gemini-4-neon", "generationConfig.thinkingConfig.thinkingLevel", `{"candidates":[{"finishReason":"STOP"}]}`, "LOW"},
+		{"google", "gemini-2.5-pro", "generationConfig.thinkingConfig.thinkingBudget", `{"candidates":[{"finishReason":"STOP"}]}`, float64(1024)},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				var got any = body
+				for _, key := range strings.Split(tc.field, ".") {
+					obj, _ := got.(map[string]any)
+					got = obj[key]
+				}
+				if got != tc.want {
+					t.Errorf("%s = %v, want %v", tc.field, got, tc.want)
+				}
+				if tc.model == "qwen3.6-flash" {
+					if n, _ := body["max_completion_tokens"].(float64); n <= 8192 {
+						t.Errorf("no room for output after Qwen Low budget: %v", n)
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: " + tc.response + "\n\n"))
+			}))
+			defer server.Close()
+			st := storetest.New(t)
+			if err := st.PutProviderProfile(ctx, &store.ProviderProfile{
+				ID: "reviewer", Protocol: tc.protocol, BaseURL: server.URL, APIKey: "fixture",
+				Models: []store.ProviderModel{{ID: tc.model}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng := New(st, event.NewHub(), registry.New(st), st)
+			defer eng.Stop()
+			model := eng.resolveToolReviewer(ctx, "reviewer", tc.model)
+			if model == nil {
+				t.Fatal("missing reviewer")
+			}
+			if err := model.applyReasoningEffort("high"); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := json.Marshal(model.config)
+			if _, err := eng.apiReview(ctx, model, "{}", &provider.UsageInfo{}); err != nil {
+				t.Fatal(err)
+			}
+			if after, _ := json.Marshal(model.config); string(before) != string(after) {
+				t.Fatal("review changed the conversation's reasoning settings")
+			}
+			if _, err := eng.GenerateCommitMessage(ctx, "reviewer", tc.model, "diff", "en"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLocalReviewTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A 3s cold start plus 11s of review exceeds the old shared timeout.
+		done := make(chan localReviewReply, 1)
+		time.AfterFunc(14*time.Second, func() { done <- localReviewReply{text: "ALLOW"} })
+		reply, elapsed := waitLocalReview(t.Context(), time.After(3*time.Second), done)
+		if reply.err != nil || reply.text != "ALLOW" || elapsed != 11*time.Second {
+			t.Fatalf("cold start: reply=%+v elapsed=%v", reply, elapsed)
+		}
+		start := time.Now()
+		reply, elapsed = waitLocalReview(t.Context(), time.After(3*time.Second), nil)
+		if !errors.Is(reply.err, context.DeadlineExceeded) || elapsed != 12*time.Second || time.Since(start) != 15*time.Second {
+			t.Fatalf("review timeout: reply=%+v elapsed=%v", reply, elapsed)
+		}
+		start = time.Now()
+		reply, elapsed = waitLocalReview(t.Context(), nil, nil)
+		if !errors.Is(reply.err, context.DeadlineExceeded) || elapsed != 0 || time.Since(start) != localReviewStartupTimeout {
+			t.Fatalf("startup timeout: reply=%+v elapsed=%v", reply, elapsed)
+		}
+	})
+}
+
 func TestIsolatedLocalToolReviews(t *testing.T) {
 	ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 30*time.Second)
 	defer cancel()
@@ -95,27 +187,27 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
 	model := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
 	var usage provider.UsageInfo
-	text, err := eng.localReview(ctx, model, toolReviewInstruction, &usage)
-	if err != nil || text != "ALLOW" || usage.InputUncachedTokens != 10 || usage.InputCachedTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 3 || usage.Cost != nil {
-		t.Fatalf("agy review: %q %+v %v", text, usage, err)
+	text, elapsed, err := eng.localReview(ctx, model, toolReviewInstruction, &usage)
+	if err != nil || elapsed <= 0 || text != "ALLOW" || usage.InputUncachedTokens != 10 || usage.InputCachedTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 3 || usage.Cost != nil {
+		t.Fatalf("agy review in %v: %q %+v %v", elapsed, text, usage, err)
 	}
-	if _, err := eng.localReview(ctx, model, toolReviewInstruction+"\ntry-tool", &usage); err == nil {
+	if _, _, err := eng.localReview(ctx, model, toolReviewInstruction+"\ntry-tool", &usage); err == nil {
 		t.Fatal("accepted a tool call during agy review")
 	}
 	if pending, err := db.ListAgyCleanup(ctx, time.Now()); err != nil || len(pending) != 2 {
 		t.Fatalf("temporary reviews left behind: %v %v", pending, err)
 	}
 	model = &resolvedModel{providerName: codexaccount.Provider, model: "fixture-model", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop", AccountID: "original"}}}
-	text, err = eng.localReview(ctx, model, toolReviewInstruction, &usage)
-	if err != nil || text != "ASK" || usage.InputUncachedTokens != 12 || usage.InputCachedTokens != 4 || usage.CacheCreationTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 1 || usage.Cost != nil {
-		t.Fatalf("codex review: %q %+v %v", text, usage, err)
+	text, elapsed, err = eng.localReview(ctx, model, toolReviewInstruction, &usage)
+	if err != nil || elapsed <= 0 || text != "ASK\nHost access needs confirmation." || usage.InputUncachedTokens != 12 || usage.InputCachedTokens != 4 || usage.CacheCreationTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 1 || usage.Cost != nil {
+		t.Fatalf("codex review in %v: %q %+v %v", elapsed, text, usage, err)
 	}
 	external := eng.resolveToolReviewer(ctx, codexaccount.Provider, "fixture-model")
 	if external == nil || external.localAccountID != "original" {
 		t.Fatalf("missing external review account: %+v", external)
 	}
 	mcpCtx := context.WithValue(context.Background(), externalReviewerKey{}, external)
-	if _, err := eng.localReview(mcpCtx, &resolvedModel{providerName: acp.Provider, model: "flash"}, toolReviewInstruction, &usage); !errors.Is(err, ErrLocalAgentDesktop) {
+	if _, _, err := eng.localReview(mcpCtx, &resolvedModel{providerName: acp.Provider, model: "flash"}, toolReviewInstruction, &usage); !errors.Is(err, ErrLocalAgentDesktop) {
 		t.Fatalf("review accepted an unrelated local model: %v", err)
 	}
 	// A turn using an API provider can delegate just the review to either CLI.
@@ -127,24 +219,151 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := tool.Call{SessionID: "s", TurnID: "t", Name: tool.CommandRun}
-	for _, tc := range []struct{ provider, model, decision string }{
-		{acp.Provider, "flash", "allow"},
-		{codexaccount.Provider, "fixture-model", "ask"},
+	for _, tc := range []struct{ provider, model, decision, reason string }{
+		{acp.Provider, "flash", "allow", ""},
+		{codexaccount.Provider, "fixture-model", "ask", "Host access needs confirmation."},
 	} {
 		reviewer := &store.ApprovalModel{Enabled: true, Provider: tc.provider, Model: tc.model}
 		for _, origin := range []context.Context{context.WithValue(ctx, parentTurnModelKey{}, parent), mcpCtx} {
 			got := eng.reviewToolCall(origin, call, tool.ToolRisk{Class: tool.RiskClassCommand}, map[string]any{"command": "go test ./..."}, reviewer)
-			if got == nil || got.Decision != tc.decision || got.Model != tc.model || got.InputTokens == nil {
+			if got == nil || got.Decision != tc.decision || got.Reason != tc.reason || got.Model != tc.model || got.InputTokens == nil {
 				t.Fatalf("configured reviewer %s: %+v", tc.provider, got)
 			}
 		}
 	}
 	setAccount("other")
-	if _, err := eng.localReview(mcpCtx, external, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
+	if _, _, err := eng.localReview(mcpCtx, external, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
 		t.Fatalf("external review after account change: %v", err)
 	}
-	if _, err := eng.localReview(ctx, model, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
+	if _, _, err := eng.localReview(ctx, model, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
 		t.Fatalf("review after account change: %v", err)
+	}
+}
+
+type temporaryAgyCall struct {
+	Method string
+	Params struct {
+		CWD, SessionID string
+		MCPServers     []json.RawMessage
+	}
+}
+
+func temporaryAgyCalls(t *testing.T, path string) []temporaryAgyCall {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []temporaryAgyCall
+	for line := range strings.Lines(string(data)) {
+		var call temporaryAgyCall
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, call)
+	}
+	return calls
+}
+
+func TestAgyTextPool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 30*time.Second)
+	defer cancel()
+	st := storetest.New(t)
+	e := New(st, event.NewHub(), nil, st)
+	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	defer e.Stop()
+	logPath := filepath.Join(t.TempDir(), "text.log")
+	t.Setenv("PUDDING_TEST_ACP_RPC_LOG", logPath)
+
+	draft, err := e.GenerateCommitMessage(ctx, acp.Provider, "pro", "sample diff", "en")
+	if err != nil || !strings.HasPrefix(draft, "pro/low: ") || !strings.Contains(draft, "sample diff") {
+		t.Fatalf("commit draft: %q %v", draft, err)
+	}
+	model := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
+	answer, _, err := e.localReview(ctx, model, toolReviewInstruction, &provider.UsageInfo{})
+	if err != nil || answer != "ALLOW" {
+		t.Fatalf("review after draft: %q %v", answer, err)
+	}
+	starts := 0
+	var dirs, prompts, closed []string
+	for _, rpc := range temporaryAgyCalls(t, logPath) {
+		switch rpc.Method {
+		case "initialize":
+			starts++
+		case "session/new":
+			if len(rpc.Params.MCPServers) != 0 || rpc.Params.CWD == "" {
+				t.Fatalf("unexpected temporary workspace: %+v", rpc.Params)
+			}
+			dirs = append(dirs, rpc.Params.CWD)
+		case "session/prompt":
+			prompts = append(prompts, rpc.Params.SessionID)
+		case "session/close":
+			closed = append(closed, rpc.Params.SessionID)
+		}
+	}
+	if starts != 1 || len(prompts) != 2 || prompts[0] == prompts[1] || !slices.Equal(prompts, closed) {
+		t.Fatalf("expected one process and two isolated sessions: starts=%d prompts=%v closed=%v", starts, prompts, closed)
+	}
+	if len(dirs) != 2 || dirs[0] == dirs[1] {
+		t.Fatalf("expected separate workspaces: %v", dirs)
+	}
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("workspace retained: %s (%v)", dir, err)
+		}
+	}
+
+	idle := func() *agyTextProcess {
+		e.agyText.mu.Lock()
+		defer e.agyText.mu.Unlock()
+		return e.agyText.idle
+	}
+	// A concurrent request must not borrow the active ACP client.
+	first := idle()
+	err = e.withTemporaryAgySession(ctx, e.localAgentPaths, t.TempDir(), &e.agyText, func(busy *acp.Client, _ acp.SessionResult) error {
+		_, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "concurrent", "en")
+		if err != nil {
+			return err
+		}
+		if spare := idle(); !busy.Alive() || spare == nil || spare.client == busy {
+			t.Fatal("did not isolate concurrent requests")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == nil || first.client.Alive() {
+		t.Fatal("more than one idle process retained")
+	}
+	before := idle()
+	if err := st.SetSettings(ctx, map[string]string{config.SettingAgyAutoCompactOverride: "800K"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "new settings", "en"); err != nil || before.client.Alive() {
+		t.Fatalf("did not retire stale process: %v", err)
+	}
+	// A peer without session/close cannot be reused, even after success.
+	err = e.withTemporaryAgySession(ctx, e.localAgentPaths, t.TempDir(), &e.agyText, func(c *acp.Client, _ acp.SessionResult) error {
+		c.Init.Capabilities.Session.Close = nil
+		return nil
+	})
+	if err != nil || idle() != nil {
+		t.Fatalf("retained a process without session/close: %v", err)
+	}
+	if _, err := e.isolatedText(ctx, acp.Provider, "flash", "crash", nil); err == nil || idle() != nil {
+		t.Fatalf("crashed client returned to the pool: %v", err)
+	}
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "after crash", "en"); err != nil {
+		t.Fatal(err)
+	}
+	last := idle()
+	e.Stop()
+	if last == nil || last.client.Alive() {
+		t.Fatal("idle process must shut down with the engine")
+	}
+	if _, err := os.Stat(last.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("process directory retained: %v", err)
 	}
 }
 
@@ -162,20 +381,9 @@ func TestTemporaryAgyConversationCleanup(t *testing.T) {
 		if _, err := e.LocalAgentCatalog(ctx); err != nil {
 			t.Fatal(err)
 		}
-		data, err := os.ReadFile(rpcLog)
-		if err != nil {
-			t.Fatal(err)
-		}
 		var methods []string
 		var closedID string
-		for line := range strings.Lines(string(data)) {
-			var call struct {
-				Method string
-				Params struct{ SessionID string }
-			}
-			if err := json.Unmarshal([]byte(line), &call); err != nil {
-				t.Fatal(err)
-			}
+		for _, call := range temporaryAgyCalls(t, rpcLog) {
 			methods = append(methods, call.Method)
 			if call.Method == "session/close" {
 				closedID = call.Params.SessionID

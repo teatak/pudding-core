@@ -279,7 +279,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		if e.localHostEndpoint != "" {
 			secret = e.registerLocalHost(id, false)
 		}
-		cli, err = codexruntime.Open(prep, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)
+		cli, err = codexruntime.Open(prep, e.auxCtx, codexaccount.Executable(), home, cfg.CWD, credential.Token, secret)
 		if err != nil {
 			e.revokeLocalHost(secret)
 			return fail(err)

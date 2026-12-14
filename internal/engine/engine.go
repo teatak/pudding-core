@@ -98,6 +98,7 @@ type Engine struct {
 	localAgentPaths     []string
 	acpCapabilities     *provider.ModelCapabilities // guarded by localMu
 	localQuota          localAgentQuotaCache
+	agyText             agyTextPool
 	agyCleanupWake      chan struct{}
 	localHostEndpoint   string
 	localHosts          map[string]*localAgentHost
@@ -118,10 +119,8 @@ type Engine struct {
 	skills         contextbuilder.SkillSource
 	attachmentHome string
 
-	// auxCtx 是辅助任务的基 ctx;
-	// Stop() 取消它,优雅退出时这些 best-effort 任务立即中断,不拖住
-	// Wait()。turn goroutine 不挂在这上面——turn 要写完 canonical 才退,
-	// 由各自 turnCtx + provider 超时兜底。
+	// Stop cancels background work and closes turn admission. Each running
+	// turn has its own cancel function and persists its result independently.
 	auxCtx    context.Context
 	auxCancel context.CancelFunc
 
@@ -308,18 +307,17 @@ func New(s store.Store, hub *event.Hub, resolver Resolver, cfg ConfigSource, opt
 	return e
 }
 
-// Stop 取消辅助 goroutine 的基 ctx(幂等);在 Wait() 前调用,
-// 让 best-effort 后台任务优雅退出时立即收手。
+// Stop interrupts ongoing work. Wait joins the turns after final persistence.
 func (e *Engine) Stop() {
 	e.auxCancel()
 	e.mu.Lock()
 	for _, active := range e.running {
-		if active.localAgent {
-			active.cancel()
-		}
+		active.cancel()
 	}
 	e.mu.Unlock()
-	e.closeLocalAgents("")
+	var closing sync.WaitGroup
+	closing.Go(e.agyText.stop)
+	closing.Go(func() { e.closeLocalAgents("") })
 	e.widgetRuns.Lock()
 	for _, run := range e.widgetRuns.entries {
 		e.cancelWidgetRunLocked(run)
@@ -333,6 +331,7 @@ func (e *Engine) Stop() {
 			}
 		}
 	})
+	closing.Wait()
 }
 
 func (e *Engine) ReleaseSessionResources(sessionID string) {
@@ -490,6 +489,9 @@ type resolvedModel struct {
 }
 
 func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, error) {
+	if err := e.auxCtx.Err(); err != nil {
+		return nil, err
+	}
 	kind := strings.TrimSpace(in.Kind)
 	if in.ClientMessageID == "" {
 		return nil, ErrEmptyInput
@@ -596,6 +598,10 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 	// Keep canonical admission and runtime registration indivisible to Cancel
 	// and WaitSession. Store commit publishes started without blocking under mu.
 	e.mu.Lock()
+	if err := e.auxCtx.Err(); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
 	res, err := e.store.BeginTurn(ctx, store.BeginTurnInput{
 		SessionID:       in.SessionID,
 		TurnID:          store.NewID("turn"),
@@ -626,17 +632,10 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 	}
 	// BeginTurn 提交即发布 started；持有 e.mu 直到 cancel 注册完成，收到
 	// started 的取消请求会等锁而不会错拿 no_running_turn。turn 生命周期
-	// 长于 HTTP 请求，不继承请求 ctx；取消只走 Cancel()。
-	turnCtx, cancel := context.WithCancel(plugin.WithRuntimeID(context.Background(), plugin.RuntimeIDFromContext(ctx)))
-	active := newActiveTurn(res.Turn.ID, cancel)
-	if acp.IsProvider(resolved.providerName) {
-		active.localAgent = true
-		active.stopAcceptingSteers()
-	}
-	e.running[in.SessionID] = active
+	// 长于 HTTP 请求，由 Cancel 或 Stop 中断。
+	turnCtx, active := e.registerModelTurnLocked(in.SessionID, res.Turn.ID, resolved.providerName, plugin.RuntimeIDFromContext(ctx))
 	e.mu.Unlock()
 
-	e.wg.Add(1)
 	go e.runTurn(turnCtx, in.SessionID, res.Turn.ID, resolved, client, active)
 
 	return &SubmitResult{TurnID: res.Turn.ID, UserMessageID: res.UserMessage.ID}, nil
@@ -662,6 +661,10 @@ func (e *Engine) submitSystem(ctx context.Context, in SubmitInput, resolved *res
 		}
 	}
 	e.mu.Lock()
+	if err := e.auxCtx.Err(); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
 	res, err := e.store.BeginSystemTurn(ctx, store.BeginSystemTurnInput{
 		RetryOfTurnID:   in.retryOfTurnID,
 		SessionID:       in.SessionID,
@@ -686,16 +689,9 @@ func (e *Engine) submitSystem(ctx context.Context, in SubmitInput, resolved *res
 		e.mu.Unlock()
 		return &SubmitResult{Duplicate: true, TurnID: res.Turn.ID}, nil
 	}
-	turnCtx, cancel := context.WithCancel(plugin.WithRuntimeID(context.Background(), plugin.RuntimeIDFromContext(ctx)))
-	active := newActiveTurn(res.Turn.ID, cancel)
-	if acp.IsProvider(resolved.providerName) {
-		active.localAgent = true
-		active.stopAcceptingSteers()
-	}
-	e.running[in.SessionID] = active
+	turnCtx, active := e.registerModelTurnLocked(in.SessionID, res.Turn.ID, resolved.providerName, plugin.RuntimeIDFromContext(ctx))
 	e.mu.Unlock()
 
-	e.wg.Add(1)
 	go e.runTurn(turnCtx, in.SessionID, res.Turn.ID, resolved, client, active)
 
 	return &SubmitResult{TurnID: res.Turn.ID}, nil
@@ -1437,6 +1433,20 @@ func (e *Engine) SteerQueuedInput(ctx context.Context, sessionID, turnID, client
 // Wait 等待所有进行中的 turn 收尾,服务优雅退出。
 func (e *Engine) Wait() { e.wg.Wait() }
 
+// Register before releasing mu so Stop cannot pass a committed turn before
+// Wait accounts for it, including provider resolution after queue promotion.
+func (e *Engine) registerModelTurnLocked(sessionID, turnID, providerName, runtimeID string) (context.Context, *activeTurn) {
+	ctx, cancel := context.WithCancel(plugin.WithRuntimeID(context.Background(), runtimeID))
+	active := newActiveTurn(turnID, cancel)
+	if acp.IsProvider(providerName) {
+		active.localAgent = true
+		active.stopAcceptingSteers()
+	}
+	e.running[sessionID] = active
+	e.wg.Add(1)
+	return ctx, active
+}
+
 // WaitSession waits for this session's current foreground tool work and
 // canonical turn finalization. Callers must close admission before using it
 // as a resource cleanup barrier; it does not wait for later turns or other
@@ -1473,10 +1483,6 @@ func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved
 				flow.executor.closeExecutor(e)
 			}
 		}()
-		if resolved.execution.Config.LocalAgent != nil {
-			stop := context.AfterFunc(e.auxCtx, active.cancel)
-			defer stop()
-		}
 	}
 
 	var parts turnPartAccumulator
@@ -1535,6 +1541,9 @@ func (e *Engine) finishTurnWithInterrupted(
 		return
 	}
 
+	if e.auxCtx.Err() != nil {
+		return
+	}
 	e.TryDrainQueued(sessionID)
 	e.childTurnFinished(sessionID, status)
 	e.wakeForAssistantTasks()
@@ -1607,7 +1616,7 @@ func (e *Engine) clearRunningLocked(sessionID, turnID string) {
 
 func (e *Engine) TryDrainQueued(sessionID string) {
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
+	if sessionID == "" || e.auxCtx.Err() != nil {
 		return
 	}
 	e.collaborationMu.Lock()
@@ -1617,28 +1626,36 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 		return
 	}
 
+	// runTurn takes over this registration on success.
+	fail := func(detail string) {
+		defer e.wg.Done()
+		if e.auxCtx.Err() != nil {
+			e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnCancelled, "", nil)
+			return
+		}
+		e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, detail, nil)
+	}
 	var snapshot turnModelConfig
 	if len(res.Input.ModelConfig) > 0 {
 		if err := json.Unmarshal(res.Input.ModelConfig, &snapshot); err != nil {
-			e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, fmt.Sprintf("model config: %v", err), nil)
+			fail(fmt.Sprintf("model config: %v", err))
 			return
 		}
 	}
 	cfg := snapshot.ModelConfig
 	if acp.IsProvider(res.Input.Provider) {
 		resolved := &resolvedModel{providerName: res.Input.Provider, model: res.Input.Model, mode: res.Input.Mode, protocol: agentAdapters[res.Input.Provider].protocol, config: cfg, configJSON: res.Input.ModelConfig, execution: snapshot.Execution}
-		e.wg.Add(1)
 		go e.runTurn(turnCtx, sessionID, res.Turn.ID, resolved, nil, active)
 		return
 	}
 	client, err := e.resolver.Resolve(turnCtx, res.Input.Provider)
 	if err != nil {
-		e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, fmt.Sprintf("%v: %v", ErrProviderConfig, err), nil)
+		fail(fmt.Sprintf("%v: %v", ErrProviderConfig, err))
 		return
 	}
 	profile, err := e.config.GetProviderProfile(turnCtx, res.Input.Provider)
 	if err != nil {
-		e.finishTurn(sessionID, res.Turn.ID, res.Turn.Mode, store.TurnFailed, fmt.Sprintf("%v: %v", ErrProviderConfig, err), nil)
+		fail(fmt.Sprintf("%v: %v", ErrProviderConfig, err))
 		return
 	}
 	resolved := &resolvedModel{
@@ -1659,7 +1676,6 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 			resolved.mode = store.ModeChat
 		}
 	}
-	e.wg.Add(1)
 	go e.runTurn(turnCtx, sessionID, res.Turn.ID, resolved, client, active)
 }
 
@@ -1763,6 +1779,9 @@ func (e *Engine) streamTurn(ctx context.Context, sessionID, turnID string, resol
 		requestCtx := provider.WithRequestLogger(ctx, requestLogger)
 		ch, err := client.Stream(requestCtx, req)
 		if err != nil {
+			if e.auxCtx.Err() != nil && ctx.Err() != nil {
+				return store.TurnCancelled, "", currentMode
+			}
 			requestLogger.WarnContext(ctx, "engine: tool-loop provider request failed", providerErrorLogAttrs(err)...)
 			return store.TurnFailed, fmt.Sprintf("provider: %v", err), currentMode
 		}
@@ -3887,6 +3906,10 @@ func (e *Engine) promoteQueuedForRun(sessionID string) (*store.PromoteQueuedInpu
 		return nil, nil, nil
 	}
 	e.mu.Lock()
+	if e.auxCtx.Err() != nil {
+		e.mu.Unlock()
+		return nil, nil, nil
+	}
 	res, err := e.store.PromoteNextQueuedInput(context.Background(), store.PromoteQueuedInputInput{
 		SessionID:     sessionID,
 		TurnID:        store.NewID("turn"),
@@ -3907,13 +3930,7 @@ func (e *Engine) promoteQueuedForRun(sessionID string) (*store.PromoteQueuedInpu
 	}
 
 	runtimeID := e.takeQueuedRuntimeLocked(sessionID, res.Input.ClientMessageID)
-	turnCtx, cancel := context.WithCancel(plugin.WithRuntimeID(context.Background(), runtimeID))
-	active := newActiveTurn(res.Turn.ID, cancel)
-	if acp.IsProvider(res.Input.Provider) {
-		active.localAgent = true
-		active.stopAcceptingSteers()
-	}
-	e.running[sessionID] = active
+	turnCtx, active := e.registerModelTurnLocked(sessionID, res.Turn.ID, res.Input.Provider, runtimeID)
 	e.mu.Unlock()
 	return res, active, turnCtx
 }

@@ -104,6 +104,10 @@ func (e *Engine) CallTool(ctx context.Context, sessionID string, mode store.Agen
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	e.mu.Lock()
+	if err := e.auxCtx.Err(); err != nil {
+		e.mu.Unlock()
+		return tool.Result{}, err
+	}
 	_, err = e.store.BeginTurn(turnCtx, store.BeginTurnInput{
 		SessionID: sessionID, TurnID: call.TurnID, UserMessageID: store.NewID("msg"),
 		ClientMessageID: "mcp:" + call.CallID, UserText: "MCP tool: " + name,

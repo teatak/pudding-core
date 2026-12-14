@@ -42,6 +42,9 @@ a reviewer. PATCH replaces the object when present and preserves it when omitted
 Send the same pair with `enabled: false` to remember a selection without using it.
 When AI approval is off or the reviewer cannot approve a pending action, Pudding
 asks the user. Child sessions inherit their parent's approval policy.
+For `ask` and `deny`, the optional `approval.requested.payload.modelReview.reason`
+gives a brief explanation from the reviewer. The same text remains available as
+`approval.review.reason` on the tool event and saved result after the user decides.
 
 Project Git adds independent `POST /sessions/:id/project/git/fetch`, `/pull` and
 `/push` operations. They reuse `projectGitRootRequest` and return `projectGitStatus`.
@@ -183,6 +186,18 @@ Browser observations default to `include: "both"`. Use `"text"` to read text
 without building the control tree, or `"controls"` for actions without repeating
 document text. The omitted section has empty data in the API response.
 
+Set `mainOnly: true` to read text in the first visible `main` or `role=main`
+of the selected document. Without a main landmark the scope is the body.
+Both scopes omit navigation, complementary landmarks and site headers and
+footers. The control tree is unaffected. Keep this option when paging.
+
+With `include: "text"` or `"both"`, set `linkFilter` to a literal, case-sensitive
+substring of the resolved URL. For example, `"/status/"` adds post URLs beside
+their timestamps. `"*"` selects all HTTP(S) links with rendered text. The filter
+only controls appended URLs. Omit it for plain text. Each URL appears as
+`label <https://example.org/path>` and counts toward the text budget. Keep
+`linkFilter` when paging or expanding a query excerpt.
+
 Use `include: "table"` for one loaded HTML table or ARIA table/grid. The
 zero-based `tableIndex` defaults to 0. Read `table.count` to discover other
 tables. The result includes optional `name`, `headers`, `rows`, `offset` and
@@ -194,12 +209,18 @@ Optional `query` matches a literal phrase ignoring case and differences in
 whitespace. Filtering happens before pagination in the loaded document or
 specified frame. It finds controls by name, displayed text or placeholder.
 Matching a record such as an order number can also locate actions in its row
-or list item. Text matches return nearby excerpts, merging overlaps. Each
+or list item. By default text matches return nearby excerpts, merging overlaps. Each
 `[source offset]` is the start of that excerpt in the unfiltered text. To
 expand it, remove `query` and pass the number as `textOffset` in the same
 `textMode`. With a query, text counts and cursors refer to the joined excerpts
 and control indices refer to the filtered list. Keep the query for pagination
 and option reads. Restart both cursors when changing the query.
+
+With a text query, `wholeBlock: true` returns each matching article, list item,
+comment or ordinary text block once. Blank lines separate matches. There are
+no source offsets in this mode. The cursor counts characters in the joined
+matches. A block that exceeds a page can be continued on the next page.
+Viewport mode only matches the visible portion of each block.
 
 Browser observations add `offset` (default 0), `totalElements`, and nullable
 `nextOffset`. Controls intersecting the viewport precede offscreen controls, with
@@ -222,6 +243,12 @@ counts Unicode code points in the selected scope. `maxTextChars` defaults to
 6,000 and is capped at 20,000. `truncated` indicates more text after this page.
 Offsets past the end return an empty page at the current length. Each call reads
 the live document, so reset after content changes or a change of view in viewport mode.
+
+Scroll with `readText: true` to return the resulting viewport text alongside
+`moved` in the action's `result`. The same `mainOnly`, `linkFilter` and
+`maxTextChars` options apply. To continue a truncated viewport use observe
+with `include: "text"`, `textMode: "viewport"`, the same filters and
+`textOffset` set to `nextTextOffset`. A normal scroll returns only motion data.
 
 Observations containing controls and viewport screenshots provide `observationID`.
 Text-only and table-only observations leave it empty. Top-level observations declare

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/attachment"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
@@ -255,6 +256,67 @@ func buildLocalAgentFixture(t *testing.T) string {
 		t.Fatalf("build fake ACP: %v: %s", err, output)
 	}
 	return binary
+}
+
+func TestStopClosesLocalAgentsTogether(t *testing.T) {
+	e, db, _ := newCodexFixtureEngine(t)
+	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	ctx := WithRequestSource(t.Context(), "desktop")
+	// Idle agents should each receive EOF even while another agent holds
+	// its prompt lock. A single shared kill timer alone cannot ensure that.
+	idle := []string{"idle-one", "idle-two"}
+	for _, id := range idle {
+		if err := db.CreateSession(ctx, &store.Session{ID: id, Provider: acp.Provider, Model: "flash"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Submit(ctx, SubmitInput{SessionID: id, ClientMessageID: "first", Text: "slow-exit"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.Wait()
+
+	turns := map[string]string{}
+	for _, session := range []*store.Session{
+		{ID: "acp-one", Provider: acp.Provider, Model: "flash"},
+		{ID: "acp-two", Provider: acp.Provider, Model: "flash"},
+		{ID: "codex", Provider: codexaccount.Provider, Model: "fixture-model", ApprovalMode: store.ApprovalAsk},
+	} {
+		if err := db.CreateSession(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+		events, unsubscribe := e.hub.Subscribe(session.ID)
+		defer unsubscribe()
+		res, err := e.Submit(ctx, SubmitInput{SessionID: session.ID, ClientMessageID: "first", Text: "ignore-shutdown"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitTurnDelta(t, events, res.TurnID)
+		turns[session.ID] = res.TurnID
+	}
+	acpOne, acpTwo := e.localRuntime("acp-one").client, e.localRuntime("acp-two").client
+	codex := e.codexRuntime("codex").client
+	start := time.Now()
+	e.Stop()
+	e.Wait()
+	elapsed := time.Since(start)
+	t.Logf("stopping two idle agents, three busy agents and a descendant took %s", elapsed)
+	if elapsed >= 2*time.Second {
+		t.Fatal("exceeded shutdown budget")
+	}
+	for _, id := range idle {
+		if _, err := os.Stat(filepath.Join(e.localWorkspace(id), "stdin-closed")); err != nil {
+			t.Fatalf("%s did not receive EOF before forced termination: %v", id, err)
+		}
+	}
+	if acpOne.Alive() || acpTwo.Alive() || codex.Alive() {
+		t.Fatal("Stop returned before reaping all local agents")
+	}
+	for sid, id := range turns {
+		turn, err := db.GetConversationTurn(ctx, sid, id)
+		if err != nil || turn.Status != store.TurnCancelled {
+			t.Fatalf("%s turn: %+v, %v", sid, turn, err)
+		}
+	}
 }
 
 func TestLocalAgentConversation(t *testing.T) {

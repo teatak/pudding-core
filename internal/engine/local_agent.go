@@ -179,6 +179,7 @@ func (e *Engine) localRuntime(id string) *localAgentRuntime {
 	}
 	return e.localAgents[id]
 }
+
 func (e *Engine) closeLocalAgents(id string) {
 	e.localMu.Lock()
 	var targets []*localAgentRuntime
@@ -196,22 +197,36 @@ func (e *Engine) closeLocalAgents(id string) {
 		}
 	}
 	e.localMu.Unlock()
+
+	// Never wait on a session while holding localMu. A busy prompt holds
+	// its own lock and may need localMu to release the host.
+	var wg sync.WaitGroup
+	closeRuntime := func(fn func()) { fn() }
+	if id == "" {
+		closeRuntime = wg.Go
+	}
 	for _, r := range targets {
-		r.mu.Lock()
-		if r.client != nil {
-			e.revokeLocalHost(r.hostSecret)
-			r.client.Close()
-			r.client = nil
-		}
-		r.mu.Unlock()
+		closeRuntime(func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.client != nil {
+				e.revokeLocalHost(r.hostSecret)
+				r.client.Close()
+				r.client = nil
+			}
+		})
 	}
 	for _, r := range codexTargets {
 		r.resetPending.Store(true)
-		r.mu.Lock()
-		e.closeCodexRuntimeLocked(r)
-		r.mu.Unlock()
+		closeRuntime(func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			e.closeCodexRuntimeLocked(r)
+		})
 	}
+	wg.Wait()
 }
+
 func (e *Engine) localCWD(ctx context.Context, sess *store.Session) (string, error) {
 	if sess.ProjectID != "" {
 		project, err := e.store.GetProject(ctx, sess.ProjectID)
@@ -434,7 +449,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		} else if hosted {
 			flags = []string{"--include-default-customizations=false", "--sandbox"}
 		}
-		c, err := acp.Open(ctx, e.localAgentCandidates(), cfg.CWD, acp.ClientOptions{
+		c, err := acp.Open(ctx, e.auxCtx, e.localAgentCandidates(), cfg.CWD, acp.ClientOptions{
 			Flags: flags, FormElicitation: formElicitation, ReadOnlyProjects: readOnlyProjects,
 			AutoCompactOverride: override,
 		})
@@ -853,7 +868,7 @@ func (e *Engine) localQuestionAnswer(ctx context.Context, id, turnID string) ([]
 func (r *localAgentRuntime) closeExecutor(e *Engine) {
 	if r.state != nil {
 		e.revokeLocalHost(r.hostSecret)
-		e.closeTemporaryAgySession(r.client, r.state.AgentSessionID)
+		e.closeTemporaryAgySession(r.client, r.state.AgentSessionID, false)
 	}
 }
 

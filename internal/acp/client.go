@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/teatak/pudding-core/internal/agentprocess"
 )
 
 const Provider = "local_agent:antigravity"
@@ -186,7 +188,7 @@ type Client struct {
 	Path            string
 	FormElicitation bool
 	Init            Initialization
-	cmd             *exec.Cmd
+	process         *agentprocess.Process
 	stdin           io.WriteCloser
 	writeMu         sync.Mutex
 	mu              sync.Mutex
@@ -264,14 +266,14 @@ type FormResponse struct {
 	Content map[string]json.RawMessage `json:"content,omitzero"`
 }
 
-func Open(ctx context.Context, paths []string, cwd string, options ClientOptions) (*Client, error) {
+func Open(ctx, lifetime context.Context, paths []string, cwd string, options ClientOptions) (*Client, error) {
 	var failures []error
 	if len(paths) == 0 {
 		return nil, errors.New("Antigravity CLI not found; install agy or add its directory to PATH")
 	}
 	for _, p := range paths {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		c, err := start(attempt, p, cwd, options)
+		c, err := start(attempt, lifetime, p, cwd, options)
 		cancel()
 		if err == nil {
 			return c, nil
@@ -283,7 +285,7 @@ func Open(ctx context.Context, paths []string, cwd string, options ClientOptions
 	}
 	return nil, errors.Join(failures...)
 }
-func start(ctx context.Context, executable, cwd string, options ClientOptions) (*Client, error) {
+func start(ctx, lifetime context.Context, executable, cwd string, options ClientOptions) (*Client, error) {
 	args := append([]string{"acp"}, options.Flags...)
 	cmd := exec.Command(executable, args...)
 	if len(options.ReadOnlyProjects) > 0 {
@@ -295,7 +297,7 @@ func start(ctx context.Context, executable, cwd string, options ClientOptions) (
 	}
 	cmd.Dir = cwd
 	options.applyEnvironment(cmd)
-	configureProcess(cmd)
+	agentprocess.Configure(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -307,11 +309,12 @@ func start(ctx context.Context, executable, cwd string, options ClientOptions) (
 	}
 	// stdout is exclusively JSON-RPC. Agent diagnostics go to the daemon log.
 	cmd.Stderr = os.Stderr
-	c := &Client{Path: executable, FormElicitation: options.FormElicitation, cmd: cmd, stdin: stdin, pending: map[string]chan message{}, done: make(chan struct{})}
+	c := &Client{Path: executable, FormElicitation: options.FormElicitation, stdin: stdin, pending: map[string]chan message{}, done: make(chan struct{})}
 	if err = cmd.Start(); err != nil {
 		stdin.Close()
 		return nil, err
 	}
+	c.process = agentprocess.Watch(lifetime, cmd, c.done)
 	go c.read(stdout)
 	var init Initialization
 	capabilities := map[string]any{}
@@ -337,7 +340,6 @@ func (c *Client) read(r io.Reader) {
 		var m message
 		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
 			readErr = fmt.Errorf("invalid ACP stdout: %w", err)
-			_ = terminateProcess(c.cmd)
 			break
 		}
 		if m.Method != "" {
@@ -369,9 +371,9 @@ func (c *Client) read(r io.Reader) {
 		readErr = scanner.Err()
 	}
 	if readErr != nil {
-		_ = terminateProcess(c.cmd)
+		c.process.Kill()
 	}
-	waitErr := c.cmd.Wait()
+	waitErr := c.process.Wait()
 	if readErr == nil {
 		readErr = waitErr
 	}
@@ -458,12 +460,7 @@ func (c *Client) Alive() bool {
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		_ = c.stdin.Close()
-		select {
-		case <-c.done:
-		case <-time.After(2 * time.Second):
-			_ = terminateProcess(c.cmd)
-			<-c.done
-		}
+		c.process.Close()
 	})
 }
 func (c *Client) handleNotification(m message) {

@@ -52,6 +52,7 @@ type Process struct {
 	pending     map[string]chan wireMessage
 	err         error
 	done        chan struct{}
+	reaped      chan struct{}
 	nextID      atomic.Int64
 	endOnce     sync.Once
 	closeMu     sync.Mutex
@@ -59,6 +60,9 @@ type Process struct {
 }
 
 func startProcess(ctx context.Context, spec ServerSpec, opts processOptions) (*Process, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cmd := exec.Command(spec.Command, spec.Args...)
 	cmd.Dir = spec.Dir
 	if cmd.Dir == "" {
@@ -105,6 +109,7 @@ func startProcess(ctx context.Context, spec ServerSpec, opts processOptions) (*P
 		operationMu:      make(chan struct{}, 1),
 		pending:          map[string]chan wireMessage{},
 		done:             make(chan struct{}),
+		reaped:           make(chan struct{}),
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
@@ -119,6 +124,7 @@ func startProcess(ctx context.Context, spec ServerSpec, opts processOptions) (*P
 	defer cancel()
 	if err := p.initialize(initCtx); err != nil {
 		p.forceTerminate()
+		<-p.reaped
 		return nil, fmt.Errorf("initialize language server: %w", err)
 	}
 	return p, nil
@@ -392,6 +398,7 @@ func (p *Process) workspaceConfiguration() map[string]any {
 }
 
 func (p *Process) waitLoop() {
+	defer close(p.reaped)
 	err := p.cmd.Wait()
 	if err == nil {
 		err = ErrProcessClosed

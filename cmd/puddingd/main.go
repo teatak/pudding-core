@@ -87,23 +87,23 @@ func run() error {
 	defer stop()
 	parentDone := electronParentDone(os.Stdin)
 
+	var serveErr error
 	select {
-	case err := <-d.ServeErr():
-		slog.Error("puddingd serve failed", "err", err)
-		return err
+	case serveErr = <-d.ServeErr():
+		slog.Error("puddingd serve failed", "err", serveErr)
 	case <-ctx.Done():
 	case <-parentDone:
 		slog.Info("puddingd managed parent exited")
 	}
 
 	slog.Info("puddingd shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := d.Shutdown(shutdownCtx); err != nil {
+	started := time.Now()
+	if err := d.Shutdown(context.Background()); err != nil {
 		slog.Error("puddingd shutdown failed", "err", err)
-		return err
+		return errors.Join(serveErr, err)
 	}
-	return nil
+	slog.Info("puddingd shutdown complete", "elapsed", time.Since(started))
+	return serveErr
 }
 
 func electronParentDone(stdin io.Reader) <-chan struct{} {

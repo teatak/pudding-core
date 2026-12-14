@@ -381,6 +381,46 @@ func TestManagerForcesUnresponsiveProcessToExit(t *testing.T) {
 	}
 }
 
+func TestManagerCloseSharesShutdownBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		perServer, ctx time.Duration
+	}{
+		{"parallel", 400 * time.Millisecond, 3 * time.Second},
+		{"caller deadline", 3 * time.Second, 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(WithShutdownTimeout(tc.perServer), WithReapInterval(0))
+			defer closeTestManager(t, m)
+			var servers []*Process
+			for i := range 3 {
+				spec := testServerSpec(t, strconv.Itoa(i))
+				spec.Env = append(spec.Env, helperIgnoreShutdownEnv+"=1")
+				p, err := m.Acquire(t.Context(), spec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				servers = append(servers, p)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), tc.ctx)
+			defer cancel()
+			started := time.Now()
+			if err := m.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Close: %v", err)
+			}
+			if elapsed := time.Since(started); elapsed >= time.Second {
+				t.Fatalf("closing three servers took %s", elapsed)
+			}
+			m.Wait()
+			for _, p := range servers {
+				if p.Alive() || p.cmd.ProcessState == nil {
+					t.Fatalf("language server %d still running", p.PID())
+				}
+			}
+		})
+	}
+}
+
 func newTestManager() *Manager {
 	return NewManager(
 		WithInitializeTimeout(time.Second),

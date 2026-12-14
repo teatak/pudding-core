@@ -8,14 +8,27 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 )
 
-func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cwd string, flags []string, use func(*acp.Client, acp.SessionResult) error) error {
+func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cwd string, pool *agyTextPool, use func(*acp.Client, acp.SessionResult) error) error {
+	if err := e.auxCtx.Err(); err != nil {
+		return err
+	}
 	override, err := e.agyAutoCompactOverride(ctx)
 	if err != nil {
 		return err
 	}
-	c, err := acp.Open(ctx, paths, cwd, acp.ClientOptions{Flags: flags, AutoCompactOverride: override})
-	if err != nil {
-		return err
+	var c *acp.Client
+	if pool != nil {
+		w, err := pool.acquire(ctx, e.auxCtx, paths, override)
+		if err != nil {
+			return err
+		}
+		c = w.client
+		defer pool.release(e.auxCtx, w)
+	} else {
+		c, err = acp.Open(ctx, e.auxCtx, paths, cwd, acp.ClientOptions{AutoCompactOverride: override})
+		if err != nil {
+			return err
+		}
 	}
 	session, err := c.Session(ctx, cwd, "")
 	if err != nil {
@@ -23,7 +36,7 @@ func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cw
 		return err
 	}
 	id := session.SessionID
-	defer e.closeTemporaryAgySession(c, id)
+	defer e.closeTemporaryAgySession(c, id, pool != nil)
 	// The caller bounds the entire operation. A crash leaves a durable
 	// cleanup record that becomes eligible once the operation has expired.
 	deadline, _ := ctx.Deadline()
@@ -33,12 +46,15 @@ func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cw
 	return use(c, session)
 }
 
-func (e *Engine) closeTemporaryAgySession(c *acp.Client, id string) {
+// Only a confirmed session/close allows another request on the same process.
+func (e *Engine) closeTemporaryAgySession(c *acp.Client, id string, keepAlive bool) {
 	if c != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = c.CloseSession(closeCtx, id)
+		err := c.CloseSession(closeCtx, id)
 		cancel()
-		c.Close()
+		if !keepAlive || c.Init.Capabilities.Session.Close == nil || err != nil {
+			c.Close()
+		}
 	}
 	if err := e.store.QueueAgyCleanup(context.Background(), id, time.Now()); err != nil {
 		slog.Warn("queue temporary Antigravity conversation cleanup", "sessionID", id, "err", err)

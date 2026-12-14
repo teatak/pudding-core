@@ -399,7 +399,7 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 		case "/browser/tabs/list":
 			writeElectronBridgeTestJSON(w, electronBridgeTabsResponse{Tabs: []electronBridgeSnapshot{tab}})
 		case "/browser/tabs/observe":
-			if req["include"] != "both" || req["query"] != "Record" {
+			if req["include"] != "both" || req["query"] != "Record" || req["linkFilter"] != "/status/" || req["mainOnly"] != true || req["wholeBlock"] != true {
 				t.Fatalf("lost observe filters: %+v", req)
 			}
 			if req["maxTextChars"] != float64(123) || req["maxElements"] != float64(4) || req["offset"] != float64(100) || req["textMode"] != "viewport" || req["textOffset"] != float64(300) || req["optionOffset"] != float64(0) {
@@ -411,6 +411,9 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 				Tab:               tab,
 				Include:           "both",
 				Query:             "Record",
+				LinkFilter:        "/status/",
+				MainOnly:          true,
+				WholeBlock:        true,
 				Title:             "Example",
 				URL:               "https://example.com",
 				ReadyState:        "complete",
@@ -462,10 +465,17 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 			if req["deltaY"] != float64(600) {
 				t.Fatalf("unexpected scroll request: %+v", req)
 			}
+			result := map[string]any{"ok": true}
+			if req["readText"] == true {
+				if req["linkFilter"] != "/status/" || req["mainOnly"] != true || req["maxTextChars"] != float64(10) {
+					t.Fatalf("lost scroll filters: %+v", req)
+				}
+				result["text"], result["nextTextOffset"] = "First post", 10
+			}
 			writeElectronBridgeTestJSON(w, electronBridgeActionResponse{
 				Tab:    tab,
 				Action: "scroll",
-				Result: map[string]any{"ok": true},
+				Result: result,
 			})
 		default:
 			http.Error(w, `{"error":"browser bridge route not found"}`, http.StatusNotFound)
@@ -478,10 +488,10 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := 0
-	opts := ObserveOptions{Include: "both", Query: "Record", MaxTextChars: 123, MaxElements: 4, Offset: 100, TextMode: "viewport", TextOffset: 300, OptionOffset: &start}
+	opts := ObserveOptions{Include: "both", Query: "Record", LinkFilter: "/status/", MainOnly: true, WholeBlock: true, MaxTextChars: 123, MaxElements: 4, Offset: 100, TextMode: "viewport", TextOffset: 300, OptionOffset: &start}
 	if got, err := service.Observe(context.Background(), "sess_a", "tab_a", opts); err != nil || got.Text != "hello" || len(got.UnavailableFrames) != 1 || got.UnavailableFrames[0] != "https://frame.example.com" || len(got.Elements) != 1 || got.Viewport.ScrollY != 120 || got.Viewport.DevicePixelRatio != 2 || got.Elements[0].Ref != "pudding-ref:test:1" || got.Elements[0].Bounds.X != 30 || got.TotalElements != 125 || got.NextOffset == nil || *got.NextOffset != 104 {
 		t.Fatalf("unexpected observe result: got=%+v err=%v", got, err)
-	} else if got.Include != "both" || got.Query != "Record" {
+	} else if got.Include != "both" || got.Query != "Record" || got.LinkFilter != opts.LinkFilter || !got.MainOnly || !got.WholeBlock {
 		t.Fatalf("lost observation filters: %+v", got)
 	} else if got.TextMode != "viewport" || got.TextOffset != 300 || got.NextTextOffset == nil || *got.NextTextOffset != 305 || got.TextChars != 400 || !got.Truncated {
 		t.Fatalf("lost text pagination: %+v", got)
@@ -501,6 +511,10 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 	}
 	if got, err := service.Scroll(context.Background(), "sess_a", "tab_a", ScrollInput{}); err != nil || got.Action != "scroll" {
 		t.Fatalf("unexpected scroll result: got=%+v err=%v", got, err)
+	}
+	read := ScrollInput{ReadText: true, MainOnly: true, LinkFilter: "/status/", MaxTextChars: 10}
+	if got, err := service.Scroll(context.Background(), "sess_a", "tab_a", read); err != nil || got.Result["text"] != "First post" || got.Result["nextTextOffset"] != float64(10) {
+		t.Fatalf("lost scroll text or cursor: got=%+v err=%v", got, err)
 	}
 	for _, path := range []string{"/browser/tabs/observe", "/browser/tabs/screenshot", "/browser/tabs/click", "/browser/tabs/type", "/browser/tabs/scroll"} {
 		if !paths[path] {

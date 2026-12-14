@@ -221,6 +221,19 @@ func TestBrowserObservationPreviewRetainsSelectedOptions(t *testing.T) {
 	}
 }
 
+func TestBrowserScrollModelTextCursor(t *testing.T) {
+	text := strings.Repeat("骑🚲\n", 6000)
+	raw := jsonString(map[string]any{"ok": true, "action": map[string]any{"action": "scroll", "result": map[string]any{
+		"moved": true, "textMode": "viewport", "text": text, "textOffset": 0, "nextTextOffset": nil,
+	}}})
+	view := ModelResultContent(BrowserScroll, true, raw, "turn", "call", true)
+	header, body, ok := strings.Cut(view, "\nViewport text:\n")
+	if !ok || utf8.RuneCountInString(view) > modelResultMaxChars || !strings.Contains(header, `"result_ref"`) || body == "" || !strings.HasPrefix(text, body) ||
+		!strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, utf8.RuneCountInString(body))) {
+		t.Fatalf("scroll preview must resume at the first unread character: %.300s", view)
+	}
+}
+
 func TestBrowserObservationModelTextCursor(t *testing.T) {
 	const start = 9876
 	text := strings.Repeat("中🚲\n", 6000) + "footer"

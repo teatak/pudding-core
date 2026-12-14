@@ -44,6 +44,37 @@ func modelBrowserTabMetadata(content string) string {
 	return jsonString(result)
 }
 
+// Show viewport text unescaped, keeping the scroll outcome and a cursor that
+// observe can continue without moving the page a second time.
+func modelBrowserScroll(content string, ref ResultReference, canRead bool) (string, bool) {
+	var envelope map[string]any
+	if json.Unmarshal([]byte(content), &envelope) != nil {
+		return "", false
+	}
+	action, _ := envelope["action"].(map[string]any)
+	result, _ := action["result"].(map[string]any)
+	text, ok := result["text"].(string)
+	if !ok {
+		return "", false
+	}
+	delete(result, "text")
+	const label = "\nViewport text:\n"
+	full := jsonString(envelope) + label + text
+	if !canRead || utf8.RuneCountInString(full) <= modelResultMaxChars {
+		return full, true
+	}
+	envelope["result_ref"] = ref
+	envelope["preview_only"] = true
+	result["truncated"] = true
+	result["nextTextOffset"] = modelResultMaxChars // reserve the cursor width
+	budget := modelResultMaxChars - utf8.RuneCountInString(jsonString(envelope)+label)
+	if budget <= 0 {
+		return "", false
+	}
+	result["nextTextOffset"] = budget
+	return jsonString(envelope) + label + string([]rune(text)[:budget]), true
+}
+
 // Render the current page of controls together with their DOM context. The
 // canonical observation keeps the original elements, including CSS selectors.
 func modelBrowserObservation(content string, ref ResultReference, canRead bool) (string, bool) {
@@ -171,7 +202,9 @@ func modelBrowserObservation(content string, ref ResultReference, canRead bool) 
 		controls = "\nControls:\n"
 	}
 	pageText := "\nPage text:\n"
-	if observation["query"] != nil {
+	if string(observation["wholeBlock"]) == "true" {
+		pageText = "\nMatching blocks:\n"
+	} else if observation["query"] != nil {
 		pageText = "\nExcerpts [source offset]:\n"
 	}
 	switch string(observation["include"]) {
