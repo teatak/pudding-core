@@ -18,6 +18,7 @@ import (
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/skill"
 	"github.com/teatak/pudding-core/internal/store"
+	"github.com/teatak/pudding-core/internal/winsandbox"
 )
 
 const (
@@ -190,11 +191,16 @@ type BuiltinRunner struct {
 	scratchMu                sync.Mutex
 	scratchRoot              string // Private OS temp parent of this runner's session directories.
 	commands                 commandRunner
+	preflight                *powerShellParser
 	processes                *backgroundProcessManager
 }
 
 func NewBuiltinRunner(opts ...BuiltinOption) *BuiltinRunner {
 	commands := newDirectCommandRunner()
+	if winsandbox.Enabled() {
+		// A runner missing WithCommandSandbox must fail closed on sandbox calls.
+		commands = newPlatformCommandRunner("")
+	}
 	r := &BuiltinRunner{
 		webHTTPClient:   &http.Client{Timeout: webDefaultTimeout},
 		tavilySearch:    tavilySearchEndpoint,
@@ -207,6 +213,7 @@ func NewBuiltinRunner(opts ...BuiltinOption) *BuiltinRunner {
 		preparedPatches: map[string]*preparedPatch{},
 		gitApprovals:    map[string]gitCommitApprovalSnapshot{},
 		commands:        commands,
+		preflight:       newPowerShellParser(),
 		processes:       newBackgroundProcessManager(backgroundProcessRetentionTTL, commands),
 	}
 	for _, opt := range opts {
@@ -528,7 +535,7 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 			Name:        CommandRun,
 			ModelOutput: builtinModelOutput(CommandRun),
 			Description: commandRunDescription(),
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"]},"command":{"type":"string","minLength":1,"maxLength":65536,"description":"Complete command for the platform shell."},"execution":{"type":"string","enum":["sandbox","host"],"description":"POSIX defaults to sandbox. Windows requires host."},"host_access_reason":{"type":"string","minLength":1,"description":"Why this invocation requires host access. Required for host."},"cwd":{"type":"string","description":"Authorized project directory; absolute and required with multiple roots."},"mutation_paths":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1},"description":"Exact foreground output files for diff tracking, relative to initial cwd. No directories/globs. Use absolute paths if changing directory. Does not grant or restrict access."},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Adds values to the minimal environment."},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"description":"Foreground deadline. Default 600000 ms."},"yield_ms":{"type":"integer","minimum":0,"maximum":60000,"description":"Foreground wait before returning processID. Default 30000 ms."},"background":{"type":"boolean","description":"Persistent session process; returns processID."},"tty":{"type":"boolean","description":"Interactive PTY; background only, unavailable on Windows."}},"required":["scope","command"],"additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"]},"command":{"type":"string","minLength":1,"maxLength":65536,"description":"Complete command for the platform shell."},"execution":{"type":"string","enum":["sandbox","host"],"description":"Defaults to sandbox. Use host only with an explicit host_access_reason."},"host_access_reason":{"type":"string","minLength":1,"description":"Why this invocation requires host access. Required for host."},"cwd":{"type":"string","description":"Authorized project directory; absolute and required with multiple roots."},"mutation_paths":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1},"description":"Exact foreground output files for diff tracking, relative to initial cwd. No directories/globs. Use absolute paths if changing directory. Does not grant or restrict access."},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Adds values to the minimal environment."},"timeout_ms":{"type":"integer","minimum":100,"maximum":600000,"description":"Foreground deadline. Default 600000 ms."},"yield_ms":{"type":"integer","minimum":0,"maximum":60000,"description":"Foreground wait before returning processID. Default 30000 ms."},"background":{"type":"boolean","description":"Persistent session process; returns processID."},"tty":{"type":"boolean","description":"Interactive PTY; background only, unavailable on Windows."}},"required":["scope","command"],"additionalProperties":false}`),
 			Capability:  store.ModeCode,
 		},
 		{

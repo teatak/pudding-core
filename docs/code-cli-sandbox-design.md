@@ -1,6 +1,6 @@
 # Code CLI 沙箱设计
 
-> 状态：macOS 项目沙箱已实现；Windows 首版仅提供逐次审批的 PowerShell 7 x64 host 命令，不提供项目沙箱。其他非 Darwin runner 仍拒绝项目沙箱模式。目录与操作授权遵循下述期限和范围。
+> macOS 项目沙箱已启用。Windows x64 和 ARM64 默认探测 MXC 进程隔离。不可用时保留逐次审批的 PowerShell 宿主机命令。其他平台仍拒绝项目沙箱模式。
 > 范围:仅覆盖 LLM 调用的 `builtin_command_run` 及其前台/后台子进程。
 
 ## 1. 目标
@@ -16,7 +16,7 @@ Electron/daemon 进程。
 
 ## 2. 模式语义
 
-下表中的项目沙箱和命令授权复用仅适用于已实现沙箱的平台（目前为 macOS）；Windows 差异见本节末。
+下表按 macOS 的项目沙箱和命令授权复用规则说明。Windows 差异见本节末。
 
 | Project 审批模式 | 启动前 | CLI 执行边界 |
 | --- | --- | --- |
@@ -57,17 +57,36 @@ TMPDIR 从实际执行环境固定展开，profile 必须是其真实子路径�
 进程权限在启动时固定。切换模式、撤销 Code 能力或修改 Project roots 不改变已经
 运行的进程,也不主动终止进程。
 
-### Windows 首版：PowerShell 7 x64 host 命令
+### Windows 默认行为
 
 - Windows 必须已安装 PowerShell 7（x64 或 ARM64）。daemon 先在自身的 `PATH` 中查找 `pwsh.exe`，找不到再查注册表里的系统和用户 `PATH`：MSI 会把安装目录写进持久化的 PATH，但运行中的进程仍保留启动时的值；winget 自 PowerShell 7.6 起默认安装的 MSIX 包则在 `WindowsApps` 里放置 `pwsh.exe` 应用执行别名，查找时与 `exec.LookPath` 一样接受这种非普通文件。两种方式在 Pudding 运行期间装好后都不用重启即可使用。PowerShell 的 MSIX 包按微软文档不受文件和注册表虚拟化影响，可用于执行命令。`GET /tools/command-shell` 返回同一查找结果，桌面端据此引导用户用 winget 安装。Pudding 不打包 PowerShell，也不使用 `powershell.exe` 5.1、Git Bash 或 WSL 作为 fallback。构建工具链使用 Git Bash / GNU make 与模型命令执行是两回事。
-- `execution="sandbox"` 在 Ask / Auto 的审批前返回 `host_access_required`，提示显式提供 `execution="host"` 和 `host_access_reason`；不会先批准后报“不支持”，也不要求切换 Full Access。
+- MXC 不可用或已关闭时，`execution="sandbox"` 在 Ask / Auto 的审批前返回 `host_access_required`，提示显式提供 `execution="host"` 和 `host_access_reason`。无需切换 Full Access。
 - Ask / Auto 对每条 host 调用重新审批，包含原始命令、cwd 和环境；不提供固定命令或截图授权复用。`full` 保持用户主动选择的无沙箱语义。合法 cwd 只是启动目录约束，不能限制 host 命令读取项目外文件。
-- 审批前用 PowerShell 原生 `Parser.ParseInput` 检查语法、后台操作符以及运行时版本和架构；该步骤不求值用户输入，不加载 profile，不使用模型提供的 cwd / env。解析不是安全沙箱，不把 POSIX 风险分析用于 Windows 自动免批。
+- 每个内置工具执行器按需启动一个无窗口 PowerShell 预检进程，串行处理各会话的请求。每次都重新核对运行时路径、版本和架构，用原生 `Parser.ParseInput` 检查语法和后台操作符。预检只解析文本，不加载 profile、不执行用户输入、不使用模型提供的 cwd 或 env。审批结果和执行进程均不复用。
+- 请求按 UTF-8 编码后以单行 Base64 传输，支持多行命令。等待和预检共用 10 秒预算。正在解析的请求取消或超时会丢弃进程，排队取消不影响其他调用。复用时管道中断仅重新解析一次。预检进程在空闲 5 分钟或执行器关闭时回收。
 - 命令以编码参数传入，保留 stdin 给受管后台进程。设置 UTF-8 输入输出，不启用交互 profile；cmdlet 错误按终止错误处理，保留显式退出码和最后一条失败原生命令的退出码。过长命令应写入项目脚本后按路径调用；复杂脚本仍需单独验收。
 - 前后台使用相同执行路径。只支持 `background=true` 管理后台进程，拒绝 PowerShell 的后台操作符与 TTY；超时从真正启动命令时计起，预检受调用取消信号和独立 10 秒上限控制。
 - Windows 返回实际 stdout / stderr / exitCode，不用 POSIX 解析推断 `verificationKind`；调用方应检查真实结果，不能将缺少自动识别的测试标签视为未执行。
 
-Mac 上的真实 PowerShell 解析、参数和退出码回归不等于 Windows 运行验收；Windows 的路径、`.cmd`、取消和子进程收尾仍需原生 x64 CI / VM 实测。
+### Windows x64 和 ARM64 的 MXC 沙箱
+
+在支持的 Windows 上默认启用。要关闭，在启动 Core 前设置 `PUDDING_WINDOWS_COMMAND_SANDBOX=0`。移除变量并重启即可恢复自动探测。只影响 Pudding 内置命令，Codex 和 AGY 自行执行的命令保持原样。
+
+采用 [Microsoft MXC 进程隔离](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/os-version-support.md)。Windows 11 24H2 至少需要 26100.9278，25H2 至少需要 26200.9278。Core 只从自身可执行文件旁加载 `mxc_ffi.dll`，探测到 BaseContainer 且无需修改目录权限时才启用。未开启、平台不支持、库缺失或探测失败时，继续要求显式的宿主机请求和原有审批。命令参数和命令的环境变量无法启用沙箱。
+
+- Ask / Auto 下默认请求项目沙箱。Ask 逐次确认，Auto 仅对下述已验证的只读命令免审。显式请求宿主机仍须说明原因并单独审批。Full 沿用完整访问。准备失败、工具不可访问或进程启动失败均直接报错，不自动改用宿主机。
+- Auto 免审仅限单条前台 PowerShell 内置命令。可用 `Get-Location`、`Get-ChildItem -Name` 查询目录，或对已存在的普通项目源码和目录使用 `Get-Item`、`Test-Path`。读取源码可用 `Get-Content -LiteralPath 'src/main.go' -TotalCount 50`。只接受限定参数和当前工作目录下的明确相对路径。动态表达式、管道、重定向、自定义环境、目录联接、隐藏路径、疑似凭据文件以及外部程序均不免审。文件筛选依据路径和类型，无法识别普通源码中写死的密钥。
+- 在宿主机做语法预检前，先排除项目目录下的 `pwsh.exe`。通过 PowerShell 原生语法树验证整条命令，再核对工作目录和目标。指向目录联接、隐藏文件或多重硬链接的读取不免审。免审执行时只调用已核对的内置命令与字面量参数，仍在 MXC 内运行。每次单独判断，未匹配的有效请求继续走原有审批流程。
+- 前后台共用同一条启动路径。Core 先把辅助进程纳入 Windows Job Object，再传入本次的 MXC 请求。每条命令独立创建容器，继承命令标准流，按原机制处理超时、取消、退出码和后代进程。
+- MXC 按本次授权的项目和额外目录、会话临时目录、独立的命令状态目录及项目编译缓存限制写入。Windows 系统目录、Program Files 和 PowerShell 安装目录按只读提供。只传必要的系统环境及本次指定的变量，不继承登录配置。网络策略禁止入站、出站和宿主机回环访问。
+- 不写项目 ACL，不保存长期目录权限。项目保留原工作路径。命令使用一个临时盘符指向会话临时目录，使 Go 可以解析路径而无需列出其父目录。PowerShell 启动时将 `TEMP`、`TMP` 设回共享目录，与 `scope=temp` 文件工具互通。结束后移除盘符和本次命令状态。
+- 已登记项目在 `runtime/windows-mxc/<项目标识哈希>/` 保存独立的 `GOCACHE`。跨会话和重启复用前，验证登记根目录和缓存目录的文件标识。会话或单次授权不参与缓存身份。模块下载目录、npm 缓存和用户配置逐次隔离。修改项目根、合并或删除项目会清理受影响的缓存。旧进程使用中的缓存等最后一条命令退出后清理。
+
+#### Windows 验证
+
+在普通用户桌面用 `go test -c` 分别编译 `./internal/tool`、`./internal/engine` 和 `./internal/prompt`，含数据库的引擎测试需要 CGO 和 `-tags sqlite_fts5`。用 Desktop 的 `node scripts/prepare-windows-mxc.cjs <测试程序目录> <x64或arm64>` 给目标架构准备与打包相同的运行库。设置 `PUDDING_TEST_WINDOWS_MXC=1`，分别运行 `TestWindowsMXC`、`TestWindowsPowerShellReadBoundary`、`TestWindowsMXCApprovalBoundary`、`TestWindowsSandboxRejectionPrecedesApprovalAndDispatch` 和 `TestCodeCommandPromptMatchesPlatform`。未设置测试开关且没有运行库时，核对原有宿主机审批提示。
+
+额外设置 `PUDDING_TEST_WINDOWS_TOOLCHAIN=1` 可验证 Git、npm 和 Go。该组测试还会在本地盘根下创建并清理一个临时项目。设置 `PUDDING_TEST_WINDOWS_HTTPS` 为允许测试的域名可额外对照外网 TCP 443 连接。
 
 ## 3. 执行架构
 
@@ -77,16 +96,15 @@ engine approval policy
   -> CommandRunner.Prepare
        -> direct runner(full / explicitly approved host)
        -> macOS sandbox runner(ask / auto)
+       -> Windows x64 / ARM64 MXC runner (ask / auto, when available)
        -> unsupported-platform rejection(ask / auto)
-  -> exec.Cmd lifecycle
+  -> exec.Cmd.Start (Windows MXC helper joins a Job Object before launch)
   -> stdout / stderr / timeout / process-group cancellation
 ```
 
-`command_run` 的前台与后台路径必须使用同一个 `CommandRunner`,避免后台命令
-绕过沙箱。Runner 只负责准备进程和执行元数据;输出流、输入、超时、取消、
-后台保留与 session ownership 仍由现有 tool 层负责。
+`command_run` 的前后台路径共用 `CommandRunner`。平台实现负责准备和启动进程，工具层负责输入输出、超时、取消、后台保留和会话归属。
 
-desktop daemon 会在继承的 `PATH` 后补充 Homebrew 和常见用户工具链目录。沙箱与
+macOS desktop daemon 会在继承的 `PATH` 后补充 Homebrew 和常见用户工具链目录。沙箱与
 direct runner 都按该合并值解析可执行文件,因此从 Finder 启动 Electron 时也能找到
 `brew`、Node、Go、Rust 等常用工具。
 
@@ -128,8 +146,7 @@ macOS Seatbelt 将 `0.0.0.0` bind 也归入 `localhost` 规则,无法在保留�
 `CommandRunner` 后面,不能渗透到 engine、审批或 transcript 协议。未来可以替换
 为其他系统 runner,而不改变 LLM 工具契约。
 
-非 macOS 平台仍拒绝项目沙箱执行，不会静默降级。Windows 的 `ask` / `auto` 仅允许
-本节前述显式审批的 host 命令；`full` 按完整访问语义直接执行。Windows 原生沙箱尚未实现。
+Windows 的启用条件见第 2 节。沙箱不可用时拒绝请求，不自动降级到宿主机。
 
 ### 临时产物与审批诊断
 

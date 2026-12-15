@@ -127,14 +127,14 @@ func TestProjectPathContractCommandApprovalExecutionAndTrackingAgree(t *testing.
 	t.Cleanup(func() { _ = runner.Close() })
 	args := map[string]any{"scope": "project", "command": "printf second > target.txt"}
 	call := projectContractCall(CommandRun, []string{first, second}, args)
-	if _, err := commandApprovalDetails(context.Background(), call); !errors.Is(err, errProjectAbsolutePathRequired) {
+	if _, err := runner.ApprovalDetails(context.Background(), call); !errors.Is(err, errProjectAbsolutePathRequired) {
 		t.Fatalf("pre-approval did not reject omitted multi-root cwd: %v", err)
 	} else if result := ApprovalDetailsFailure(call, err); decodeToolResult(t, result)["reason"] != "absolute_path_required" {
 		t.Fatalf("pre-approval changed path failure: %+v", result)
 	}
 	args["cwd"] = second
 	call = projectContractCall(CommandRun, []string{first, second}, args)
-	details, err := commandApprovalDetails(context.Background(), call)
+	details, err := runner.ApprovalDetails(context.Background(), call)
 	if err != nil || details["cwd"] != second {
 		t.Fatalf("pre-approval cwd=%v err=%v", details, err)
 	}
@@ -209,6 +209,8 @@ func TestProjectPathContractCommandRejectsFileCWDConsistently(t *testing.T) {
 }
 
 func TestProjectPathContractCommandPreapprovalKeepsArgumentFailures(t *testing.T) {
+	runner := NewBuiltinRunner()
+	t.Cleanup(func() { _ = runner.Close() })
 	for _, test := range []struct {
 		scope, command, reason string
 	}{
@@ -216,7 +218,7 @@ func TestProjectPathContractCommandPreapprovalKeepsArgumentFailures(t *testing.T
 		{"project", "", "invalid_arguments"},
 	} {
 		call := projectContractCall(CommandRun, []string{projectContractDir(t)}, map[string]any{"scope": test.scope, "command": test.command})
-		_, err := commandApprovalDetails(context.Background(), call)
+		_, err := runner.ApprovalDetails(context.Background(), call)
 		if err == nil {
 			t.Fatal("invalid command was prepared for approval")
 		}
@@ -247,7 +249,7 @@ func TestProjectPathContractManagedCommandOperandsDoNotSelectCWD(t *testing.T) {
 		t.Fatalf("unregistered artifact directory was accepted: %+v", withoutArtifacts)
 	}
 	outsideCWD := projectContractCall(CommandRun, []string{root}, map[string]any{"scope": "project", "cwd": artifacts, "command": "cat result.txt"})
-	if _, err := commandApprovalDetails(context.Background(), outsideCWD); !errors.Is(err, errProjectPathNotAllowed) {
+	if _, err := NewBuiltinRunner().ApprovalDetails(context.Background(), outsideCWD); !errors.Is(err, errProjectPathNotAllowed) {
 		t.Fatalf("artifact directory selected a project cwd: %v", err)
 	}
 	if commandExecutableAllowedForAuto(artifact, root, []string{root}) {

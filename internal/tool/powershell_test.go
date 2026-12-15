@@ -1,15 +1,22 @@
 package tool
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/teatak/pudding-core/internal/winsandbox"
 )
 
 func TestPowerShellRuntimeArchitectures(t *testing.T) {
@@ -34,6 +41,114 @@ func TestPowerShellRuntimeArchitectures(t *testing.T) {
 	}
 }
 
+// Exercise file and parameter policy without relying on a PowerShell install.
+// Ineligible calls keep normal approval, including existing sensitive files.
+func TestPowerShellReadPolicy(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(t.TempDir(), "pwsh.exe")
+	for _, dir := range []string{"src", ".ssh", "credentials"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"main.go", "src/文件 名.ts", ".env", ".env.js", ".ssh/main.go", "credentials/main.go", "api-key.ts", "token.go", "id_rsa", "app.pem", "settings.json"} {
+		writePatchTestFile(t, filepath.Join(root, file), "sample")
+	}
+	cwd, err := resolveCommandCWD([]string{root}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := commandRunArgs{Scope: "project", Execution: CommandExecutionSandbox}
+	plan := func(words ...string) *powerShellRead {
+		t.Helper()
+		return preparePowerShellRead(args, []string{root}, cwd, exe, words)
+	}
+	for _, words := range [][]string{
+		{"Get-Location"}, {"Get-ChildItem", "-Name", "."}, {"get-childitem", "-File", "src", "-Name"},
+		{"Get-Item", "-LiteralPath", "src"}, {"Test-Path", "-Path", "main.go"},
+		{"GET-CONTENT", "-Raw", "'src/文件 名.ts'"}, {"Get-Content", `.\main.go`, "-TotalCount", "3"},
+		{"Get-Content", "-Tail", "2", "main.go"},
+	} {
+		if read := plan(words...); read == nil || !strings.Contains(read.script(), `Microsoft.PowerShell.Management\`) {
+			t.Errorf("expected a module-qualified project read for %q", words)
+		}
+	}
+	for _, path := range []string{
+		"", "..", "../main.go", filepath.Join(root, "main.go"), "missing.go", "src", ".env", ".env.js",
+		".ssh/main.go", "credentials/main.go", "api-key.ts", "token.go", "id_rsa", "app.pem", "settings.json",
+		"*.go", "main.go:stream", "env:PATH", "main.go.", "src/../main.go", "'main.go';pwd", `\\host\share\main.go`,
+	} {
+		if plan("Get-Content", path) != nil {
+			t.Errorf("unexpected read of %q", path)
+		}
+	}
+	for _, words := range [][]string{
+		{"Get-Location", "-Stack"}, {"Get-ChildItem", "-Recurse"}, {"Get-ChildItem", "-Force"},
+		{"Get-ChildItem", "-Name", "-Name"}, {"Get-ChildItem", "-File", "-Directory"}, {"Get-Item", "main.go", "-Stream", "*"},
+		{"Get-Content"}, {"Get-Content", "main.go", "main.go"}, {"Get-Content", "main.go", "-Wait"},
+		{"Get-Content", "main.go", "-Tail", "-1"}, {"Get-Content", "main.go", "-Raw", "-TotalCount", "1"},
+		{"Get-Content", "main.go", "-OutFile", "copy.go"}, {"cat", "main.go"}, {"git", "status"},
+		{"Remove-Item", "main.go"}, {"Set-Content", "main.go", "x"}, {"npm", "publish"}, {"Invoke-WebRequest", "-InFile", "main.go"},
+	} {
+		if plan(words...) != nil {
+			t.Errorf("unexpected exemption for %q", words)
+		}
+	}
+	for _, key := range []string{"execution", "env", "mutation_paths", "background", "tty"} {
+		args = commandRunArgs{Execution: CommandExecutionSandbox}
+		switch key {
+		case "execution":
+			args.Execution = CommandExecutionHost
+		case "env":
+			args.Env = map[string]string{"PATH": root}
+		case "mutation_paths":
+			args.MutationPaths = []string{"main.go"}
+		case "background":
+			args.Background = true
+		case "tty":
+			args.TTY = true
+		}
+		if plan("Get-Location") != nil {
+			t.Errorf("unexpected exemption with %s", key)
+		}
+	}
+	args = commandRunArgs{Execution: CommandExecutionSandbox}
+	cwd = filepath.Join(cwd, ".ssh")
+	if plan("Get-Content", "main.go") != nil {
+		t.Fatal("sensitive cwd was accepted")
+	}
+}
+
+func TestPowerShellReadRequiresSingleLiteralAST(t *testing.T) {
+	exe := testPowerShell(t)
+	parser := newPowerShellParser()
+	t.Cleanup(parser.close)
+	for _, source := range []string{
+		"Get-Location; Remove-Item main.go", "Get-Location\nGet-Content main.go",
+		"Get-Location && Get-Location", "Get-Content main.go | Set-Content copy.go",
+		"Get-Location > output.txt", "Get-Content main.go 2>&1", "Get-Content <#comment#> main.go",
+		"& Get-Location", ". Get-Location", "Get-Content $(Get-Location)", "Get-Content $env:FILE",
+		"Get-ChildItem $env:USERPROFILE", "Get-Content main.go -Tail $n",
+		`Get-Content "$file.go"`, "Get-Content main.go,other.go", "Get-Content -Path:main.go",
+		"Get-Loca`tion", "#requires -Version 7\nGet-Location",
+	} {
+		words, err := parser.validate(t.Context(), exe, source, runtime.GOOS)
+		if err != nil || len(words) != 0 {
+			t.Errorf("%q must parse without producing a literal invocation: words=%q err=%v", source, words, err)
+		}
+	}
+	for source, want := range map[string][]string{
+		"Get-Location": {"Get-Location"},
+		"Get-Content -LiteralPath 'src/文件 名.ts' -Tail 2": {"Get-Content", "-LiteralPath", "'src/文件 名.ts'", "-Tail", "2"},
+		`Get-ChildItem    -File -Name ".\src"`:           {"Get-ChildItem", "-File", "-Name", `".\src"`},
+	} {
+		words, err := parser.validate(t.Context(), exe, source, runtime.GOOS)
+		if err != nil || !reflect.DeepEqual(words, want) {
+			t.Errorf("%q: words=%q err=%v", source, words, err)
+		}
+	}
+}
+
 func TestWindowsExecutablePATHUsesOnlyHostEnvironment(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows host PATH contract")
@@ -46,14 +161,103 @@ func TestWindowsExecutablePATHUsesOnlyHostEnvironment(t *testing.T) {
 }
 
 func TestPowerShellCancelledPreflightIsNotMissingRuntime(t *testing.T) {
-	executable := testPowerShell(t)
+	parser := newPowerShellParser()
+	t.Cleanup(parser.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := validatePowerShell(ctx, executable, "Write-Output ok", runtime.GOOS)
+	_, err := parser.validate(ctx, "unused", "Write-Output ok", runtime.GOOS)
 	result := commandShellFailure(Result{}, err)
 	payload := decodeCommandPayload(t, result)
 	if result.Ok || !payload.Cancelled || payload.Reason != "cancelled" {
 		t.Fatalf("cancelled parser reported a runtime installation problem: %+v", result)
+	}
+}
+
+func TestPowerShellPreflightCancellationDiscardsPendingReply(t *testing.T) {
+	parser := newPowerShellParser()
+	t.Cleanup(parser.close)
+	// Hold the helper's input open but route the request to this test, so
+	// cancellation happens with an outstanding response, without a sleep.
+	args := commandHelperArgs("stdin-line")
+	cmd := exec.CommandContext(parser.lifetime, args[0], args[1:]...)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	request, send := io.Pipe()
+	defer request.Close()
+	defer send.Close()
+	parser.worker = &powerShellWorker{cmd: cmd, in: send, out: bufio.NewReader(out)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := parser.validate(ctx, cmd.Path, "Get-Location", runtime.GOOS)
+		done <- err
+	}()
+	if _, err := bufio.NewReader(request).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) || parser.worker != nil || cmd.ProcessState == nil {
+		t.Fatalf("cancelled preflight left a pending response: %v", err)
+	}
+}
+
+func TestPowerShellPreflightReuse(t *testing.T) {
+	exe := testPowerShell(t)
+	runner := NewBuiltinRunner()
+	t.Cleanup(func() { _ = runner.Close() })
+	parser := runner.preflight
+	check := func(source string, want []string) {
+		t.Helper()
+		words, err := parser.validate(t.Context(), exe, source, runtime.GOOS)
+		if err != nil || !reflect.DeepEqual(words, want) {
+			t.Errorf("%q: got %q, %v, want %q", source, words, err, want)
+		}
+	}
+	check("Get-Location", []string{"Get-Location"})
+	first := parser.worker
+	if first == nil {
+		t.Fatal("missing preflight worker")
+	}
+	// Invalid syntax and multi-line input must not poison the next response.
+	if _, err := parser.validate(t.Context(), exe, "Get-Item (", runtime.GOOS); err == nil {
+		t.Fatal("accepted a syntax error")
+	}
+	check("Get-Location\r\nGet-Item 中文.go", []string{})
+	var group sync.WaitGroup
+	for i := range 12 {
+		group.Go(func() {
+			path := fmt.Sprintf("'文件 %d.go'", i)
+			check("Get-Content "+path, []string{"Get-Content", path})
+		})
+	}
+	group.Wait()
+	if parser.worker != first {
+		t.Fatal("a valid exchange or a syntax error restarted the parser")
+	}
+	if err := first.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	check("Test-Path xyz.go", []string{"Test-Path", "xyz.go"})
+	next := parser.worker
+	if next == nil || next == first || first.cmd.ProcessState == nil {
+		t.Fatal("dead parser was not reaped and replaced")
+	}
+	if err := runner.Close(); err != nil || next.cmd.ProcessState == nil {
+		t.Fatalf("closing runner did not reap its parser: %v", err)
+	}
+	if _, err := parser.validate(t.Context(), exe, "Get-Location", runtime.GOOS); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parser restarted after shutdown: %v", err)
 	}
 }
 
@@ -73,6 +277,7 @@ func TestWindowsCommandInputDoesNotUsePOSIXGrammar(t *testing.T) {
 }
 
 func TestWindowsCommandRiskNeverUsesPOSIXAllowlisting(t *testing.T) {
+	t.Setenv("PUDDING_WINDOWS_COMMAND_SANDBOX", "0")
 	root := t.TempDir()
 	for _, command := range []string{`git status`, `Remove-Item -Recurse .\data`, `& .\build.ps1`, `Write-Output $(Get-Content $env:USERPROFILE\secret)`} {
 		args := commandRunArgs{Command: command, CWD: root, Execution: CommandExecutionHost, HostAccessReason: "Windows host command"}
@@ -83,8 +288,16 @@ func TestWindowsCommandRiskNeverUsesPOSIXAllowlisting(t *testing.T) {
 	}
 	// The pre-approval boundary rejects sandbox execution without invoking a shell.
 	call := Call{CallID: "call", Name: CommandRun, Args: json.RawMessage(`{"scope":"project","command":"git status"}`)}
-	if res, failed := CommandBoundaryFailure(call, windowsCommandRisk(commandRunArgs{Command: "git status"}, []string{root})); !failed || !strings.Contains(res.Content, "host_access_required") {
+	if res, failed := CommandBoundaryFailure(call, windowsCommandRisk(commandRunArgs{Command: "git status", Execution: CommandExecutionSandbox}, []string{root})); !failed || !strings.Contains(res.Content, "host_access_required") {
 		t.Fatalf("sandbox request did not return host guidance: %+v", res)
+	}
+	t.Setenv("PUDDING_WINDOWS_COMMAND_SANDBOX", "1")
+	for _, execution := range []CommandExecutionMode{CommandExecutionSandbox, CommandExecutionHost} {
+		risk := windowsCommandRisk(commandRunArgs{Command: "git status", Execution: execution}, []string{root})
+		sandbox := winsandbox.Enabled() && execution == CommandExecutionSandbox
+		if risk.LowRisk || risk.hostAccessRequired == sandbox || len(risk.ApprovalReasons) == 0 {
+			t.Fatalf("unexpected approval boundary for %s: %+v", execution, risk)
+		}
 	}
 }
 
@@ -103,7 +316,7 @@ func TestWindowsPowerShellInputLimits(t *testing.T) {
 func TestPowerShellDoesNotFallback(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	stubPersistedPowerShellPATH(t, "")
-	_, _, err := preparePowerShell(context.Background(), "Write-Output ok", "windows")
+	_, _, err := NewBuiltinRunner().inspectPowerShell(context.Background(), Call{}, "Write-Output ok", "windows")
 	if err == nil || !strings.Contains(err.Error(), "No fallback") {
 		t.Fatalf("missing pwsh: %v", err)
 	}
@@ -198,15 +411,18 @@ func psQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", 
 
 func TestPowerShellParserDoesNotExecuteInput(t *testing.T) {
 	executable := testPowerShell(t)
+	parser := newPowerShellParser()
+	t.Cleanup(parser.close)
 	marker := filepath.Join(t.TempDir(), "must-not-exist")
 	for _, command := range []string{
 		"Set-Content -LiteralPath " + psQuote(marker) + " -Value 'executed'",
+		"Get-Location\r\nSet-Content -LiteralPath " + psQuote(marker) + " -Value '第二行'",
 		`& 'C:\Program Files\Go\bin\go.exe' version`,
 		`if ($true) { @(1,2) | ForEach-Object { $_ } }`,
 		`Write-Output '你好 && &'; Write-Output '😀'`,
 		`Write-Output ok && Write-Output next || Write-Output failed`,
 	} {
-		if err := validatePowerShell(context.Background(), executable, command, runtime.GOOS); err != nil {
+		if _, err := parser.validate(t.Context(), executable, command, runtime.GOOS); err != nil {
 			t.Fatalf("%s: %v", command, err)
 		}
 	}
@@ -214,7 +430,7 @@ func TestPowerShellParserDoesNotExecuteInput(t *testing.T) {
 		t.Fatal("syntax check executed input")
 	}
 	for _, command := range []string{`Write-Output 'unterminated`, `Write-Output ok &`, `if ($true) { Write-Output ok & }`, `Write-Output ok && Write-Output next &`} {
-		if err := validatePowerShell(context.Background(), executable, command, runtime.GOOS); err == nil {
+		if _, err := parser.validate(t.Context(), executable, command, runtime.GOOS); err == nil {
 			t.Fatalf("invalid/unmanaged background input accepted: %s", command)
 		}
 	}

@@ -765,11 +765,3 @@ func testSandboxSessionCommandApprovals(t *testing.T, diagnostics bool) {
 	eng = New(ms, hub, registry.Static(mock.New()), ms, WithTools(&approvalDetailsRecordingToolRunner{recordingToolRunner: calls}))
 	execute("one", "cat file.txt", true, ApprovalScopeSession, nil, true)
 }
-
-func (e *Engine) sessionApprovalRequiredForTest(ctx context.Context, id string, risk tool.ToolRisk, details map[string]any) (bool, error) {
-	policy, err := e.sessionToolPolicy(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	return e.toolCallApprovalRequired(ctx, id, policy.mode, risk, details)
-}

@@ -1003,7 +1003,7 @@ func patchLimitFailure(out Result, limitErr *patchLimitError) Result {
 func (r *BuiltinRunner) ApprovalDetails(ctx context.Context, call Call) (map[string]any, error) {
 	switch call.Name {
 	case CommandRun:
-		return commandApprovalDetails(ctx, call)
+		return r.commandApprovalDetails(ctx, call)
 	case FileCopy:
 		return r.fileCopyApprovalDetails(ctx, call)
 	case GitStage, GitUnstage, GitCommit:

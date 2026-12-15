@@ -29,6 +29,16 @@ func (r *MultiRunner) CloseSession(sessionID string) {
 	}
 }
 
+func (r *MultiRunner) RevokeCommandProject(projectID string) error {
+	var errs []error
+	for _, runner := range r.runners {
+		if cleaner, ok := runner.(ProjectResourceCleaner); ok {
+			errs = append(errs, cleaner.RevokeCommandProject(projectID))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (r *MultiRunner) Close() error {
 	var errs []error
 	for _, runner := range r.runners {

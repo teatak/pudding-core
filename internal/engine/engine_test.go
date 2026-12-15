@@ -4574,6 +4574,14 @@ func TestGitCommitApprovalCarriesStagedDiffAndCommitsAfterApproval(t *testing.T)
 	}
 }
 
+func (e *Engine) sessionApprovalRequiredForTest(ctx context.Context, id string, risk tool.ToolRisk, details map[string]any) (bool, error) {
+	policy, err := e.sessionToolPolicy(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return e.toolCallApprovalRequired(ctx, id, policy.mode, risk, details)
+}
+
 func TestSessionApprovalModesClassifyCommands(t *testing.T) {
 	ctx := context.Background()
 	ms := storetest.New(t)
@@ -5081,16 +5089,17 @@ func TestApprovedDestructiveCommandRemainsSandboxed(t *testing.T) {
 }
 
 func TestRefineToolRiskKeepsPatchDeletionProtected(t *testing.T) {
+	call := &tool.Call{Name: tool.FilePatch}
 	risk := tool.ToolRisk{Class: tool.RiskClassWrite, LowRisk: true}
-	regular := refineToolRisk(tool.FilePatch, risk, map[string]any{"destructive": false})
+	regular := refineToolRisk(call, store.ApprovalAuto, risk, map[string]any{"destructive": false})
 	if regular.Class != tool.RiskClassWrite || !regular.LowRisk {
 		t.Fatalf("regular patch should remain low-risk: %+v", regular)
 	}
-	destructive := refineToolRisk(tool.FilePatch, risk, map[string]any{"destructive": true})
+	destructive := refineToolRisk(call, store.ApprovalAuto, risk, map[string]any{"destructive": true})
 	if destructive.Class != tool.RiskClassDestructive || destructive.LowRisk {
 		t.Fatalf("patch deletion should require approval: %+v", destructive)
 	}
-	studioItemDeletion := refineToolRisk(tool.FilePatch, tool.ToolRisk{Scope: "widget", Class: tool.RiskClassWrite, LowRisk: true}, map[string]any{"destructive": true})
+	studioItemDeletion := refineToolRisk(call, store.ApprovalAuto, tool.ToolRisk{Scope: "widget", Class: tool.RiskClassWrite, LowRisk: true}, map[string]any{"destructive": true})
 	if studioItemDeletion.Class != tool.RiskClassDestructive || studioItemDeletion.LowRisk || studioItemDeletion.Summary != "Delete one widget draft source file." {
 		t.Fatalf("widget deletion should be described and protected: %+v", studioItemDeletion)
 	}

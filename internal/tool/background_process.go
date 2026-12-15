@@ -206,15 +206,15 @@ func (r *BuiltinRunner) commandStart(ctx context.Context, call Call, args comman
 	if err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
-	commandArgs := commandRunArgs{Scope: args.Scope, Command: args.Command, CWD: args.CWD, Env: args.Env}
-	executable, invocationArgs, shell, err := commandInvocation(ctx, commandArgs)
+	executable, invocationArgs, shell, err := r.commandInvocation(ctx, call, args, resolvedCWD)
 	if err != nil {
 		return commandShellFailure(out, err)
 	}
 	process, err := r.processes.Start(commandSpec{
 		SessionID: call.SessionID, ScratchDir: call.CommandScratchDir,
-		Executable: executable, Args: invocationArgs, CWD: resolvedCWD, Env: env,
+		Executable: executable, Args: invocationArgs, CWD: resolvedCWD, Env: env, CustomEnv: args.Env,
 		ProjectDirs: call.ProjectDirs, SandboxMode: call.CommandSandbox, StateKey: call.CommandStateKey,
+		RegisteredRoots: call.CommandProjectRoots,
 	}, call.TurnID, call.CallID, args.Command, shell, args.TTY)
 	if err != nil {
 		return backgroundProcessError(out, err)
@@ -450,11 +450,8 @@ func (m *backgroundProcessManager) startPrepared(sessionID, turnID, callID, cwd,
 			}
 		}
 		err = startErr
-	} else if err = cmd.Start(); err == nil {
-		if err = attachCommandProcess(cmd); err != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
+	} else {
+		err = execution.start()
 	}
 	if err != nil {
 		delete(m.processes, process.id)
@@ -1286,6 +1283,7 @@ func (r *BuiltinRunner) Close() error {
 	if r == nil || r.processes == nil {
 		return nil
 	}
+	r.preflight.close()
 	if err := r.processes.Close(); err != nil {
 		return err
 	}

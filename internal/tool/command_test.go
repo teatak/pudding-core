@@ -89,7 +89,7 @@ func TestCommandInvocationDoesNotUseLoginShell(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix shell invocation")
 	}
-	executable, args, shell, err := commandInvocation(context.Background(), commandRunArgs{Command: "printf ok"})
+	executable, args, shell, err := NewBuiltinRunner().commandInvocation(context.Background(), Call{}, commandRunArgs{Command: "printf ok"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,9 @@ func TestCommandHelperProcess(t *testing.T) {
 
 func commandTestCall(ctx context.Context, root string, args map[string]any) Result {
 	raw, _ := json.Marshal(args)
-	return NewBuiltinRunner().Call(ctx, Call{
+	runner := NewBuiltinRunner()
+	defer runner.Close()
+	return runner.Call(ctx, Call{
 		CallID:      "call_command",
 		Name:        CommandRun,
 		Args:        raw,

@@ -126,7 +126,7 @@ func (e *Engine) InvalidateSessionCommandApprovals(sessionID string) {
 	e.resetCodexSession(sessionID)
 }
 
-func (e *Engine) RevokeProjectCommandApprovals(projectID string) {
+func (e *Engine) RevokeProjectCommandApprovals(projectID string) error {
 	e.mu.Lock()
 	for id, state := range e.sessionProjectAccess {
 		if state.projectID == projectID {
@@ -148,6 +148,10 @@ func (e *Engine) RevokeProjectCommandApprovals(projectID string) {
 	}
 	e.mu.Unlock()
 	e.resetCodexProject(projectID)
+	if cleaner, ok := e.tools.(tool.ProjectResourceCleaner); ok {
+		return cleaner.RevokeCommandProject(projectID)
+	}
+	return nil
 }
 
 func commandApprovalReasons(risk tool.ToolRisk) []string {

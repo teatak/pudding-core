@@ -165,6 +165,51 @@ func TestCreateProjectAllowsEmptyDirectoryList(t *testing.T) {
 	}
 }
 
+type projectCleanupRecorder struct {
+	*tool.BuiltinRunner
+	revoked []string
+}
+
+func (r *projectCleanupRecorder) RevokeCommandProject(id string) error {
+	r.revoked = append(r.revoked, id)
+	return nil
+}
+
+func TestProjectChangesRevokeSandboxAccess(t *testing.T) {
+	st := storetest.New(t)
+	for _, id := range []string{"a", "b"} {
+		if err := st.CreateProject(t.Context(), &store.Project{ID: id, Name: id, RootDirs: []string{"/" + id}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &projectCleanupRecorder{BuiltinRunner: tool.NewBuiltinRunner()}
+	hub := event.NewHub()
+	eng := engine.New(st, hub, registry.Static(mock.New()), st, engine.WithTools(tool.NewMultiRunner(r)))
+	t.Cleanup(eng.Stop)
+	handler := New(eng, st, st, hub).Handler(testToken, nil)
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+		revoked            []string
+	}{
+		{http.MethodPatch, "a", `{"name":"renamed"}`, http.StatusOK, nil},
+		{http.MethodPatch, "a", `{"rootDirs":["/new"]}`, http.StatusOK, []string{"a"}},
+		{http.MethodPost, "a/merge", `{"sourceProjectID":"b","name":"merged","rootDirs":["/new","/b"]}`, http.StatusConflict, nil},
+		{http.MethodPost, "a/merge", `{"sourceProjectID":"b","name":"merged","rootDirs":["/b"]}`, http.StatusOK, []string{"a", "b"}},
+		{http.MethodDelete, "a", "", http.StatusNoContent, []string{"a"}},
+	} {
+		r.revoked = nil
+		req := httptest.NewRequest(tc.method, "/projects/"+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", "application/json")
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != tc.status || !reflect.DeepEqual(r.revoked, tc.revoked) {
+			t.Fatalf("%s %s: response %d %s, revoked %v", tc.method, tc.path, res.Code, res.Body, r.revoked)
+		}
+	}
+}
+
 func TestMergeProjectMovesSessionsAndDeletesSource(t *testing.T) {
 	srv, st := newTestServer(t)
 	ctx := context.Background()

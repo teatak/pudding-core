@@ -2738,7 +2738,7 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 			approvalDetails["additionalProjectDirs"] = commandAccess.Dirs
 			approvalDetails["directoryScope"] = "call"
 		}
-		risk = refineToolRisk(call.Name, risk, approvalDetails)
+		risk = refineToolRisk(&call, policy.mode, risk, approvalDetails)
 		call.ScratchPatch = call.Name == tool.FilePatch && approvalDetails["scope"] == "temp"
 		required, err := e.toolCallApprovalRequired(ctx, sessionID, policy.mode, risk, approvalDetails)
 		if commandAccess != nil {
@@ -2749,6 +2749,9 @@ func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID strin
 			call.CommandSandbox = tool.CommandSandboxHostQuery
 		}
 		call.CommandStateKey = commandSandboxStateKey(project, sessionID)
+		if call.Name == tool.CommandRun && project != nil {
+			call.CommandProjectRoots = project.RootDirs
+		}
 		if call.Name == tool.CommandRun && err == nil && required {
 			commandState = e.commandApprovalState(sessionID, policy, projectDirs)
 		}

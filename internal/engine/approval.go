@@ -638,7 +638,12 @@ func commandSandboxMode(mode store.ApprovalMode) tool.CommandSandboxMode {
 	return tool.CommandSandboxEnforce
 }
 
-func refineToolRisk(name string, risk tool.ToolRisk, details map[string]any) tool.ToolRisk {
+func refineToolRisk(call *tool.Call, mode store.ApprovalMode, risk tool.ToolRisk, details map[string]any) tool.ToolRisk {
+	name := call.Name
+	if name == tool.CommandRun && call.BindPowerShellRead(details, mode == store.ApprovalAuto) {
+		risk.LowRisk = true
+		risk.ApprovalReasons = nil
+	}
 	if plan := tool.FileCopyPlanFromDetails(details); name == tool.FileCopy && plan != nil {
 		risk.Scope = plan.To.Scope
 		risk.Paths = []string{plan.From.Path, plan.To.Path}

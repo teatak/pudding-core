@@ -1,12 +1,14 @@
 package tool
 
 import (
+	"bufio"
 	"context"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/teatak/pudding-core/internal/agentprocess"
+	"github.com/teatak/pudding-core/internal/winsandbox"
 )
 
 //go:embed assets/powershell_validate.ps1
@@ -100,7 +105,9 @@ func CurrentCommandShellStatus() CommandShellStatus {
 	return CommandShellStatus{State: "installed", Path: executable}
 }
 
-func preparePowerShell(ctx context.Context, command, goos string) (string, []string, error) {
+// inspectPowerShell returns the host-selected runtime and, only for a
+// single literal command, its source words from the PowerShell parser.
+func (r *BuiltinRunner) inspectPowerShell(ctx context.Context, call Call, command, goos string) (string, []string, error) {
 	executable, err := lookupPowerShell(goos)
 	if err != nil {
 		return "", nil, &commandShellError{"shell_unavailable", "PowerShell 7 (x64 or ARM64) (pwsh.exe) is required on Windows; install it from Pudding's prompt or with `winget install --id Microsoft.PowerShell --exact --source winget`. No fallback to Windows PowerShell 5.1 or Git Bash."}
@@ -108,27 +115,165 @@ func preparePowerShell(ctx context.Context, command, goos string) (string, []str
 	if err := powerShellInputLimit(command); err != nil {
 		return "", nil, &commandShellError{"invalid_arguments", err.Error()}
 	}
-	if err := validatePowerShell(ctx, executable, command, goos); err != nil {
-		return "", nil, err
+	// The parser itself runs on the host before approval. A writable
+	// project must not be able to supply the parser through the host PATH.
+	if winsandbox.Enabled() && call.CommandSandbox == CommandSandboxEnforce {
+		executable, err = filepath.EvalSymlinks(executable)
+		if err != nil || !filepath.IsAbs(executable) || !strings.EqualFold(filepath.Base(executable), "pwsh.exe") {
+			return "", nil, &commandShellError{"shell_unavailable", "Could not verify the PowerShell 7 executable"}
+		}
+		for _, root := range call.ProjectDirs {
+			dir, err := filepath.EvalSymlinks(root)
+			if err != nil || pathInsideRoot(executable, dir) {
+				return "", nil, &commandShellError{"shell_unavailable", "PowerShell 7 must be installed outside writable project directories"}
+			}
+		}
 	}
-	return executable, powerShellArgs(powerShellScript(command)), nil
+	words, err := r.preflight.validate(ctx, executable, command, goos)
+	return executable, words, err
 }
 
-func validatePowerShell(ctx context.Context, executable, command, goos string) error {
+// One host parser per runner. Only a single request can own the pipes,
+// including while starting the process or discarding a failed response.
+type powerShellParser struct {
+	lifetime context.Context
+	cancel   context.CancelFunc
+	gate     chan struct{}
+	worker   *powerShellWorker
+	idle     *time.Timer
+}
+
+type powerShellWorker struct {
+	cmd *exec.Cmd
+	in  io.Writer
+	out *bufio.Reader
+}
+
+func newPowerShellParser() *powerShellParser {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &powerShellParser{lifetime: ctx, cancel: cancel, gate: make(chan struct{}, 1)}
+}
+
+func (p *powerShellParser) close() {
+	p.cancel()
+	p.gate <- struct{}{}
+	p.discard()
+	<-p.gate
+}
+
+func (p *powerShellParser) discard() {
+	if p.idle != nil {
+		p.idle.Stop()
+		p.idle = nil
+	}
+	if w := p.worker; w != nil {
+		p.worker = nil
+		_ = w.cmd.Process.Kill()
+		_ = w.cmd.Wait()
+	}
+}
+
+func (p *powerShellParser) release() {
+	if p.worker != nil {
+		if p.idle != nil {
+			p.idle.Stop()
+		}
+		var timer *time.Timer
+		timer = time.AfterFunc(5*time.Minute, func() {
+			p.gate <- struct{}{}
+			// A request may have renewed the idle timer while this one waited.
+			if p.idle == timer {
+				p.discard()
+			}
+			<-p.gate
+		})
+		p.idle = timer
+	}
+	<-p.gate
+}
+
+func (p *powerShellParser) start(executable string) error {
+	// Never use the model's env/cwd. Only the fixed validator runs on the host.
+	cmd := exec.CommandContext(p.lifetime, executable, powerShellArgs(powerShellValidator)...)
+	env, err := commandEnvironment(nil)
+	if err != nil {
+		return err
+	}
+	cmd.Env = env
+	agentprocess.Configure(cmd)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	p.worker = &powerShellWorker{cmd: cmd, in: in, out: bufio.NewReader(out)}
+	return nil
+}
+
+func (w *powerShellWorker) parse(ctx context.Context, command string) ([]byte, error) {
+	// Cancellation must unblock both the write and the read. Never hand a
+	// partially consumed stream back to a later caller.
+	stop := context.AfterFunc(ctx, func() { _ = w.cmd.Process.Kill() })
+	_, err := io.WriteString(w.in, base64.StdEncoding.EncodeToString([]byte(command))+"\n")
+	var line []byte
+	if err == nil {
+		line, err = w.out.ReadBytes('\n')
+	}
+	if !stop() || ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return line, err
+}
+
+func (p *powerShellParser) validate(ctx context.Context, executable, command, goos string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, powerShellArgs(powerShellValidator)...)
-	cmd.Stdin = strings.NewReader(command)
-	// Never use the model's env/cwd during pre-approval parsing. User input is
-	// read by Parser.ParseInput only; profiles and scripts are not executed.
-	cmd.Env, _ = commandEnvironment(nil)
-	configureCommandProcess(cmd)
-	output, err := cmd.Output()
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.lifetime.Done():
+		return nil, p.lifetime.Err()
+	case p.gate <- struct{}{}:
+	}
+	defer p.release()
+	if p.worker != nil && p.worker.cmd.Path != executable {
+		p.discard()
+	}
+	var output []byte
+	var err error
+	// A reused process may have exited between requests. Only retry the
+	// parser exchange, once, within the original budget. Never replay a command.
+	for ctx.Err() == nil && p.lifetime.Err() == nil {
+		reused := p.worker != nil
+		if p.worker == nil {
+			if err = p.start(executable); err != nil {
+				break
+			}
 		}
-		return &commandShellError{"shell_unavailable", fmt.Sprintf("PowerShell 7 preflight failed: %v", err)}
+		output, err = p.worker.parse(ctx, command)
+		if err == nil {
+			break
+		}
+		p.discard()
+		if !reused {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if p.lifetime.Err() != nil {
+		return nil, p.lifetime.Err()
+	}
+	if err != nil {
+		return nil, &commandShellError{"shell_unavailable", fmt.Sprintf("PowerShell 7 preflight failed: %v", err)}
 	}
 	var parsed struct {
 		Major      int      `json:"major"`
@@ -136,20 +281,23 @@ func validatePowerShell(ctx context.Context, executable, command, goos string) e
 		Arch       string   `json:"arch"`
 		Errors     []string `json:"errors"`
 		Background bool     `json:"background"`
+		Words      []string `json:"words"`
 	}
 	if err := json.Unmarshal(output, &parsed); err != nil {
-		return &commandShellError{"shell_unavailable", "PowerShell returned an invalid preflight response"}
+		p.discard()
+		return nil, &commandShellError{"shell_unavailable", "PowerShell returned an invalid preflight response"}
 	}
 	if !powerShellRuntimeSupported(parsed.Major, parsed.Edition, parsed.Arch, goos) {
-		return &commandShellError{"shell_unavailable", "PowerShell 7 (x64 or ARM64) is required; Windows PowerShell 5.1 and x86 runtimes are not supported"}
+		p.discard()
+		return nil, &commandShellError{"shell_unavailable", "PowerShell 7 (x64 or ARM64) is required; Windows PowerShell 5.1 and x86 runtimes are not supported"}
 	}
 	if len(parsed.Errors) > 0 {
-		return &commandShellError{"invalid_arguments", "invalid PowerShell command: " + strings.Join(parsed.Errors, "; ")}
+		return nil, &commandShellError{"invalid_arguments", "invalid PowerShell command: " + strings.Join(parsed.Errors, "; ")}
 	}
 	if parsed.Background {
-		return &commandShellError{"invalid_arguments", "PowerShell background operators are not supported; set background=true instead"}
+		return nil, &commandShellError{"invalid_arguments", "PowerShell background operators are not supported; set background=true instead"}
 	}
-	return nil
+	return parsed.Words, nil
 }
 
 func powerShellRuntimeSupported(major int, edition, arch, goos string) bool {

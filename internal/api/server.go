@@ -617,9 +617,12 @@ func (s *Server) patchProject(c *cart.Context) error {
 		return s.fail(c, err)
 	}
 	if upd.RootDirs != nil {
-		s.engine.RevokeProjectCommandApprovals(id)
+		cleanupErr := s.engine.RevokeProjectCommandApprovals(id)
 		if err := s.revokeProjectBrowserFileAccess(c.Request.Context(), project.ID); err != nil {
 			return s.browserError(c, err)
+		}
+		if cleanupErr != nil {
+			return s.fail(c, cleanupErr)
 		}
 	}
 	c.JSON(http.StatusOK, project)
@@ -670,8 +673,7 @@ func (s *Server) mergeProject(c *cart.Context) error {
 		return s.fail(c, err)
 	}
 	seenSessionIDs := make(map[string]bool, len(targetSessionIDs)+len(sourceSessionIDs))
-	s.engine.RevokeProjectCommandApprovals(targetID)
-	s.engine.RevokeProjectCommandApprovals(req.SourceProjectID)
+	cleanupErr := errors.Join(s.engine.RevokeProjectCommandApprovals(targetID), s.engine.RevokeProjectCommandApprovals(req.SourceProjectID))
 	for _, sessionID := range append(targetSessionIDs, sourceSessionIDs...) {
 		if seenSessionIDs[sessionID] {
 			continue
@@ -680,6 +682,9 @@ func (s *Server) mergeProject(c *cart.Context) error {
 		if err := s.revokeBrowserFileAccess(c.Request.Context(), sessionID); err != nil {
 			return s.browserError(c, err)
 		}
+	}
+	if cleanupErr != nil {
+		return s.fail(c, cleanupErr)
 	}
 	c.JSON(http.StatusOK, project)
 	return nil
@@ -699,11 +704,14 @@ func (s *Server) deleteProject(c *cart.Context) error {
 	if err := s.store.DeleteProject(c.Request.Context(), id); err != nil {
 		return s.fail(c, err)
 	}
-	s.engine.RevokeProjectCommandApprovals(id)
+	cleanupErr := s.engine.RevokeProjectCommandApprovals(id)
 	for _, sessionID := range sessionIDs {
 		if err := s.revokeBrowserFileAccess(c.Request.Context(), sessionID); err != nil {
 			return s.browserError(c, err)
 		}
+	}
+	if cleanupErr != nil {
+		return s.fail(c, cleanupErr)
 	}
 	c.String(http.StatusNoContent, "")
 	return nil

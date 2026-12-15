@@ -221,6 +221,9 @@ func TestCommandDirectoryAndRiskUseOneApproval(t *testing.T) {
 			if call.CommandSandbox != tool.CommandSandboxEnforce || args["command"] != command || args["cwd"] != root || len(call.ProjectDirs) != 2 || call.CommandGrant == nil {
 				t.Fatalf("execution changed: %+v", call)
 			}
+			if call.CommandStateKey != "project:p" || !reflect.DeepEqual(call.CommandProjectRoots, []string{root}) {
+				t.Fatalf("one-call approval changed the registered roots: %+v", call)
+			}
 			dirs, _ := eng.projectRootDirsForToolCall(ctx, "s", "next", store.ModeCode)
 			if len(dirs) != 1 || dirs[0] != root {
 				t.Fatalf("one-call permission leaked: %v", dirs)

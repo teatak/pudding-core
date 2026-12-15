@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/teatak/pudding-core/internal/winsandbox"
 )
 
 const (
@@ -90,7 +92,7 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 	if err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
-	executable, commandArgs, shell, err := commandInvocation(ctx, args)
+	executable, commandArgs, shell, err := r.commandInvocation(ctx, call, args, resolvedCWD)
 	if err != nil {
 		return commandShellFailure(out, err)
 	}
@@ -111,15 +113,17 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 		shell = "sh"
 	}
 	execution, err := r.commands.Prepare(commandSpec{
-		SessionID:   call.SessionID,
-		ScratchDir:  call.CommandScratchDir,
-		Executable:  executable,
-		Args:        commandArgs,
-		CWD:         resolvedCWD,
-		Env:         env,
-		ProjectDirs: call.ProjectDirs,
-		SandboxMode: call.CommandSandbox,
-		StateKey:    call.CommandStateKey,
+		SessionID:       call.SessionID,
+		ScratchDir:      call.CommandScratchDir,
+		Executable:      executable,
+		Args:            commandArgs,
+		CWD:             resolvedCWD,
+		Env:             env,
+		CustomEnv:       args.Env,
+		ProjectDirs:     call.ProjectDirs,
+		RegisteredRoots: call.CommandProjectRoots,
+		SandboxMode:     call.CommandSandbox,
+		StateKey:        call.CommandStateKey,
 	})
 	if err != nil {
 		return toolJSONError(out, "command_prepare_failed", err.Error())
@@ -143,12 +147,7 @@ func (r *BuiltinRunner) commandRun(ctx context.Context, call Call) Result {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	startedAt := time.Now()
-	if err := cmd.Start(); err != nil {
-		return commandResult(out, args, shell, resolvedCWD, call.ProjectDirs, execution, -1, stdout, stderr, false, false, time.Since(startedAt), "start_failed", err)
-	}
-	if err := attachCommandProcess(cmd); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+	if err := execution.start(); err != nil {
 		return commandResult(out, args, shell, resolvedCWD, call.ProjectDirs, execution, -1, stdout, stderr, false, false, time.Since(startedAt), "start_failed", err)
 	}
 	waitCh := make(chan error, 1)
@@ -213,10 +212,31 @@ func decodeCommandRunArgs(raw json.RawMessage) (commandRunArgs, error) {
 	return args, nil
 }
 
-func commandInvocation(ctx context.Context, args commandRunArgs) (string, []string, string, error) {
+func (r *BuiltinRunner) commandInvocation(ctx context.Context, call Call, args commandRunArgs, cwd string) (string, []string, string, error) {
 	if runtime.GOOS == "windows" {
-		executable, argv, err := preparePowerShell(ctx, args.Command, runtime.GOOS)
-		return executable, argv, "pwsh", err
+		var executable string
+		command := args.Command
+		sandbox := call.CommandSandbox == CommandSandboxEnforce && winsandbox.Enabled()
+		if read := call.powerShellRead; read != nil {
+			if !sandbox || call.CommandGrant != nil || !eligiblePowerShellRead(args) ||
+				read.source != command || read.cwd != cwd || !read.validTarget(call.ProjectDirs) {
+				return "", nil, "", &commandShellError{"approval_context_changed", "PowerShell read is no longer eligible"}
+			}
+			executable, command = read.executable, read.script()
+		} else {
+			var err error
+			executable, _, err = r.inspectPowerShell(ctx, call, command, runtime.GOOS)
+			if err != nil {
+				return "", nil, "", err
+			}
+		}
+		script := powerShellScript(command)
+		if sandbox {
+			// MXC redirects TEMP/TMP to its private Packages directory at
+			// startup. Restore the session scratch path shared with scope=temp.
+			script = "$env:TEMP = $env:TMP = $env:TMPDIR\n" + script
+		}
+		return executable, powerShellArgs(script), "pwsh", nil
 	}
 	return "/bin/sh", []string{"-c", args.Command}, "sh", nil
 }
@@ -261,7 +281,7 @@ func commandCWDFailure(out Result, err error) Result {
 	return filePathError(out, managedScopeProject, err)
 }
 
-func commandApprovalDetails(ctx context.Context, call Call) (map[string]any, error) {
+func (r *BuiltinRunner) commandApprovalDetails(ctx context.Context, call Call) (map[string]any, error) {
 	args, err := decodeCommandRunArgs(call.Args)
 	if err != nil {
 		return nil, err
@@ -284,10 +304,16 @@ func commandApprovalDetails(ctx context.Context, call Call) (map[string]any, err
 	}
 	if runtime.GOOS == "windows" {
 		details["shell"] = "PowerShell 7 (x64 or ARM64)"
-		// A sandbox request must return host guidance without requiring pwsh.
-		if args.Execution == CommandExecutionHost {
-			if _, _, err := preparePowerShell(ctx, args.Command, runtime.GOOS); err != nil {
+		// Unsupported sandbox requests return guidance without requiring pwsh.
+		if args.Execution == CommandExecutionHost || winsandbox.Enabled() {
+			executable, words, err := r.inspectPowerShell(ctx, call, args.Command, runtime.GOOS)
+			if err != nil {
 				return nil, err
+			}
+			if call.CommandSandbox == CommandSandboxEnforce && winsandbox.Enabled() {
+				if read := preparePowerShellRead(args, call.ProjectDirs, cwd, executable, words); read != nil {
+					details["powerShellRead"] = read
+				}
 			}
 		}
 	}
@@ -578,7 +604,7 @@ func CommandBoundaryFailure(call Call, risk ToolRisk) (Result, bool) {
 	if risk.hostAccessRequired {
 		detail := "command requires host access; retry with execution=host and an explicit host_access_reason"
 		if runtime.GOOS == "windows" {
-			detail = "Windows does not support the project command sandbox; retry the same command with execution=host and an explicit host_access_reason. Ask/Auto requires approval for each invocation. Do not switch to Full Access."
+			detail = "The Windows project sandbox is unavailable. Retry the same command with execution=host and an explicit host_access_reason. Ask/Auto requires approval for each invocation. Do not switch to Full Access."
 		}
 		payload := map[string]any{
 			"ok":        false,

@@ -15,6 +15,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/skill"
+	"github.com/teatak/pudding-core/internal/winsandbox"
 )
 
 const defaultUserPromptName = "pudding.md"
@@ -40,6 +41,9 @@ var codeCommandsPOSIX string
 //go:embed assets/code_commands_windows.md
 var codeCommandsWindows string
 
+//go:embed assets/code_commands_mxc.md
+var codeCommandsMXC string
+
 const workSharedCapabilities = `- For interactive browser work, use Browser only when it is listed in Available Plugins; never try to load Browser with ` + "`builtin_skill_read`" + `. If it is absent, explain that interactive browsing is disabled or unavailable. After loading Browser, check status and observe or screenshot before acting, and pass an explicit ` + "`tabID`" + ` whenever more than one tab exists.
 - Configured REST, GraphQL, and MCP tools belong to their plugin. Load only the matching plugin with ` + "`builtin_plugin_load`" + ` first; inspect or search a GraphQL schema before writing a query when field or type names are uncertain.
 - For substantial multi-step work, call ` + "`builtin_plan_update`" + ` before starting and update only when a major step changes status (keep one ordered ` + "`in_progress`" + ` step while unfinished; never mark unfinished or blocked steps completed; skip for short or single-step requests).`
@@ -52,6 +56,9 @@ func codeModePromptForOS(goos string) string {
 	commands := codeCommandsPOSIX
 	if goos == "windows" {
 		commands = codeCommandsWindows
+		if winsandbox.Enabled() {
+			commands = codeCommandsMXC
+		}
 	}
 	out := strings.ReplaceAll(codeModePrompt, "{{WORK_CAPABILITIES}}", workSharedCapabilities)
 	return strings.ReplaceAll(out, "{{COMMAND_PLATFORM}}", strings.TrimSpace(commands))

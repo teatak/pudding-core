@@ -20,22 +20,24 @@ type ReadOnlyRoot struct {
 }
 
 type Call struct {
-	SessionID          string
-	TurnID             string
-	CallID             string
-	Name               string
-	Args               json.RawMessage
-	Mode               store.AgentMode
-	ProjectDirs        []string
-	ReadOnlyRoots      []ReadOnlyRoot // Engine-owned read-only roots for file read tools; never tool input.
-	CommandSandbox     CommandSandboxMode
-	CommandArtifactDir string // Engine-resolved current-session artifacts; never tool input.
-	CommandScratchDir  string // Runner-owned session temp root, shared with file tools.
-	CommandDiagnostics bool   // Engine-owned developer opt-in; never tool input or authorization.
-	CommandStateKey    string
-	CommandGrant       *CommandSessionGrant // Engine-owned prepared invocation, never tool input.
-	FileCopyGrant      *FileCopyPlan        // Engine-approved exact endpoints; never tool input.
-	ScratchPatch       bool                 // Set by the engine only after the entire batch resolves inside this session's scratch.
+	SessionID           string
+	TurnID              string
+	CallID              string
+	Name                string
+	Args                json.RawMessage
+	Mode                store.AgentMode
+	ProjectDirs         []string
+	ReadOnlyRoots       []ReadOnlyRoot // Engine-owned read-only roots for file read tools; never tool input.
+	CommandSandbox      CommandSandboxMode
+	CommandArtifactDir  string // Engine-resolved current-session artifacts; never tool input.
+	CommandScratchDir   string // Runner-owned session temp root, shared with file tools.
+	CommandDiagnostics  bool   // Engine-owned developer opt-in; never tool input or authorization.
+	CommandStateKey     string
+	CommandProjectRoots []string             // Registered project only. ProjectDirs can also include temporary grants.
+	CommandGrant        *CommandSessionGrant // Engine-owned prepared invocation, never tool input.
+	powerShellRead      *powerShellRead      // One validated, sandbox-only invocation. Never decoded from tool arguments.
+	FileCopyGrant       *FileCopyPlan        // Engine-approved exact endpoints; never tool input.
+	ScratchPatch        bool                 // Set by the engine only after the entire batch resolves inside this session's scratch.
 }
 
 type CommandSandboxMode string
@@ -92,6 +94,11 @@ type ApprovalDetailsProvider interface {
 
 type SessionResourceCleaner interface {
 	CloseSession(sessionID string)
+}
+
+// ProjectResourceCleaner discards project build caches on root changes, merges and removal.
+type ProjectResourceCleaner interface {
+	RevokeCommandProject(projectID string) error
 }
 
 type ResourceCloser interface {

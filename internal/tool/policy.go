@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/teatak/pudding-core/internal/winsandbox"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -540,8 +541,8 @@ func (risk *ToolRisk) addCommandTrigger(reason, name string) {
 	}
 }
 
-// No POSIX safety inference applies to PowerShell. Windows host commands are
-// always reviewed in Ask/Auto; Full Access retains its existing explicit scope.
+// Start with review required. Only a successful PowerShell AST preflight
+// can qualify a sandbox read for Auto. Never apply the POSIX classifier.
 func windowsCommandRisk(args commandRunArgs, projectDirs []string) ToolRisk {
 	operation := "shell"
 	if args.Background {
@@ -550,6 +551,14 @@ func windowsCommandRisk(args commandRunArgs, projectDirs []string) ToolRisk {
 	cwd := args.CWD
 	if resolved, err := resolveCommandCWD(projectDirs, cwd); err == nil {
 		cwd = resolved
+	}
+	if args.Execution == CommandExecutionSandbox && winsandbox.Enabled() {
+		return ToolRisk{
+			Class: RiskClassCommand, Operation: operation, Scope: managedScopeProject,
+			Paths: compactRiskPaths(cwd), LowRisk: false,
+			Summary:         "Run PowerShell 7 in the Windows project sandbox: " + compactShellCommand(args.Command),
+			ApprovalReasons: []string{"powershell_execution"},
+		}
 	}
 	return ToolRisk{
 		Class: RiskClassCommand, Operation: operation, Scope: managedScopeProject,

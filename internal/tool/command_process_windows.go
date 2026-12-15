@@ -26,6 +26,7 @@ type commandJob struct {
 	process windows.Handle // held until the root-exit watcher has returned
 	done    chan struct{}
 	err     error // published by closing done
+	cleanup func() error
 }
 
 func configureCommandProcess(cmd *exec.Cmd) {
@@ -40,6 +41,10 @@ func commandProcessSignal(*exec.Cmd) string { return "" }
 // open. Watching a retained process handle observes root exit independently of
 // exec.Cmd.Wait, which also waits for its output-copy goroutines to reach EOF.
 func attachCommandProcess(cmd *exec.Cmd) error {
+	return attachWindowsJob(cmd, nil)
+}
+
+func attachWindowsJob(cmd *exec.Cmd, cleanup func() error) error {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return err
@@ -61,7 +66,7 @@ func attachCommandProcess(cmd *exec.Cmd) error {
 		_ = windows.CloseHandle(job)
 		return err
 	}
-	owned := &commandJob{handle: job, process: process, done: make(chan struct{})}
+	owned := &commandJob{handle: job, process: process, done: make(chan struct{}), cleanup: cleanup}
 	commandJobs.Store(cmd.Process, owned)
 	go owned.cleanupAfterRootExit()
 	return nil
@@ -101,7 +106,11 @@ func releaseCommandProcess(cmd *exec.Cmd) error {
 			err = errors.Join(err, windows.CloseHandle(job.handle))
 			job.handle = 0
 		}
-		return errors.Join(err, windows.CloseHandle(job.process))
+		err = errors.Join(err, windows.CloseHandle(job.process))
+		if job.cleanup != nil {
+			err = errors.Join(err, job.cleanup())
+		}
+		return err
 	}
 	return nil
 }

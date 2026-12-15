@@ -8,6 +8,7 @@ import (
 )
 
 func TestUnsupportedCommandSandboxFailsClosed(t *testing.T) {
+	t.Setenv("PUDDING_WINDOWS_COMMAND_SANDBOX", "0")
 	runner := newPlatformCommandRunner(t.TempDir())
 	executable, err := os.Executable()
 	if err != nil {
