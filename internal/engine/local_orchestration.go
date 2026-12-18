@@ -31,7 +31,7 @@ type hostedTurn struct {
 
 type agentAdapter struct {
 	acpAgent        *acp.Agent
-	desktopChatOnly bool
+	desktopOnly     bool
 	brand, protocol string
 	conversation    func(*Engine, string) hostedRuntime
 	executor        func() hostedRuntime
@@ -62,16 +62,21 @@ var agentAdapters = map[string]agentAdapter{
 	},
 }
 
-// New ACP agents support desktop conversations. Handoff requires a verified
-// read-only execution boundary and cannot be inferred from the protocol.
+// Standard ACP does not guarantee a protected workspace or support for
+// Pudding tool receipts. Only opt in CLIs verified with both requirements.
+func supportsACPExecution(id string) bool {
+	return id == acp.QoderCNProvider && acp.SupportsReadOnlyProjects()
+}
+
 func standardACPAdapter(agent *acp.Agent) agentAdapter {
-	return agentAdapter{
-		acpAgent: agent, brand: agent.Name, protocol: "acp", desktopChatOnly: true,
+	adapter := agentAdapter{
+		acpAgent: agent, brand: agent.Name, protocol: "acp", desktopOnly: true,
 		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, agent.Provider) },
-		checkRole: func(string) error {
-			return fmt.Errorf("%w: %s does not support handoff", ErrProviderConfig, agent.Name)
-		},
 	}
+	if supportsACPExecution(agent.Provider) {
+		adapter.executor = func() hostedRuntime { return &localAgentRuntime{} }
+	}
+	return adapter
 }
 
 func currentOrchestration(ctx context.Context) *orchestration {
@@ -96,26 +101,30 @@ func confirmAgyModel(options []acp.ConfigOption, model string) error {
 	return errors.New("Antigravity did not confirm a supported orchestration model")
 }
 
-func (e *Engine) checkHostedRole(ctx context.Context, s *store.Session, name, model string) error {
+func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, model string, executing bool) (agentAdapter, error) {
 	adapter, err := e.agentAdapter(name)
 	if err != nil {
-		return err
+		return agentAdapter{}, err
 	}
 	if e.localHostEndpoint == "" || s.ProjectID == "" {
-		return fmt.Errorf("%w: local orchestration requires a supported agent and a project with Pudding tools", ErrProviderConfig)
+		return agentAdapter{}, fmt.Errorf("%w: local orchestration requires a supported agent and a project with Pudding tools", ErrProviderConfig)
 	}
-	if !interactiveAgentRequest(ctx) {
-		return ErrLocalAgentDesktop
+	if !interactiveAgentRequest(ctx) || adapter.desktopOnly && !IsDesktopRequest(ctx) {
+		return agentAdapter{}, ErrLocalAgentDesktop
+	}
+	if executing && adapter.executor == nil || !executing && adapter.desktopOnly {
+		return agentAdapter{}, fmt.Errorf("%w: %s does not support the selected handoff role", ErrProviderConfig, adapter.brand)
 	}
 	if adapter.checkRole != nil {
-		return adapter.checkRole(model)
+		err = adapter.checkRole(model)
 	}
-	return nil
+	return adapter, err
 }
 
 func (e *Engine) localExecutionSnapshot(ctx context.Context, s *store.Session) (*executionSnapshot, error) {
 	m := s.ExecutionModel
-	if err := e.checkHostedRole(ctx, s, m.Provider, m.Model); err != nil {
+	adapter, err := e.hostedAdapter(ctx, s, m.Provider, m.Model, true)
+	if err != nil {
 		return nil, err
 	}
 	cwd, err := e.localCWD(ctx, s)
@@ -124,7 +133,6 @@ func (e *Engine) localExecutionSnapshot(ctx context.Context, s *store.Session) (
 	}
 	source, _ := ctx.Value(requestSourceKey{}).(string)
 	cfg := &provider.LocalAgentConfig{Source: source, CWD: cwd, ReasoningEffort: m.ReasoningEffort}
-	adapter := agentAdapters[m.Provider]
 	if adapter.account != nil {
 		cfg.AccountID, err = adapter.account(e, true)
 		if err != nil {
@@ -209,8 +217,11 @@ func (e *Engine) runHostedTurn(ctx context.Context, t hostedTurn) (store.TurnSta
 func (e *Engine) executeHostedPlan(ctx context.Context, o *orchestration, sid, tid, plan string, users []*store.Message) (executionReport, error) {
 	m := o.model
 	if o.executor == nil {
-		adapter, ok := agentAdapters[m.Provider]
-		if !ok || adapter.executor == nil {
+		adapter, err := e.agentAdapter(m.Provider)
+		if err != nil {
+			return executionReport{}, err
+		}
+		if adapter.executor == nil {
 			return executionReport{}, ErrLocalAgent
 		}
 		o.executor = adapter.executor()

@@ -220,7 +220,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	// Isolate the parent CLI profile before any launcher can read its paths.
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(home, ".codex"))
-	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}, {"qodercli", "acp"}} {
+	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}, {"qodercli", "acp"}, {"qoderclicn", "acp"}} {
 		name := cli.name
 		if runtime.GOOS == "windows" {
 			name += ".exe"
@@ -422,6 +422,9 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		if _, err := db.SaveAgent("", agy); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Qoder CN", Command: "qoderclicn", Args: []string{"--acp"}, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
 		runner := tool.NewBuiltinRunner(tool.WithHomeDir(home))
 		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "fixture", DisplayName: "fixture", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "api"}, {ID: "api-planner"}}}); err != nil {
 			t.Fatal(err)
@@ -433,6 +436,16 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		host.SetLocalHostEndpoint(server.URL + "/local-agent-mcp")
 		type source struct{ name, provider, model, effort string }
 		api, agy, cli := source{"api", "fixture", "api", ""}, source{"agy", acp.Provider, "flash", "low"}, source{"codex", codexaccount.Provider, "fixture-model", "low"}
+		cn := source{"qoder-cn", acp.QoderCNProvider, "flash", ""}
+		catalog, err := host.ACPCatalog(engine.WithRequestSource(ctx, "desktop"), cn.provider)
+		if err != nil || len(catalog.Models) == 0 {
+			t.Fatalf("Qoder CN catalog: %+v %v", catalog, err)
+		}
+		for _, model := range catalog.Models {
+			if model.CanPlan || model.CanExecute != acp.SupportsReadOnlyProjects() {
+				t.Fatalf("Qoder CN role: %+v", model)
+			}
+		}
 		sources := []source{api, cli}
 		if runtime.GOOS == "darwin" {
 			sources = append(sources, agy)
@@ -456,6 +469,13 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		cases = append(cases, scenario{api, cli, "direct-deny"}, scenario{api, cli, "deny"}, scenario{api, cli, "revise"}, scenario{cli, api, "steer"})
 		if runtime.GOOS == "darwin" {
+			for _, lead := range sources {
+				cases = append(cases, scenario{lead, cn, "apply"})
+			}
+			cases = append(cases, scenario{cli, cn, "steer"})
+			for _, action := range []string{"deny", "cancel", "rework", "revise"} {
+				cases = append(cases, scenario{api, cn, action})
+			}
 			cases = append(cases, scenario{cli, agy, "steer"})
 			for _, action := range []string{"deny", "cancel", "steer", "unfinished", "queue", "retry"} {
 				cases = append(cases, scenario{agy, cli, action})
@@ -469,6 +489,9 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(engine.WithRequestSource(context.Background(), "desktop"), 12*time.Second)
 				defer cancel()
+				if worker == cn {
+					t.Setenv("PUDDING_TEST_ACP_RPC_LOG", filepath.Join(t.TempDir(), "acp.log"))
+				}
 				dir, sid := t.TempDir(), "pair-"+name
 				file := filepath.Join(dir, "notes.txt")
 				if err := os.WriteFile(file, []byte("original\n"), 0600); err != nil {
@@ -691,11 +714,13 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					}
 					if action == "apply" {
 						agyUsage := store.TurnTokenUsage{InputUncachedTokens: 7, InputCachedTokens: 3, OutputContentTokens: 2, OutputReasoningTokens: 5}
+						// Only AGY reports reasoning and cache as subsets of the totals.
+						cnUsage := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 3, OutputContentTokens: 7, OutputReasoningTokens: 5}
 						codexPlan := store.TurnTokenUsage{InputUncachedTokens: 132, InputCachedTokens: 44, CacheCreationTokens: 22, OutputContentTokens: 11, OutputReasoningTokens: 11}
 						codexWork := store.TurnTokenUsage{InputUncachedTokens: 60, InputCachedTokens: 20, CacheCreationTokens: 10, OutputContentTokens: 5, OutputReasoningTokens: 5}
 						want := []store.TurnRoleUsage{
 							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: sess.Model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan}[lead]},
-							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexWork}[worker]},
+							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cn: &cnUsage, cli: &codexWork}[worker]},
 						}
 						if !slices.EqualFunc(usage.LastTurnRoleUsage, want, func(a, b store.TurnRoleUsage) bool {
 							return a.Role == b.Role && a.Provider == b.Provider && a.Model == b.Model &&
@@ -767,7 +792,19 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				if children, err := db.ListChildSessions(ctx, sid); err != nil || len(children) != 0 {
 					t.Fatalf("child sessions %v %v", children, err)
 				}
-				for _, local := range []source{agy, cli} {
+				if worker == cn {
+					host.Wait() // Temporary executor cleanup follows the visible turn result.
+					log, err := os.ReadFile(os.Getenv("PUDDING_TEST_ACP_RPC_LOG"))
+					if err != nil || strings.Count(string(log), `"session/delete"`) != 1 {
+						t.Fatalf("expected one temporary Qoder CN session cleanup: %v", err)
+					}
+					if action == "apply" || action == "rework" {
+						if stops := strings.Count(string(log), `"session/cancel"`); stops != wantReviews {
+							t.Fatalf("stopped %d executor prompts after %d receipts", stops, wantReviews)
+						}
+					}
+				}
+				for _, local := range []source{agy, cli, cn} {
 					account := ""
 					if local == cli {
 						account = accountID

@@ -113,7 +113,7 @@ func (lead *resolvedModel) sharesExecutionContext() bool {
 func (e *Engine) configureExecution(ctx context.Context, s *store.Session, lead *resolvedModel) error {
 	m := s.ExecutionModel
 	if acp.IsProvider(lead.providerName) {
-		if err := e.checkHostedRole(ctx, s, lead.providerName, lead.model); err != nil {
+		if _, err := e.hostedAdapter(ctx, s, lead.providerName, lead.model, false); err != nil {
 			return err
 		}
 	} else if lead.providerName != s.Provider || lead.model != s.Model || !modelSupportsTools(lead.config) {

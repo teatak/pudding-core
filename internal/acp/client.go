@@ -298,7 +298,7 @@ func SupportsReadOnlyProjects() bool {
 // the ACP process and its descendants even when a native tool needs no prompt.
 func plannerCommand(executable string, args, roots []string) (*exec.Cmd, error) {
 	if !SupportsReadOnlyProjects() {
-		return nil, errors.New("read-only Antigravity projects are unavailable on this host")
+		return nil, errors.New("read-only ACP projects are unavailable on this host")
 	}
 	var options []string
 	profile := "(version 1) (allow default)"
@@ -354,6 +354,9 @@ func (a Agent) start(ctx, lifetime context.Context, executable, cwd string, opti
 	args := append([]string(nil), a.Args...)
 	if a.Provider == Provider {
 		args = append(args, options.Flags...)
+	} else if a.Provider == QoderCNProvider && len(options.ReadOnlyProjects) > 0 {
+		// The executor receives Pudding's MCP server from session/new.
+		args = append(args, "--strict-mcp-config", "--tools", "")
 	}
 	cmd := exec.Command(executable, args...)
 	if len(options.ReadOnlyProjects) > 0 {

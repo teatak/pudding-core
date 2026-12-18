@@ -43,7 +43,7 @@ func (e *Engine) resolveToolReviewer(ctx context.Context, providerID, modelID st
 	model := &resolvedModel{providerName: providerID, model: modelID}
 	if acp.IsProvider(providerID) {
 		adapter, err := e.agentAdapter(providerID)
-		if err != nil || adapter.desktopChatOnly {
+		if err != nil || adapter.desktopOnly {
 			return nil
 		}
 		if adapter.account != nil {

@@ -501,8 +501,17 @@ func TestLocalAgentQoder(t *testing.T) {
 		t.Fatalf("remote submit: %v", err)
 	}
 	e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
-	if err := e.checkHostedRole(ctx, &store.Session{ProjectID: "project"}, acp.QoderProvider, "pro"); err == nil {
-		t.Fatal("unexpected handoff")
+	project := &store.Session{ProjectID: "project"}
+	for _, id := range []string{acp.QoderProvider, acp.QoderCNProvider} {
+		if _, err := e.hostedAdapter(ctx, project, id, "pro", false); !errors.Is(err, ErrProviderConfig) {
+			t.Fatalf("unexpected ACP planner %s: %v", id, err)
+		}
+		if _, err := e.hostedAdapter(ctx, project, id, "pro", true); (err == nil) != (id == acp.QoderCNProvider && acp.SupportsReadOnlyProjects()) {
+			t.Fatalf("unexpected ACP executor %s: %v", id, err)
+		}
+		if _, err := e.hostedAdapter(AllowRemoteConversation(WithRequestSource(ctx, "remote")), project, id, "pro", true); !errors.Is(err, ErrLocalAgentDesktop) {
+			t.Fatalf("remote ACP executor %s: %v", id, err)
+		}
 	}
 	send := func(providerID, model, text string) string {
 		t.Helper()
@@ -1576,6 +1585,36 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Qoder CN executor", func(t *testing.T) {
+		turn := &LocalHostTurn{TurnID: "turn", Context: ctx}
+		e.localHosts["cn"] = &localAgentHost{sessionID: "session", turn: turn}
+		p := permission
+		p.ToolCall = acp.Update{Kind: "other", RawInput: json.RawMessage(`{"toolName":"mcp__pudding_host__run_tool","arguments":{"tool":"builtin_file_patch"}}`)}
+		check := func(want bool) {
+			t.Helper()
+			out, ok := e.localHostPermission("session", "turn", "cn", p)
+			if ok != want || ok && (out.Outcome != "selected" || out.OptionID != "one") {
+				t.Fatalf("gateway permission %+v, handled %v", out, ok)
+			}
+		}
+		flow := &orchestration{model: &executionSnapshot{Provider: acp.QoderCNProvider}}
+		turn.Context = context.WithValue(ctx, executionKey{}, flow)
+		check(false)
+		e.MarkLocalHostInitialized("cn")
+		check(true)
+		turn.Context = ctx
+		check(false)
+		turn.Context = context.WithValue(ctx, executionKey{}, flow)
+		p.ToolCall.Name = "run_command"
+		check(false)
+		p.ToolCall.Name = ""
+		p.ToolCall.RawInput = json.RawMessage(`{"toolName":"mcp__pudding__run_tool","arguments":{}}`)
+		check(false)
+		p.ToolCall.RawInput = json.RawMessage(`{"toolName":"mcp__pudding_host__discover_tools","arguments":{}}`)
+		check(true)
+		p.Options = []acp.PermissionOption{{ID: "forever", Kind: "allow_always"}}
+		check(false)
+	})
 	noOnce := permission
 	noOnce.Options = []acp.PermissionOption{{ID: "forever", Kind: "allow_always"}}
 	if _, ok := e.localHostPermission("session", "turn", "owned", noOnce); ok {

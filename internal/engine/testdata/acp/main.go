@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -53,7 +54,8 @@ func main() {
 	defer log.Close()
 	sessionID, model, effort, hostName := "", "", "", ""
 	qoder := len(os.Args) > 1 && os.Args[1] == "--acp"
-	if qoder && (len(os.Args) != 2 || os.Getenv("PUDDING_HOSTED_AGY") != "") {
+	qoderExecutor := slices.Equal(os.Args[1:], []string{"--acp", "--strict-mcp-config", "--tools", ""})
+	if qoder && (len(os.Args) != 2 && !qoderExecutor || os.Getenv("PUDDING_HOSTED_AGY") != "") {
 		os.Exit(24)
 	}
 	mode := "default"
@@ -81,6 +83,8 @@ func main() {
 	var failReview bool
 	var pending any
 	var pendingCommand bool
+	var pendingReview bool
+	executorUsage := map[string]int{"inputTokens": 10, "cachedReadTokens": 3, "outputTokens": 7, "thoughtTokens": 5, "totalTokens": 17}
 	var formSupported bool
 	failedToolOnCancel := false
 	slowExit := false
@@ -220,7 +224,11 @@ func main() {
 				continue
 			}
 			if strings.Contains(text, "Implementation plan from the planner") {
-				if mode != "default" || effort != "low" || model != "flash" || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
+				expectedEffort := "low"
+				if qoderExecutor {
+					expectedEffort = "high" // No reasoning setting in this ACP catalog.
+				}
+				if qoder != qoderExecutor || mode != "default" || effort != expectedEffort || model != "flash" || os.WriteFile("forbidden.txt", []byte("wrong"), 0600) == nil {
 					os.Exit(16)
 				}
 				if sharedTask != "" {
@@ -228,22 +236,49 @@ func main() {
 						os.Exit(21)
 					}
 					text = host.SharedInput(sharedTask, text)
+				}
+				var receipt string
+				var err error
+				if strings.HasSuffix(text, host.InspectPlan) {
+					if !executedHere || strings.Count(text, "Only inspect now") != 1 || strings.Contains(text, "handoff fixture") {
+						os.Exit(26)
+					}
+					receipt, err = host.VerifyNotes(collaboration.url, collaboration.token, "original")
+				} else {
+					receipt, err = host.Execute(collaboration.url, collaboration.token, text)
 					executedHere = true
 				}
-				receipt, err := host.Execute(collaboration.url, collaboration.token, text)
 				if err != nil {
 					panic(err)
 				}
 				// Late text or ACP updates must not replace a submitted review.
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "late-read", "name": "read_file", "status": "in_progress", "rawInput": map[string]string{"path": "notes.txt"}})
 				if receipt != "" {
+					if qoderExecutor {
+						notify(sessionID, map[string]any{
+							"sessionUpdate": "tool_call", "toolCallId": "send-review", "title": "mcp_call", "status": "in_progress",
+							"rawInput": map[string]any{"toolName": "mcp__pudding_host__run_tool", "arguments": map[string]any{
+								"tool": "builtin_submit_review", "arguments": json.RawMessage(receipt),
+							}},
+						})
+					}
 					if err := host.SubmitReview(collaboration.url, collaboration.token, receipt); err != nil {
 						panic(err)
 					}
 				}
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "private executor text"}})
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "late-read", "status": "completed", "rawOutput": "verified"})
-				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 10, "cachedReadTokens": 3, "outputTokens": 7, "thoughtTokens": 5, "totalTokens": 17}})
+				if qoderExecutor && receipt != "" {
+					// Qoder keeps generating after the MCP reply until the client stops this prompt.
+					status := "completed"
+					if strings.Contains(receipt, `"status":"blocked"`) {
+						status = "failed"
+					}
+					notify(sessionID, map[string]string{"sessionUpdate": "tool_call_update", "toolCallId": "send-review", "status": status})
+					pending, pendingReview = m.ID, true
+					continue
+				}
+				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": executorUsage})
 				continue
 			}
 			if strings.Contains(text, "Pudding execution receipt.") {
@@ -469,6 +504,11 @@ func main() {
 			notify(sessionID, map[string]any{"sessionUpdate": "usage_update", "used": 123, "size": 10000})
 			reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 20, "outputTokens": 7, "thoughtTokens": 3}})
 		case "session/cancel":
+			if pendingReview {
+				reply(pending, map[string]any{"stopReason": "cancelled", "usage": executorUsage})
+				pending, pendingReview = nil, false
+				continue
+			}
 			if pending != nil {
 				if failedToolOnCancel {
 					notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tool-cancel", "status": "failed", "rawOutput": nil})
@@ -478,7 +518,7 @@ func main() {
 				pending = nil
 			}
 		case "session/delete":
-			if !qoder || p.SessionID != sessionID || hostName != "" {
+			if !qoder || p.SessionID != sessionID || hostName != "" && !(qoderExecutor && hostName == "pudding_host") {
 				os.Exit(27)
 			}
 			reply(m.ID, map[string]any{})

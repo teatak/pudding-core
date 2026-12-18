@@ -23,7 +23,11 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 		return acp.Outcome{Outcome: "cancelled"}
 	}
 	if outcome, ok := e.localHostPermission(sid, tid, hostSecret, permission); ok {
-		e.recordAutoApproval(sid, "agy", ApprovalKindAgentPermission, "owned_mcp_gateway")
+		source := "agy"
+		if flow := activeExecution(ctx); flow != nil && flow.model.Provider == acp.QoderCNProvider {
+			source = "qoder-cn"
+		}
+		e.recordAutoApproval(sid, source, ApprovalKindAgentPermission, "owned_mcp_gateway")
 		return outcome
 	}
 	if currentOrchestration(ctx) != nil {
@@ -174,18 +178,36 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	host := e.localHosts[secret]
-	if host == nil || !host.antigravity || !host.initialized || host.sessionID != sid || host.turn == nil || host.turn.TurnID != tid || host.turn.Context.Err() != nil {
+	if host == nil || !host.initialized || host.sessionID != sid || host.turn == nil || host.turn.TurnID != tid || host.turn.Context.Err() != nil {
 		return acp.Outcome{}, false
 	}
-	if !isLocalHostGatewayCall(permission.ToolCall) {
-		return acp.Outcome{}, false
-	}
-	for _, option := range permission.Options {
-		if option.Kind == "allow_once" && option.ID != "" {
-			return acp.Outcome{Outcome: "selected", OptionID: option.ID}, true
+	if host.antigravity {
+		if !isLocalHostGatewayCall(permission.ToolCall) {
+			return acp.Outcome{}, false
+		}
+	} else {
+		flow := activeExecution(host.turn.Context)
+		if flow == nil || flow.model.Provider != acp.QoderCNProvider || !isQoderHostGatewayCall(permission.ToolCall) {
+			return acp.Outcome{}, false
 		}
 	}
+	if id := agentAllowOnce(permission.Options); id != "" {
+		return acp.Outcome{Outcome: "selected", OptionID: id}, true
+	}
 	return acp.Outcome{}, false
+}
+
+const qoderHostPrefix = "mcp__" + agenthost.Name + "__"
+
+// Qoder supplies the fully qualified MCP name in rawInput.
+func isQoderHostGatewayCall(call acp.Update) bool {
+	var fields map[string]json.RawMessage
+	var name string
+	if call.Name != "" || call.Kind != "other" || json.Unmarshal(call.RawInput, &fields) != nil ||
+		len(fields) != 2 || fields["arguments"] == nil || json.Unmarshal(fields["toolName"], &name) != nil {
+		return false
+	}
+	return name == qoderHostPrefix+agenthost.RunTool || name == qoderHostPrefix+agenthost.DiscoverTools
 }
 
 func isLocalHostGatewayCall(call acp.Update) bool {

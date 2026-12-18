@@ -99,6 +99,9 @@ Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). 
 		if activeExecution(ctx) != nil {
 			toolGuidance = ""
 			codeToolGuidance = hostTools + editTools
+			if flow.model.Provider == acp.QoderCNProvider {
+				codeToolGuidance += ` For missing schemas call discover_tools({"queries":["builtin_file_patch"]}) directly with the tool names you need. Only run_tool takes tool and arguments fields.`
+			}
 			roleGuidance = executionInstruction + `
 Use run_tool({"tool":"builtin_submit_review","arguments":{...}}) with the fields above. End this prompt immediately after submission, including a blocked or failed result.`
 		} else {

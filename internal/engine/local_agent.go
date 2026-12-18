@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/config"
@@ -202,18 +204,29 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, 
 	if err != nil {
 		return acp.Catalog{}, err
 	}
-	// Only the session just allocated for this probe may be removed.
-	cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer done()
-	if err := c.CloseSession(cleanup, session.SessionID); err != nil {
+	if err := closeTemporaryACPSession(c, session.SessionID); err != nil {
 		return acp.Catalog{}, err
 	}
-	if c.Init.Capabilities.Session.Delete != nil {
-		if err := c.Call(cleanup, "session/delete", map[string]string{"sessionId": session.SessionID}, nil); err != nil {
-			return acp.Catalog{}, err
+	catalog, err := session.Catalog(c.Init.Capabilities)
+	if err == nil && e.localHostEndpoint != "" && supportsACPExecution(agent.Provider) {
+		for i := range catalog.Models {
+			catalog.Models[i].CanExecute = true
 		}
 	}
-	return session.Catalog(c.Init.Capabilities)
+	return catalog, err
+}
+
+// Only for disposable probe and executor sessions created by Pudding.
+func closeTemporaryACPSession(c *acp.Client, id string) error {
+	cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
+	defer done()
+	if err := c.CloseSession(cleanup, id); err != nil {
+		return err
+	}
+	if c.Init.Capabilities.Session.Delete != nil {
+		return c.Call(cleanup, "session/delete", map[string]string{"sessionId": id}, nil)
+	}
+	return nil
 }
 
 func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
@@ -533,7 +546,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	hosted := flow != nil
 	executor := activeExecution(ctx) != nil
 	agy := agent.Provider == acp.Provider
-	if hosted && !agy {
+	if hosted && !agy && (!executor || adapter.executor == nil) {
 		return errors.New("ACP agent does not support handoff")
 	}
 	fullAccess := agy && sess.ApprovalMode == store.ApprovalFull && !hosted
@@ -544,7 +557,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			return err
 		}
 		if e.localHostEndpoint == "" || !acp.SupportsReadOnlyProjects() || len(project.RootDirs) == 0 || project.RootDirs[0] != cfg.CWD {
-			return errors.New("Antigravity requires a read-only workspace matching the queued project")
+			return fmt.Errorf("%s requires a read-only workspace matching the queued project", agent.Name)
 		}
 		readOnlyProjects = project.RootDirs
 	}
@@ -582,7 +595,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		var flags []string
 		if fullAccess {
 			flags = []string{"--dangerously-skip-permissions", "--sandbox=false"}
-		} else if hosted {
+		} else if hosted && agy {
 			flags = []string{"--include-default-customizations=false", "--sandbox"}
 		}
 		c, err := agent.Open(ctx, e.auxCtx, e.acpPaths(agent), cfg.CWD, acp.ClientOptions{
@@ -670,7 +683,8 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	} else {
 		err = r.client.ConfigureSelection(ctx, &r.selection, resolved.model, cfg.ReasoningEffort)
 	}
-	if err != nil {
+	// Leave the temporary standard ACP session open for closeExecutor to delete.
+	if err != nil && (!executor || agy) {
 		e.revokeLocalHost(r.hostSecret)
 		r.client.Close()
 		r.client = nil
@@ -1015,7 +1029,14 @@ func (e *Engine) localQuestionAnswer(ctx context.Context, id, turnID string) ([]
 func (r *localAgentRuntime) closeExecutor(e *Engine) {
 	if r.state != nil {
 		e.revokeLocalHost(r.hostSecret)
-		e.closeTemporaryAgySession(r.client, r.state.AgentSessionID, false)
+		if r.state.Provider == acp.Provider {
+			e.closeTemporaryAgySession(r.client, r.state.AgentSessionID, false)
+		} else if r.client != nil {
+			defer r.client.Close()
+			if err := closeTemporaryACPSession(r.client, r.state.AgentSessionID); err != nil {
+				slog.Warn("close temporary ACP executor session", "provider", r.state.Provider, "err", err)
+			}
+		}
 	}
 }
 
@@ -1148,13 +1169,14 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	}
 	e.startLocalHost(r.hostSecret, hostTurn)
 	promptSent := false
+	reviewReturned := false
 	promptReady := make(chan struct{})
 	result, err := r.client.Prompt(promptCtx, r.state.AgentSessionID, prompt, acp.Handlers{
 		Ready: func() {
 			promptSent = true
 			active.mu.Lock()
 			defer active.mu.Unlock()
-			if promptCtx.Err() == nil && agy {
+			if promptCtx.Err() == nil && (agy || parts.execution != nil) {
 				active.acceptingSteers = true
 				if parts.execution != nil {
 					active.checkLocalSteer = nil
@@ -1270,12 +1292,17 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 					outputErr = completeACPTool(call, toolResult)
 					if outputErr != nil {
 						stop()
+					} else if agent.Provider == acp.QoderCNProvider && parts.execution != nil &&
+						parts.execution.Status != "" && promptCtx.Err() == nil && isQoderSubmitReview(call.Args) {
+						// Wait for Qoder to consume the MCP reply before ending this
+						// prompt. Keep the session available for a revised plan.
+						reviewReturned = true
+						stop()
 					}
 				}
-
 			}
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
-			if !agy {
+			if !agy && parts.execution == nil {
 				return e.requestAgentPermission(permissionCtx, id, turnID, agent.Name, "acp:"+p.ToolCall.ToolCallID, p, nil)
 			}
 			return e.requestLocalPermission(permissionCtx, id, turnID, r.hostSecret, p)
@@ -1306,6 +1333,16 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	}
 
 	outputMu.Lock()
+	// Only a confirmed internal stop ends execution normally. The receipt
+	// still determines completed, blocked or failed; the parent owns cancellation.
+	if reviewReturned && ctx.Err() == nil && errors.Is(err, context.Canceled) &&
+		(result.StopReason == "cancelled" || result.StopReason == "end_turn") {
+		err = nil
+		result.StopReason = "end_turn"
+	}
+	// Steering cancels just the in-flight prompt. The executor has already
+	// received this input, so a revised plan must not replay it.
+	steered := parts.execution != nil && promptSent && errors.Is(err, context.Canceled) && flow.stopReason() == executionSteered
 	cleanEnd := err == nil && outputErr == nil && ctx.Err() == nil && result.StopReason == "end_turn"
 	if cleanEnd {
 		r.state.PendingQuestionID = ""
@@ -1318,7 +1355,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			}
 			toolResult := tool.Result{Content: agent.Name + " ended before this tool returned"}
 			switch {
-			case ctx.Err() != nil || result.StopReason == "cancelled":
+			case ctx.Err() != nil || steered || result.StopReason == "cancelled":
 				toolResult.Content = "cancelled"
 				toolResult.SummaryKind = tool.SummaryCancelled
 			case cleanEnd && call.Name == agyAskQuestion:
@@ -1361,7 +1398,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	if outputErr != nil {
 		return failed(fmt.Errorf("save ACP output: %w", outputErr))
 	}
-	if ctx.Err() != nil || result.StopReason == "cancelled" {
+	if ctx.Err() != nil || steered || result.StopReason == "cancelled" {
 		return store.TurnCancelled, "", resolved.mode
 	}
 	if err != nil {
@@ -1378,6 +1415,16 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		return failed(readErr)
 	}
 	return store.TurnCompleted, "", e.LocalHostMode(hostTurn, session.ActiveMode)
+}
+
+func isQoderSubmitReview(raw json.RawMessage) bool {
+	var in struct {
+		ToolName  string `json:"toolName"`
+		Arguments struct {
+			Tool string `json:"tool"`
+		} `json:"arguments"`
+	}
+	return json.Unmarshal(raw, &in) == nil && in.ToolName == qoderHostPrefix+agenthost.RunTool && in.Arguments.Tool == submitReviewTool
 }
 
 func acpToolRawInput(raw json.RawMessage) (json.RawMessage, bool) {
