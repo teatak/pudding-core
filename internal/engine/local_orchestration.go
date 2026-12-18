@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/teatak/pudding-core/internal/acp"
-	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
@@ -31,35 +30,27 @@ type hostedTurn struct {
 
 type agentAdapter struct {
 	acpAgent        *acp.Agent
-	desktopOnly     bool
 	brand, protocol string
 	conversation    func(*Engine, string) hostedRuntime
 	executor        func() hostedRuntime
-	checkRole       func(string) error
 	account         func(*Engine, bool) (string, error)
 }
 
-// Register each transport once. Neither the driver nor either role needs to
-// know which transport handles the other side of the handoff.
-var agentAdapters = map[string]agentAdapter{
-	acp.Provider: {
-		acpAgent: &acp.Antigravity,
-		brand:    "Antigravity", protocol: "acp",
-		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, acp.Provider) },
+// Codex owns a separate transport and account lifecycle. Every ACP profile
+// uses the same conversation runtime and temporary executor.
+var codexAdapter = agentAdapter{
+	brand: "Codex", protocol: "codex-app-server",
+	conversation: func(e *Engine, id string) hostedRuntime { return e.codexRuntime(id) },
+	executor:     func() hostedRuntime { return &codexSessionRuntime{} },
+	account:      (*Engine).codexAccountID,
+}
+
+func acpAdapter(agent *acp.Agent) agentAdapter {
+	return agentAdapter{
+		acpAgent: agent, brand: agent.Name, protocol: "acp",
+		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, agent.Provider) },
 		executor:     func() hostedRuntime { return &localAgentRuntime{} },
-		checkRole: func(model string) error {
-			if !acp.SupportsReadOnlyProjects() || !regularAgyModel(model, "") {
-				return fmt.Errorf("%w: Antigravity requires a standard model and a read-only project sandbox", ErrProviderConfig)
-			}
-			return nil
-		},
-	},
-	codexaccount.Provider: {
-		brand: "Codex", protocol: "codex-app-server",
-		conversation: func(e *Engine, id string) hostedRuntime { return e.codexRuntime(id) },
-		executor:     func() hostedRuntime { return &codexSessionRuntime{} },
-		account:      (*Engine).codexAccountID,
-	},
+	}
 }
 
 func standardACPHandoff(ctx context.Context) bool {
@@ -68,17 +59,6 @@ func standardACPHandoff(ctx context.Context) bool {
 	}
 	lead := parentTurnModel(ctx)
 	return currentOrchestration(ctx) != nil && lead != nil && standardACPProvider(lead.providerName)
-}
-
-func standardACPAdapter(agent *acp.Agent) agentAdapter {
-	adapter := agentAdapter{
-		acpAgent: agent, brand: agent.Name, protocol: "acp", desktopOnly: true,
-		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, agent.Provider) },
-	}
-	if acp.SupportsReadOnlyProjects() {
-		adapter.executor = func() hostedRuntime { return &localAgentRuntime{} }
-	}
-	return adapter
 }
 
 func currentOrchestration(ctx context.Context) *orchestration {
@@ -111,16 +91,19 @@ func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, mode
 	if e.localHostEndpoint == "" || s.ProjectID == "" {
 		return agentAdapter{}, fmt.Errorf("%w: local orchestration requires a supported agent and a project with Pudding tools", ErrProviderConfig)
 	}
-	if !interactiveAgentRequest(ctx) || adapter.desktopOnly && !IsDesktopRequest(ctx) {
+	if !interactiveAgentRequest(ctx) || !IsDesktopRequest(ctx) && !SupportsRemoteLocalAgent(name) {
 		return agentAdapter{}, ErrLocalAgentDesktop
 	}
-	if (executing || adapter.desktopOnly) && adapter.executor == nil {
+	if executing && adapter.executor == nil {
 		return agentAdapter{}, fmt.Errorf("%w: %s does not support the selected handoff role", ErrProviderConfig, adapter.brand)
 	}
-	if adapter.checkRole != nil {
-		err = adapter.checkRole(model)
+	if adapter.acpAgent != nil && !acp.SupportsReadOnlyProjects() {
+		return agentAdapter{}, fmt.Errorf("%w: %s requires a read-only project sandbox", ErrProviderConfig, adapter.brand)
 	}
-	return adapter, err
+	if name == acp.Provider && !regularAgyModel(model, "") {
+		return agentAdapter{}, fmt.Errorf("%w: Antigravity requires a standard model", ErrProviderConfig)
+	}
+	return adapter, nil
 }
 
 func (e *Engine) localExecutionSnapshot(ctx context.Context, s *store.Session) (*executionSnapshot, error) {

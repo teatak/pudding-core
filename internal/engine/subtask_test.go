@@ -258,6 +258,10 @@ func TestStandardACPSubsessionDispatch(t *testing.T) {
 		t.Fatalf("explicit custom ACP child turn: %+v %v", page, err)
 	}
 	parent.config.ConversationSource = remoteConversationSource
+	providers, err = eng.childModelChoices(ctx, "root", "*")
+	if err != nil || slices.Contains(providers, custom) {
+		t.Fatalf("unexpected remote child choices: %v %v", providers, err)
+	}
 	if err := eng.validateChildSelection(ctx, "root", args); !errors.Is(err, ErrLocalAgentDesktop) {
 		t.Fatalf("remote child selection: %v", err)
 	}
@@ -266,6 +270,7 @@ func TestStandardACPSubsessionDispatch(t *testing.T) {
 func TestAntigravitySubsessionDispatchAndManualSelection(t *testing.T) {
 	eng, st, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"finished"})))
 	eng.attachmentHome = t.TempDir()
+	configureTestAgy(t, st)
 	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
 	parent := &resolvedModel{providerName: acp.Provider, model: "flash", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop"}}}
 	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)

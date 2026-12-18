@@ -39,63 +39,33 @@ type Catalog struct {
 	EmbeddedContext bool           `json:"embeddedContext"`
 }
 
-// SessionCatalog reads the model selector and its expanded presets from one
-// session/new or session/load reply. It never changes the selected model.
-func SessionCatalog(session SessionResult, capabilities Capabilities) (Catalog, error) {
-	out := Catalog{
-		SessionRestore: strings.TrimPrefix(capabilities.restoreMethod(), "session/"),
-		Models:         []CatalogModel{}, Image: capabilities.Prompt.Image,
-		Audio: capabilities.Prompt.Audio, EmbeddedContext: capabilities.Prompt.EmbeddedContext,
+// Antigravity expands non-current models into named presets. A standalone
+// model (including an Orchestrator variant) can share the same ID prefix.
+func (s SessionResult) addAntigravityPresets(models []CatalogModel, current string) {
+	standalone := make(map[string]bool, len(models))
+	for _, m := range models {
+		standalone[m.ID] = true
 	}
-	var selector, thoughtLevel ConfigOption
-	for _, opt := range session.ConfigOptions {
-		if opt.Type == "select" {
-			switch opt.ID {
-			case "model":
-				selector = opt
-			case "thought_level":
-				thoughtLevel = opt
+	for i := range models {
+		m := &models[i]
+		if m.ID == current {
+			continue
+		}
+		for _, preset := range s.Models.AvailableModels {
+			if standalone[preset.ID] {
+				continue
+			}
+			effort, hasID := strings.CutPrefix(preset.ID, m.ID+"-")
+			label, hasName := strings.CutPrefix(preset.Name, m.DisplayName+" (")
+			label, closed := strings.CutSuffix(label, ")")
+			if hasID && hasName && closed && effort != "" && label != "" {
+				m.ReasoningOptions = append(m.ReasoningOptions, Choice{Value: effort, Name: label})
 			}
 		}
+		slices.SortStableFunc(m.ReasoningOptions, func(a, b Choice) int {
+			return effortRank(a.Value) - effortRank(b.Value)
+		})
 	}
-	if len(selector.Options) == 0 {
-		return out, errors.New("Antigravity returned no selectable models")
-	}
-	modelIDs := make(map[string]bool, len(selector.Options))
-	for _, m := range selector.Options {
-		if m.Value == "" {
-			return out, errors.New("ACP model option has an empty value")
-		}
-		modelIDs[m.Value] = true
-	}
-	for _, m := range selector.Options {
-		entry := CatalogModel{ID: m.Value, DisplayName: m.Name, ReasoningOptions: []Choice{}}
-		if m.Value == selector.CurrentValue {
-			entry.ReasoningOptions = append(entry.ReasoningOptions, thoughtLevel.Options...)
-			entry.DefaultReasoning = thoughtLevel.CurrentValue
-		} else {
-			for _, preset := range session.Models.AvailableModels {
-				// An exact selector ID identifies a standalone model. In particular
-				// Orchestrator (Neon) and (Argon) are siblings of (Carbon).
-				if modelIDs[preset.ID] {
-					continue
-				}
-				effort, hasID := strings.CutPrefix(preset.ID, m.Value+"-")
-				label, hasName := strings.CutPrefix(preset.Name, m.Name+" (")
-				label, closed := strings.CutSuffix(label, ")")
-				if hasID && hasName && closed && effort != "" && label != "" {
-					entry.ReasoningOptions = append(entry.ReasoningOptions, Choice{Value: effort, Name: label})
-				}
-			}
-			// The expanded presets are listed in catalog order rather than by intensity.
-			slices.SortStableFunc(entry.ReasoningOptions, func(a, b Choice) int {
-				return effortRank(a.Value) - effortRank(b.Value)
-			})
-		}
-		out.Models = append(out.Models, entry)
-	}
-	out.Status = "ready"
-	return out, nil
 }
 
 func effortRank(value string) int {
@@ -139,31 +109,50 @@ func (o *ConfigOption) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (s SessionResult) selector(category string) ConfigOption {
+func (s SessionResult) selector(provider, category string) ConfigOption {
 	for _, opt := range s.ConfigOptions {
-		if opt.Type == "select" && (opt.Category == category || opt.Category == "" && opt.ID == category) {
+		if opt.Type != "select" {
+			continue
+		}
+		if provider == Provider || opt.Category == "" {
+			if opt.ID == category {
+				return opt
+			}
+		} else if opt.Category == category {
 			return opt
 		}
 	}
 	return ConfigOption{}
 }
 
+// HasChoice checks the same selector used for configuration.
+func (s SessionResult) HasChoice(provider, category, value string) bool {
+	return s.selector(provider, category).hasValue(value)
+}
+
+func (o ConfigOption) hasValue(value string) bool {
+	return slices.ContainsFunc(o.Options, func(choice Choice) bool { return choice.Value == value })
+}
+
 // CurrentReasoningEffort reads the selected model's session-wide setting.
-func (s SessionResult) CurrentReasoningEffort() string {
-	return s.selector("thought_level").CurrentValue
+func (s SessionResult) CurrentReasoningEffort(provider string) string {
+	return s.selector(provider, "thought_level").CurrentValue
 }
 
 const DefaultModel = "default"
 
-// Standard ACP peers can expose a model selector, the older models list,
-// or just their CLI default. Never infer agent-specific presets from IDs.
+// Catalog reads one session response without changing the user's model.
 func (s SessionResult) Catalog(caps Capabilities, provider string) (Catalog, error) {
 	out := Catalog{Status: "ready", Image: caps.Prompt.Image, Audio: caps.Prompt.Audio, EmbeddedContext: caps.Prompt.EmbeddedContext}
 	out.SessionRestore = strings.TrimPrefix(caps.restoreMethod(), "session/")
-	if out.SessionRestore == "" {
+	if out.SessionRestore == "" && provider != Provider {
 		out.SessionRestore = "history"
 	}
-	models, level := s.selector("model"), s.selector("thought_level")
+	models, level := s.selector(provider, "model"), s.selector(provider, "thought_level")
+	if provider == Provider && len(models.Options) == 0 {
+		// AGY's legacy list contains expanded presets, not standalone models.
+		return Catalog{}, errors.New("Antigravity returned no selectable models")
+	}
 	if len(models.Options) == 0 {
 		models.CurrentValue = s.Models.CurrentModelID
 		for _, m := range s.Models.AvailableModels {
@@ -182,12 +171,17 @@ func (s SessionResult) Catalog(caps Capabilities, provider string) (Catalog, err
 		if provider == QoderProvider || provider == QoderCNProvider {
 			item.CostMultiplier = qoderMultiplier(m.Description)
 		}
-		if m.Value == models.CurrentValue || len(models.Options) == 1 && models.CurrentValue == "" {
+		if m.Value == models.CurrentValue || provider != Provider && len(models.Options) == 1 && models.CurrentValue == "" {
 			out.CurrentModelID = models.CurrentValue
 			item.DefaultReasoning = level.CurrentValue
 			item.ReasoningOptions = append(item.ReasoningOptions, level.Options...)
 		}
 		out.Models = append(out.Models, item)
+	}
+	if provider == Provider {
+		s.addAntigravityPresets(out.Models, models.CurrentValue)
+		// The complete AGY catalog needs no per-model probes.
+		out.CurrentModelID = ""
 	}
 	return out, nil
 }
@@ -207,16 +201,19 @@ func qoderMultiplier(description string) *float64 {
 	return &value
 }
 
-// ConfigureSelection changes only advertised choices. Mode and permission
-// settings are owned by the agent and are never guessed.
-func (c *Client) ConfigureSelection(ctx context.Context, s *SessionResult, model, effort string) error {
-	for _, target := range [][2]string{{"model", model}, {"thought_level", effort}} {
+// ConfigureSelection applies options in order. Selecting a model can replace
+// the available levels. Only AGY uses Pudding's default/auto mode mapping.
+func (c *Client) ConfigureSelection(ctx context.Context, s *SessionResult, model, effort, mode string) error {
+	for _, target := range [][2]string{{"model", model}, {"thought_level", effort}, {"mode", mode}} {
 		category, value := target[0], target[1]
 		if value == "" {
 			continue
 		}
-		selector := s.selector(category)
-		if category == "model" && len(selector.Options) == 0 {
+		selector := s.selector(c.Agent.Provider, category)
+		if c.Agent.Provider == Provider {
+			// Reassert AGY's fixed IDs, even on a resumed or shared session.
+			selector.ID = category
+		} else if category == "model" && len(selector.Options) == 0 {
 			if len(s.Models.AvailableModels) == 0 && value == DefaultModel {
 				continue
 			}
@@ -237,18 +234,19 @@ func (c *Client) ConfigureSelection(ctx context.Context, s *SessionResult, model
 				s.Models.CurrentModelID = value
 			}
 			continue
-		}
-		if selector.ID == "" || !slices.ContainsFunc(selector.Options, func(choice Choice) bool { return choice.Value == value }) {
-			return fmt.Errorf("ACP %s=%q is unavailable", category, value)
-		}
-		if selector.CurrentValue == value {
-			continue
+		} else {
+			if selector.ID == "" || !selector.hasValue(value) {
+				return fmt.Errorf("ACP %s=%q is unavailable", category, value)
+			}
+			if selector.CurrentValue == value {
+				continue
+			}
 		}
 		var result SessionResult
 		if err := c.Call(ctx, "session/set_config_option", map[string]string{"sessionId": s.SessionID, "configId": selector.ID, "value": value}, &result); err != nil {
 			return err
 		}
-		if result.selector(category).CurrentValue != value {
+		if result.selector(c.Agent.Provider, category).CurrentValue != value {
 			return fmt.Errorf("ACP did not confirm %s=%s", category, value)
 		}
 		s.ConfigOptions = result.ConfigOptions

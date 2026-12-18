@@ -60,13 +60,10 @@ func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt str
 	if err := os.Mkdir(cwd, 0700); err != nil {
 		return "", err
 	}
-	switch providerID {
-	case acp.Provider:
-		return e.agyIsolatedText(ctx, cwd, model, prompt, review)
-	case codexaccount.Provider:
+	if providerID == codexaccount.Provider {
 		return e.codexIsolatedText(ctx, cwd, filepath.Join(root, "codex"), model, prompt, review)
 	}
-	if !standardACPProvider(providerID) {
+	if !isACPProvider(providerID) {
 		return "", ErrNoModel
 	}
 	adapter, err := e.agentAdapter(providerID)
@@ -85,51 +82,10 @@ func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt str
 	err = e.withTemporaryACPSession(ctx, *agent, paths, cwd, model, acp.ClientOptions{TextOnly: true}, func(c *acp.Client, session acp.SessionResult) error {
 		var err error
 		message, err = promptIsolatedACP(ctx, c, session.SessionID, prompt, review)
-		return err
-	})
-	return message, err
-}
-
-func hasAgyChoice(options []acp.ConfigOption, id, value string) bool {
-	for _, opt := range options {
-		if opt.ID == id {
-			return slices.ContainsFunc(opt.Options, func(choice acp.Choice) bool { return choice.Value == value })
-		}
-	}
-	return false
-}
-
-func (e *Engine) agyIsolatedText(ctx context.Context, cwd, model, prompt string, review *localReviewRequest) (string, error) {
-	launch, err := e.agyLaunch()
-	if err != nil {
-		return "", err
-	}
-	if len(launch.paths) == 0 {
-		return "", ErrNoModel
-	}
-	var message string
-	err = e.withTemporaryAgySession(ctx, launch, cwd, &e.agyText, func(c *acp.Client, session acp.SessionResult) error {
-		if !hasAgyChoice(session.ConfigOptions, "model", model) {
-			return ErrNoModel
-		}
-		// The available thinking levels depend on the selected model.
-		options, err := c.Configure(ctx, session.SessionID, model, "", "")
-		if err != nil {
-			return err
-		}
-		if hasAgyChoice(options, "thought_level", isolatedTextReasoningEffort) {
-			if _, err := c.Configure(ctx, session.SessionID, "", isolatedTextReasoningEffort, ""); err != nil {
-				return err
-			}
-		}
-		message, err = promptIsolatedACP(ctx, c, session.SessionID, prompt, review)
-		if err != nil {
-			return err
-		}
-		if isAntigravityWarningText(message) {
+		if err == nil && providerID == acp.Provider && isAntigravityWarningText(message) {
 			return errors.New(strings.TrimSpace(message))
 		}
-		return nil
+		return err
 	})
 	return message, err
 }

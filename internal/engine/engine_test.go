@@ -6805,13 +6805,35 @@ func TestAudioInputSupportedUsesCachedACPCapabilityForNewSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	configureTestAgy(t, ms)
-	eng.setCachedACPCapabilities(true, true)
+	eng.setCachedACPCapabilities(acp.Antigravity, true, true)
+	custom := saveTestACP(t, ms, filepath.Join(t.TempDir(), "custom"))
+	if err := ms.CreateSession(ctx, &store.Session{ID: "sess_custom", Provider: custom, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := eng.agentAdapter(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.setCachedACPCapabilities(*adapter.acpAgent, true, false)
 	supported, err := eng.AudioInputSupported(ctx, "sess_agy_new")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !supported {
 		t.Fatal("new agy session should use cached ACP audio capability before first turn")
+	}
+	if ok, err := eng.AudioInputSupported(ctx, "sess_custom"); err != nil || ok {
+		t.Fatalf("custom agent inherited AGY audio: %v, %v", ok, err)
+	}
+	eng.setCachedACPCapabilities(*adapter.acpAgent, true, true)
+	if ok, err := eng.AudioInputSupported(ctx, "sess_custom"); err != nil || !ok {
+		t.Fatalf("custom agent lost its own audio capability: %v, %v", ok, err)
+	}
+	if err := ms.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: "sess_custom", Provider: custom, AgentSessionID: "native", Audio: false}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := eng.AudioInputSupported(ctx, "sess_custom"); err != nil || ok {
+		t.Fatalf("catalog overrode the restored session: %v, %v", ok, err)
 	}
 }
 

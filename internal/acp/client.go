@@ -712,27 +712,7 @@ func (c *Client) Session(ctx context.Context, cwd, id string, servers ...MCPServ
 	}
 	return out, err
 }
-func (c *Client) Configure(ctx context.Context, id, model, effort, mode string) ([]ConfigOption, error) {
-	var out SessionResult
-	for _, choice := range [][2]string{{"model", model}, {"thought_level", effort}, {"mode", mode}} {
-		if choice[1] == "" {
-			continue
-		}
-		if err := c.Call(ctx, "session/set_config_option", map[string]string{"sessionId": id, "configId": choice[0], "value": choice[1]}, &out); err != nil {
-			return nil, err
-		}
-		matched := false
-		for _, option := range out.ConfigOptions {
-			if option.ID == choice[0] && option.CurrentValue == choice[1] {
-				matched = true
-			}
-		}
-		if !matched {
-			return nil, fmt.Errorf("ACP did not confirm %s=%s", choice[0], choice[1])
-		}
-	}
-	return out.ConfigOptions, nil
-}
+
 func (c *Client) CloseSession(ctx context.Context, id string) error {
 	if c.Init.Capabilities.Session.Close == nil {
 		return nil

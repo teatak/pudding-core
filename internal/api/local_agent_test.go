@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -342,6 +343,18 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
 	agy := config.AgentProfile{DisplayName: "Antigravity", Command: "agy", Args: []string{"acp"}, Enabled: true}
 	requestFrom(t, "desktop", "POST", "/desktop/agents", agy, 200, nil)
+	t.Run("Antigravity discovery preserves the legacy catalog", func(t *testing.T) {
+		var legacy, catalog, probe acp.Catalog
+		requestFrom(t, "desktop", "GET", "/desktop/local-agent-catalog", nil, 200, &legacy)
+		// Even a requested model must not trigger a model switch or another probe.
+		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent%3Aantigravity&model=pro", nil, 200, &catalog)
+		requestFrom(t, "desktop", "POST", "/desktop/agent-test", agy, 200, &probe)
+		if catalog.Status != "ready" || catalog.CurrentModelID != "" || len(catalog.Models) != 2 ||
+			catalog.Models[0].DefaultReasoning != "high" || len(catalog.Models[1].ReasoningOptions) != 3 ||
+			!reflect.DeepEqual(catalog, legacy) || !reflect.DeepEqual(catalog, probe) {
+			t.Fatalf("legacy: %+v, ACP: %+v, connection test: %+v", legacy, catalog, probe)
+		}
+	})
 	t.Run("Qoder catalog and desktop conversation boundary", func(t *testing.T) {
 		var saved config.AgentProfile
 		qoder := config.AgentProfile{DisplayName: "Qoder", Command: "qodercli", Args: []string{"--acp"}, Enabled: true}

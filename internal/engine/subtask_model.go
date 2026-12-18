@@ -12,6 +12,7 @@ import (
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
+	"github.com/teatak/pudding-core/internal/tool"
 )
 
 type childDispatch struct {
@@ -49,8 +50,13 @@ func (e *Engine) childLocalContext(ctx context.Context, parentID, providerName s
 	if parent == nil {
 		return nil, ErrLocalAgentDesktop
 	}
-	local := WithRequestSource(ctx, childOrigin(parent.config))
-	if err := e.checkLocalAgentConversation(local, parentID, providerName); err != nil {
+	source := childOrigin(parent.config)
+	// The provider list is filtered per profile below.
+	if !isAgentSource(source) || providerName != "" && !agentSourceAllowed(source, providerName) {
+		return nil, ErrLocalAgentDesktop
+	}
+	local := WithRequestSource(ctx, source)
+	if err := e.checkLocalAgentOwner(local, parentID); err != nil {
 		return nil, err
 	}
 	return local, nil
@@ -68,23 +74,24 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 				ids = append(ids, p.ProfileID())
 			}
 		}
-		if local, err := e.childLocalContext(ctx, parentID, acp.Provider); err == nil {
-			launch, pathErr := e.agyLaunch()
-			if pathErr != nil && !errors.Is(pathErr, ErrLocalAgent) {
-				return nil, pathErr
-			}
-			if len(launch.paths) > 0 {
-				ids = append(ids, acp.Provider)
-			}
+		if local, err := e.childLocalContext(ctx, parentID, ""); err == nil {
 			agents, err := e.config.ListAgents()
 			if err != nil {
 				return nil, err
 			}
 			source, _ := local.Value(requestSourceKey{}).(string)
 			for _, agent := range agents {
-				if agent.Enabled && standardACPProvider(agent.ID) && agentSourceAllowed(source, agent.ID) {
-					ids = append(ids, agent.ID)
+				if !agent.Enabled || !isACPProvider(agent.ID) || !agentSourceAllowed(source, agent.ID) {
+					continue
 				}
+				if agent.ID == acp.Provider {
+					// Preserve AGY's local installation check without reloading profiles.
+					agy := agent.Agent().WithSearchPath(tool.AgentSearchPath())
+					if len(e.acpPaths(&agy)) == 0 {
+						continue
+					}
+				}
+				ids = append(ids, agent.ID)
 			}
 			if interactiveAgentRequest(local) && e.codexAccounts != nil {
 				state, err := e.codexAccounts.Status()

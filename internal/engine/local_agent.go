@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -63,15 +62,25 @@ func isTaskAgentSource(source string) bool {
 	return source == scheduledTaskSource || source == assistantResultSource
 }
 
+// A parent turn can offer local work before the target agent is selected.
+// Each selected profile still has to pass agentSourceAllowed.
+func isAgentSource(source string) bool {
+	return isInteractiveAgentSource(source) || isTaskAgentSource(source)
+}
+
+func isACPProvider(id string) bool {
+	return acp.IsProvider(id) && id != codexaccount.Provider
+}
+
 func standardACPProvider(id string) bool {
-	return acp.IsProvider(id) && id != acp.Provider && id != codexaccount.Provider
+	return isACPProvider(id) && id != acp.Provider
 }
 
 func agentSourceAllowed(source, providerName string) bool {
-	if standardACPProvider(providerName) {
-		return source == "desktop" || isTaskAgentSource(source)
+	if source == remoteConversationSource && providerName != "" {
+		return SupportsRemoteLocalAgent(providerName)
 	}
-	return isInteractiveAgentSource(source) || providerName == acp.Provider && isTaskAgentSource(source)
+	return isInteractiveAgentSource(source) || isACPProvider(providerName) && isTaskAgentSource(source)
 }
 
 func interactiveAgentRequest(ctx context.Context) bool {
@@ -79,13 +88,9 @@ func interactiveAgentRequest(ctx context.Context) bool {
 	return isInteractiveAgentSource(source)
 }
 
-func IsSupportedLocalAgent(provider string) bool {
-	_, supported := agentAdapters[provider]
-	return supported
-}
-
+// Remote access is separate from ACP transport support.
 func SupportsRemoteLocalAgent(provider string) bool {
-	return IsSupportedLocalAgent(provider) && agentSourceAllowed(remoteConversationSource, provider)
+	return provider == acp.Provider || provider == codexaccount.Provider
 }
 
 var ErrLocalAgent = errors.New("local agent unavailable")
@@ -95,14 +100,18 @@ func (e *Engine) LocalAgentCatalog(ctx context.Context) (acp.Catalog, error) {
 	if !interactiveAgentRequest(ctx) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
-	return e.antigravityCatalog(ctx)
+	catalog, err := e.agentCatalog(ctx, acp.Provider, "")
+	if errors.Is(err, ErrLocalAgent) {
+		return acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}, nil
+	}
+	return catalog, err
 }
 
 // Only Codex has a separate account service. All ACP launches require an
 // enabled local profile, including queued turns and secondary uses of AGY.
 func (e *Engine) agentAdapter(id string) (agentAdapter, error) {
 	if id == codexaccount.Provider {
-		return agentAdapters[id], nil
+		return codexAdapter, nil
 	}
 	profiles, err := e.config.ListAgents()
 	if err != nil {
@@ -116,16 +125,10 @@ func (e *Engine) agentAdapter(id string) (agentAdapter, error) {
 			return agentAdapter{}, fmt.Errorf("%w: disabled agent", ErrLocalAgent)
 		}
 		agent := p.Agent().WithSearchPath(tool.AgentSearchPath())
-		if id == acp.Provider {
-			adapter := agentAdapters[id]
-			adapter.acpAgent = &agent
-			adapter.brand = agent.Name
-			return adapter, nil
-		}
-		return standardACPAdapter(&agent), nil
+		return acpAdapter(&agent), nil
 	}
 	if id == acp.Provider && e.localAgentPaths != nil {
-		return agentAdapters[id], nil
+		return acpAdapter(&acp.Antigravity), nil
 	}
 	return agentAdapter{}, fmt.Errorf("%w: agent is not configured", ErrLocalAgent)
 }
@@ -168,10 +171,12 @@ func (e *Engine) agentCatalog(ctx context.Context, providerID, modelID string) (
 	if adapter.acpAgent == nil {
 		return acp.Catalog{}, ErrLocalAgent
 	}
-	if providerID == acp.Provider {
-		return e.antigravityCatalog(ctx)
+	agent := *adapter.acpAgent
+	catalog, err := e.probeAgent(ctx, agent, modelID)
+	if err == nil && catalog.Status == "ready" {
+		e.setCachedACPCapabilities(agent, catalog.Image, catalog.Audio)
 	}
-	return e.probeAgent(ctx, *adapter.acpAgent, modelID)
+	return catalog, err
 }
 
 func (e *Engine) TestAgent(ctx context.Context, profile config.AgentProfile) (acp.Catalog, error) {
@@ -193,14 +198,11 @@ func (e *Engine) TestAgent(ctx context.Context, profile config.AgentProfile) (ac
 		slog.Warn("agent: could not refresh shell PATH, using existing search path", "err", err)
 	}
 	agent := profile.Agent().WithSearchPath(tool.AgentSearchPath())
-	if agent.Provider == acp.Provider {
-		return e.discoverAgy(ctx, agyLaunch{agent, agent.Candidates()})
-	}
 	return e.probeAgent(ctx, agent, "")
 }
 
 func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent, modelID string) (acp.Catalog, error) {
-	paths := agent.Candidates()
+	paths := e.acpPaths(&agent)
 	if len(paths) == 0 {
 		return acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}, nil
 	}
@@ -211,20 +213,29 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent, modelID string
 	defer os.RemoveAll(cwd)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	// AGY already supplies all levels. Discovery must never switch its model.
+	if agent.Provider == acp.Provider {
+		modelID = ""
+	}
 	var catalog acp.Catalog
 	err = e.withTemporaryACPSession(ctx, agent, paths, cwd, modelID, acp.ClientOptions{}, func(c *acp.Client, session acp.SessionResult) error {
 		var err error
 		catalog, err = session.Catalog(c.Init.Capabilities, agent.Provider)
-		return err
+		if err != nil {
+			return err
+		}
+		if e.localHostEndpoint != "" && acp.SupportsReadOnlyProjects() {
+			canHost := agent.Provider != acp.Provider || session.HasChoice(agent.Provider, "mode", "default")
+			for i := range catalog.Models {
+				model := &catalog.Models[i]
+				canHandoff := canHost && (agent.Provider != acp.Provider || regularAgyModel(model.ID, model.DisplayName))
+				model.CanPlan, model.CanExecute = canHandoff, canHandoff
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return acp.Catalog{}, err
-	}
-	if e.localHostEndpoint != "" && acp.SupportsReadOnlyProjects() {
-		for i := range catalog.Models {
-			catalog.Models[i].CanPlan = true
-			catalog.Models[i].CanExecute = true
-		}
 	}
 	return catalog, nil
 }
@@ -237,6 +248,37 @@ func (e *Engine) withTemporaryACPSession(ctx context.Context, agent acp.Agent, p
 	if qoder && modelID != "" {
 		agent.Args = append(slices.Clone(agent.Args), "--model="+modelID)
 	}
+	run := func(c *acp.Client, session acp.SessionResult) error {
+		if options.TextOnly {
+			catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(catalog.Models, func(m acp.CatalogModel) bool { return m.ID == modelID }) ||
+				qoder && catalog.CurrentModelID != modelID {
+				return ErrNoModel
+			}
+		}
+		if !qoder && modelID != "" {
+			if err := c.ConfigureSelection(ctx, &session, modelID, "", ""); err != nil {
+				return err
+			}
+		}
+		if options.TextOnly && agent.Provider == acp.Provider && session.HasChoice(agent.Provider, "thought_level", isolatedTextReasoningEffort) {
+			if err := c.ConfigureSelection(ctx, &session, "", isolatedTextReasoningEffort, ""); err != nil {
+				return err
+			}
+		}
+		return use(c, session)
+	}
+	// AGY needs durable cleanup and reuses a sandboxed text process.
+	if agent.Provider == acp.Provider {
+		var pool *agyTextPool
+		if options.TextOnly {
+			pool = &e.agyText
+		}
+		return e.withTemporaryAgySession(ctx, agyLaunch{agent, paths}, cwd, pool, run)
+	}
 	c, err := agent.Open(ctx, e.auxCtx, paths, cwd, options)
 	if err != nil {
 		return err
@@ -247,22 +289,7 @@ func (e *Engine) withTemporaryACPSession(ctx context.Context, agent acp.Agent, p
 		return err
 	}
 	defer func() { err = errors.Join(err, closeTemporaryACPSession(c, session.SessionID)) }()
-	if options.TextOnly {
-		catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)
-		if err != nil {
-			return err
-		}
-		if !slices.ContainsFunc(catalog.Models, func(m acp.CatalogModel) bool { return m.ID == modelID }) ||
-			qoder && catalog.CurrentModelID != modelID {
-			return ErrNoModel
-		}
-	}
-	if !qoder && modelID != "" {
-		if err := c.ConfigureSelection(ctx, &session, modelID, ""); err != nil {
-			return err
-		}
-	}
-	return use(c, session)
+	return run(c, session)
 }
 
 // Only for disposable sessions created by Pudding.
@@ -278,72 +305,35 @@ func closeTemporaryACPSession(c *acp.Client, id string) error {
 	return nil
 }
 
-func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
-	launch, err := e.agyLaunch()
-	if errors.Is(err, ErrLocalAgent) {
-		return acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}, nil
-	}
-	if err != nil {
-		return acp.Catalog{}, err
-	}
-	return e.discoverAgy(ctx, launch)
+// Only a saved profile's discovery can supply capabilities before the first
+// turn. Existing native sessions use their own negotiated capabilities.
+type acpCapabilitySnapshot struct {
+	agent acp.Agent
+	caps  provider.ModelCapabilities
 }
 
-func (e *Engine) discoverAgy(ctx context.Context, launch agyLaunch) (acp.Catalog, error) {
-	root := filepath.Join(e.attachmentHome, "local-agents")
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return acp.Catalog{}, err
-	}
-	cwd, err := os.MkdirTemp(root, "catalog-")
-	if err != nil {
-		return acp.Catalog{}, err
-	}
-	defer os.RemoveAll(cwd)
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	out := acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}
-	if len(launch.paths) == 0 {
-		return out, nil
-	}
-	err = e.withTemporaryAgySession(ctx, launch, cwd, nil, func(c *acp.Client, session acp.SessionResult) error {
-		var readErr error
-		out, readErr = acp.SessionCatalog(session, c.Init.Capabilities)
-		if readErr == nil && e.localHostEndpoint != "" && acp.SupportsReadOnlyProjects() {
-			for _, opt := range session.ConfigOptions {
-				if opt.ID != "mode" {
-					continue
-				}
-				hasDefault := slices.ContainsFunc(opt.Options, func(c acp.Choice) bool { return c.Value == "default" })
-				for i, model := range out.Models {
-					if regularAgyModel(model.ID, model.DisplayName) {
-						out.Models[i].CanPlan = hasDefault
-						out.Models[i].CanExecute = hasDefault
-					}
-				}
-			}
-		}
-		return readErr
-	})
-	if err == nil && out.Status != "not_installed" {
-		e.setCachedACPCapabilities(out.Image, out.Audio)
-	}
-	return out, err
+func sameACPLaunch(a, b acp.Agent) bool {
+	return a.Provider == b.Provider && a.Name == b.Name &&
+		slices.Equal(a.Programs, b.Programs) && slices.Equal(a.Args, b.Args) && maps.Equal(a.Env, b.Env)
 }
 
-func (e *Engine) setCachedACPCapabilities(image, audio bool) {
-	e.localMu.Lock()
-	defer e.localMu.Unlock()
-	e.acpCapabilities = &provider.ModelCapabilities{Image: image, Audio: audio}
-}
-
-func (e *Engine) cachedACPCapabilities() *provider.ModelCapabilities {
+func (e *Engine) setCachedACPCapabilities(agent acp.Agent, image, audio bool) {
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	if e.acpCapabilities == nil {
+		e.acpCapabilities = make(map[string]acpCapabilitySnapshot)
+	}
+	e.acpCapabilities[agent.Provider] = acpCapabilitySnapshot{agent, provider.ModelCapabilities{Image: image, Audio: audio}}
+}
+
+func (e *Engine) cachedACPCapabilities(agent acp.Agent) *provider.ModelCapabilities {
+	e.localMu.Lock()
+	defer e.localMu.Unlock()
+	entry, ok := e.acpCapabilities[agent.Provider]
+	if !ok || !sameACPLaunch(entry.agent, agent) {
 		return nil
 	}
-	caps := *e.acpCapabilities
-	return &caps
+	return &entry.caps
 }
 
 type acpRuntimeKey struct{ session, provider string }
@@ -474,6 +464,10 @@ func (e *Engine) checkLocalAgentConversation(ctx context.Context, sessionID, pro
 	if !agentSourceAllowed(source, providerName) {
 		return ErrLocalAgentDesktop
 	}
+	return e.checkLocalAgentOwner(ctx, sessionID)
+}
+
+func (e *Engine) checkLocalAgentOwner(ctx context.Context, sessionID string) error {
 	parent, err := e.store.ParentSessionID(ctx, sessionID)
 	if err != nil {
 		return err
@@ -481,7 +475,7 @@ func (e *Engine) checkLocalAgentConversation(ctx context.Context, sessionID, pro
 	if parent != "" {
 		return ErrLocalAgentDesktop
 	}
-	if source == remoteConversationSource {
+	if ctx.Value(requestSourceKey{}) == remoteConversationSource {
 		assistant, err := e.store.IsAssistantConversation(ctx, sessionID)
 		if err != nil {
 			return err
@@ -642,8 +636,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		formElicitation = tool.HasDefinition(defs, tool.RequestUserInput)
 	}
-	if r.client != nil && (!r.client.Alive() || r.client.Agent.Name != agent.Name ||
-		!slices.Equal(r.client.Agent.Programs, agent.Programs) || !slices.Equal(r.client.Agent.Args, agent.Args) || r.fullAccess != fullAccess || !maps.Equal(r.client.Agent.Env, agent.Env) ||
+	if r.client != nil && (!r.client.Alive() || !sameACPLaunch(r.client.Agent, *agent) || r.fullAccess != fullAccess ||
 		!slices.Equal(r.readOnlyProjects, readOnlyProjects) || r.state.CWD != cfg.CWD ||
 		(r.state.PendingQuestionID == "" && r.client.FormElicitation != formElicitation)) {
 		e.revokeLocalHost(r.hostSecret)
@@ -737,11 +730,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			}
 		}
 	}
-	if agy {
-		err = configureAgy(ctx, r, resolved, flow, sess.ApprovalMode)
-	} else {
-		err = configureStandardACP(ctx, r, resolved, flow)
-	}
+	err = r.configureSelection(ctx, resolved, sess)
 	// Leave the temporary standard ACP session open for closeExecutor to delete.
 	if err != nil && (!executor || agy) {
 		e.revokeLocalHost(r.hostSecret)
@@ -751,62 +740,51 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	return err
 }
 
-func configureStandardACP(ctx context.Context, r *localAgentRuntime, resolved *resolvedModel, flow *orchestration) error {
+// A shared executor and planner use the same native session. Remember either
+// implicit level before changing it, then restore the right role on every turn.
+// Only a freshly prepared turn supplies a session with the user's approval mode.
+func (r *localAgentRuntime) configureSelection(ctx context.Context, resolved *resolvedModel, start *store.Session) error {
+	flow := currentOrchestration(ctx)
 	cfg := resolved.config.LocalAgent
-	model := resolved.model
-	if flow != nil && flow.shared && (cfg.ReasoningEffort == "" || flow.model.Config.LocalAgent.ReasoningEffort == "") {
-		// Snapshot the implicit level before either role changes the shared session.
-		if err := r.client.ConfigureSelection(ctx, &r.selection, model, ""); err != nil {
+	agent := r.client.Agent
+	model, effort, mode := resolved.model, cfg.ReasoningEffort, ""
+	shared := flow != nil && flow.shared
+	if start != nil && shared && (effort == "" || flow.model.Config.LocalAgent.ReasoningEffort == "") {
+		if err := r.client.ConfigureSelection(ctx, &r.selection, model, "", ""); err != nil {
 			return err
 		}
 		model = ""
-		current := r.selection.CurrentReasoningEffort()
+		current := r.selection.CurrentReasoningEffort(agent.Provider)
 		if current == "" {
-			return errors.New("ACP agent did not report a thinking level for the shared conversation")
+			return fmt.Errorf("%s did not report a thinking level for the shared conversation", agent.Name)
 		}
-		if cfg.ReasoningEffort == "" {
-			cfg.ReasoningEffort = current
+		if effort == "" {
+			cfg.ReasoningEffort, effort = current, current
 		} else {
 			flow.model.Config.LocalAgent.ReasoningEffort = current
 		}
 	}
-	return r.client.ConfigureSelection(ctx, &r.selection, model, cfg.ReasoningEffort)
-}
-
-func configureAgy(ctx context.Context, r *localAgentRuntime, resolved *resolvedModel, flow *orchestration, approvalMode store.ApprovalMode) error {
-	cfg := resolved.config.LocalAgent
-	hosted := flow != nil
-	var err error
-	mode := "default"
-	if !hosted && approvalMode == store.ApprovalAuto {
-		mode = "auto"
-	}
-	// A missing selection means the ACP session's current level. Capture it
-	// before the other role changes the session-global option.
-	model := resolved.model
-	var options []acp.ConfigOption
-	if hosted && flow.shared && (cfg.ReasoningEffort == "" || flow.model.Config.LocalAgent.ReasoningEffort == "") {
-		options, err = r.client.Configure(ctx, r.state.AgentSessionID, model, "", "")
-		model = "" // Already selected. Only effort and mode remain.
-		if err == nil {
-			i := slices.IndexFunc(options, func(opt acp.ConfigOption) bool { return opt.ID == "thought_level" })
-			if i < 0 || options[i].CurrentValue == "" {
-				err = errors.New("Antigravity did not report a thinking level for the shared conversation")
-			} else if cfg.ReasoningEffort == "" {
-				cfg.ReasoningEffort = options[i].CurrentValue
-			} else {
-				flow.model.Config.LocalAgent.ReasoningEffort = options[i].CurrentValue
+	if agent.Provider == acp.Provider {
+		mode = "default"
+		if start == nil {
+			// Re-selecting AGY's model resets the live planner's thinking level.
+			model = ""
+			if !shared {
+				effort = ""
 			}
+		} else if flow == nil && start.ApprovalMode == store.ApprovalAuto {
+			mode = "auto"
 		}
 	}
-	if err == nil {
-		options, err = r.client.Configure(ctx, r.state.AgentSessionID, model, cfg.ReasoningEffort, mode)
+	if err := r.client.ConfigureSelection(ctx, &r.selection, model, effort, mode); err != nil {
+		return err
 	}
-	if err == nil && hosted {
-		err = confirmAgyModel(options, resolved.model)
+	if flow != nil && agent.Provider == acp.Provider {
+		return confirmAgyModel(r.selection.ConfigOptions, resolved.model)
 	}
-	return err
+	return nil
 }
+
 func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state *store.LocalAgentState) ([]acp.Content, error) {
 	attSvc := attachment.NewService(e.attachmentHome)
 	voiceAudioInline := false
@@ -1141,19 +1119,7 @@ func (r *localAgentRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn,
 			cancel()
 			return failed(errors.New("ACP planner session is no longer available"))
 		}
-		if r.client.Agent.Provider == acp.Provider {
-			effort := ""
-			if flow.shared {
-				effort = resolved.config.LocalAgent.ReasoningEffort
-			}
-			var options []acp.ConfigOption
-			options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", effort, "default")
-			if err == nil {
-				err = confirmAgyModel(options, resolved.model)
-			}
-		} else {
-			err = r.client.ConfigureSelection(prepCtx, &r.selection, resolved.model, resolved.config.LocalAgent.ReasoningEffort)
-		}
+		err = r.configureSelection(prepCtx, resolved, nil)
 	} else {
 		err = e.prepareLocal(prepCtx, id, turnID, resolved, r)
 	}

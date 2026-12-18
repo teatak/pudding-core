@@ -98,7 +98,7 @@ type Engine struct {
 	localAgents         map[acpRuntimeKey]*localAgentRuntime
 	codexRuntimes       map[string]*codexSessionRuntime
 	localAgentPaths     []string
-	acpCapabilities     *provider.ModelCapabilities // guarded by localMu
+	acpCapabilities     map[string]acpCapabilitySnapshot // guarded by localMu
 	localQuota          localAgentQuotaCache
 	agyText             agyTextPool
 	agyCleanupWake      chan struct{}
@@ -469,8 +469,8 @@ func (e *Engine) AudioInputSupported(ctx context.Context, sessionID string) (boo
 	if resolved.config.Capabilities != nil {
 		return resolved.config.Capabilities.Audio, nil
 	}
-	if resolved.providerName == acp.Provider {
-		catalog, err := e.antigravityCatalog(ctx)
+	if isACPProvider(resolved.providerName) {
+		catalog, err := e.agentCatalog(ctx, resolved.providerName, "")
 		if err != nil {
 			return false, err
 		}
@@ -912,8 +912,8 @@ func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, c
 		if state != nil {
 			cfg.Capabilities = &provider.ModelCapabilities{Image: state.Image, Audio: state.Audio}
 			cfg.ContextWindow = state.ContextSize
-		} else if sess.Provider == acp.Provider {
-			cfg.Capabilities = e.cachedACPCapabilities()
+		} else if adapter.acpAgent != nil {
+			cfg.Capabilities = e.cachedACPCapabilities(*adapter.acpAgent)
 		}
 		resolved, err := resolvedModelFromParts(sess.Provider, adapter.brand, adapter.protocol, sess.Model, cfg)
 		if err != nil {

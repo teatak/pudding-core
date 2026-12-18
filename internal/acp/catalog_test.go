@@ -29,7 +29,7 @@ func TestSessionCatalogUsesAdvertisedPresets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	catalog, err := SessionCatalog(session, Capabilities{})
+	catalog, err := session.Catalog(Capabilities{}, Provider)
 	if err != nil || len(catalog.Models) != 6 {
 		t.Fatalf("catalog: %+v, %v", catalog, err)
 	}
@@ -45,6 +45,14 @@ func TestSessionCatalogUsesAdvertisedPresets(t *testing.T) {
 		if model.ID != id || model.DefaultReasoning != "" || model.ReasoningOptions == nil || len(model.ReasoningOptions) != 0 {
 			t.Errorf("standalone preset %s: %+v", id, model)
 		}
+	}
+	other, err := session.Catalog(Capabilities{}, "custom")
+	if err != nil || len(other.Models) != 6 || other.CurrentModelID != "gemini-4-neon" || len(other.Models[1].ReasoningOptions) != 0 {
+		t.Fatalf("AGY presets leaked into a standard catalog: %+v %v", other, err)
+	}
+	session.ConfigOptions = nil
+	if _, err := session.Catalog(Capabilities{}, Provider); err == nil {
+		t.Fatal("AGY expanded presets presented as selectable models")
 	}
 }
 
@@ -79,10 +87,10 @@ func TestStandardAgentCatalog(t *testing.T) {
 		t.Fatalf("default: %+v, %v", catalog, err)
 	}
 	var c Client
-	if err := c.ConfigureSelection(t.Context(), &result, DefaultModel, ""); err != nil {
+	if err := c.ConfigureSelection(t.Context(), &result, DefaultModel, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ConfigureSelection(t.Context(), &result, "removed", ""); err == nil {
+	if err := c.ConfigureSelection(t.Context(), &result, "removed", "", ""); err == nil {
 		t.Fatal("silently changed model")
 	}
 }
