@@ -423,6 +423,7 @@ type SessionUsageInfo struct {
 	ContextSource                   string    `json:"contextSource"`
 	ContextWindow                   int       `json:"contextWindow"`
 	ContextUsedTokens               *int      `json:"contextUsedTokens"`
+	ContextUsageRatio               *float64  `json:"contextUsageRatio,omitempty"`
 	ContextEstimatedTokens          int       `json:"contextEstimatedTokens"`
 	ContextRawEstimatedTokens       int       `json:"contextRawEstimatedTokens"`
 	InputCalibrationFactor          float64   `json:"inputCalibrationFactor"`

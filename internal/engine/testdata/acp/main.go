@@ -473,13 +473,21 @@ func main() {
 				title := "mcp_" + hostName + "_run_tool"
 				var rawInput any = map[string]string{"command": "echo fixture"}
 				switch {
-				case qoder && (strings.HasSuffix(text, "command-permission-test") || strings.HasSuffix(text, "edit-permission-test")):
+				case qoder && (strings.HasSuffix(text, "command-permission-test") || strings.HasSuffix(text, "edit-permission-test") || strings.HasSuffix(text, "read-permission-test")):
 					pendingCommand = true
 					name, kind, title = "", "execute", "echo fixture"
 					rawInput = map[string]string{"command": title, "description": "test command"}
 					if strings.HasSuffix(text, "edit-permission-test") {
 						kind, title = "edit", "Write test.txt"
 						rawInput = map[string]string{"file_path": "test.txt", "content": "hello"}
+					} else if strings.HasSuffix(text, "read-permission-test") {
+						kind, title = "read", "Read log"
+						rawInput = map[string]string{"path": logPath}
+						if strings.HasSuffix(text, "outside-read-permission-test") {
+							rawInput = map[string]string{"path": os.Args[0]}
+						} else if strings.HasSuffix(text, "unknown-read-permission-test") {
+							rawInput = map[string]string{"path": logPath, "extraPermission": "network"}
+						}
 					}
 					notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "fixture-call", "title": title, "kind": kind, "status": "pending", "rawInput": rawInput})
 				case strings.HasSuffix(text, "command-permission-test"):
@@ -500,6 +508,9 @@ func main() {
 				}
 				options := []any{map[string]string{"optionId": "allow-this", "name": "Allow this operation", "kind": "allow_once"}, map[string]string{"optionId": "deny-this", "name": "Deny this operation", "kind": "reject_once"}}
 				if qoder {
+					if strings.HasSuffix(text, "remember-read-permission-test") {
+						options = options[1:]
+					}
 					options = append([]any{map[string]string{"optionId": "always", "name": "Always allow", "kind": "allow_always"}}, options...)
 				}
 				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": map[string]any{"sessionId": sessionID, "toolCall": map[string]any{"toolCallId": "fixture-call", "title": title, "name": name, "kind": kind, "rawInput": rawInput}, "options": options}})

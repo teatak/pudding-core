@@ -62,6 +62,7 @@ type ProjectAccessGrant struct {
 
 type pendingApproval struct {
 	review          *event.ToolReview
+	approvalReason  string
 	diagnostic      approvalDiagnostic
 	agentOptions    []acp.PermissionOption
 	projectAccess   *projectAccessState
@@ -92,7 +93,7 @@ func (e *Engine) awaitApproval(ctx context.Context, p *pendingApproval) (approva
 				status = "approved"
 			}
 			e.recordApprovalDecision(p.req.SessionID, p.diagnostic, status, p.req.CreatedAt)
-			e.rememberToolApproval(p.req, &event.ToolApproval{Source: "user", Status: status, Review: p.review})
+			e.rememberToolApproval(p.req, &event.ToolApproval{Source: "user", Status: status, Reason: p.approvalReason, Review: p.review})
 			return decision, true
 		case <-steering:
 			if flow.stopReason() == "" {
@@ -102,7 +103,7 @@ func (e *Engine) awaitApproval(ctx context.Context, p *pendingApproval) (approva
 		}
 		e.abandonPendingApproval(p.req.ID, p)
 		e.recordApprovalDecision(p.req.SessionID, p.diagnostic, "cancelled", p.req.CreatedAt)
-		e.rememberToolApproval(p.req, &event.ToolApproval{Source: "user", Status: "cancelled", Review: p.review})
+		e.rememberToolApproval(p.req, &event.ToolApproval{Source: "user", Status: "cancelled", Reason: p.approvalReason, Review: p.review})
 		return approvalDecision{}, false
 	}
 }

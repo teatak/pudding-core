@@ -9,6 +9,44 @@ import (
 	"testing"
 )
 
+func TestQoderContextRatio(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	id := "717a0c91-4d78-406f-b5da-8bb05a5cff8d"
+	cwd := filepath.Join(home, "test.workspace", "sess_one")
+	dir := filepath.Join(home, ".qoder-cn", "projects", qoderProjectSeparator.ReplaceAllString(home, "-")+"-test-workspace-sess-one")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, id+".jsonl")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry := `{"type":"assistant","sessionId":"` + id + `","message":{"usage":{"context_usage_ratio":`
+	write(entry + "0}}}\n")
+	if got := QoderContextRatio(QoderCNProvider, cwd, id); got == nil || *got != 0 {
+		t.Fatalf("zero occupancy: %v", got)
+	}
+	write(entry + "0.1}}}\n" + entry + "0.122395}}}\n" +
+		entry + "0.75}},\"isSidechain\":true}\n" +
+		`{"type":"assistant","sessionId":"other","message":{"usage":{"context_usage_ratio":0.9}}}` + "\n" + entry)
+	if got := QoderContextRatio(QoderCNProvider, cwd, id); got == nil || *got != 0.122395 {
+		t.Fatalf("expected latest main session ratio, got %v", got)
+	}
+	if QoderContextRatio(QoderProvider, cwd, id) != nil || QoderContextRatio(Provider, cwd, id) != nil ||
+		QoderContextRatio(QoderCNProvider, cwd, "../"+id) != nil || QoderContextRatio(QoderCNProvider, cwd+"2", id) != nil {
+		t.Fatal("read another session or provider")
+	}
+	write(entry + "1.2}}}\n")
+	if QoderContextRatio(QoderCNProvider, cwd, id) != nil {
+		t.Fatal("invalid occupancy")
+	}
+}
+
 const quotaResponse = `{
   "status":"SUCCESS",
   "command":{"name":"usage","data":{"groups":[

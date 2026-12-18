@@ -87,9 +87,12 @@ func (e *Engine) rememberToolApproval(req ApprovalRequest, approval *event.ToolA
 }
 
 func (e *Engine) recordModelApproval(call tool.Call, diagnostic approvalDiagnostic, review *event.ToolReview) {
-	approval := &event.ToolApproval{Source: "model", Status: "approved", Review: review}
+	e.recordAutomaticDecision(call, diagnostic, "model_review", &event.ToolApproval{Source: "model", Status: "approved", Review: review})
+}
+
+func (e *Engine) recordAutomaticDecision(call tool.Call, diagnostic approvalDiagnostic, reason string, approval *event.ToolApproval) {
 	e.rememberToolApproval(ApprovalRequest{SessionID: call.SessionID, TurnID: call.TurnID, CallID: call.CallID}, approval)
-	e.recordAutoApproval(call.SessionID, diagnostic.source, diagnostic.kind, "model_review")
+	e.recordAutoApproval(call.SessionID, diagnostic.source, diagnostic.kind, reason)
 	e.hub.Publish(event.Event{
 		SessionID: call.SessionID, TurnID: call.TurnID, CallID: call.CallID, Name: call.Name,
 		Kind: event.TurnTool, Phase: "running", Approval: approval,

@@ -46,6 +46,14 @@ For `ask` and `deny`, the optional `approval.requested.payload.modelReview.reaso
 gives a brief explanation from the reviewer. The same text remains available as
 `approval.review.reason` on the tool event and saved result after the user decides.
 
+In ordinary generic ACP chats, `auto` allows verified reads of regular files
+inside authorized roots once. Such approvals carry `source: "rule"` and
+`reason: "safe_read"`. Generic ACP chats require an explicit reviewer on
+the session for AI approval. Without an enabled provider and model pair,
+commands and edits that need approval go to the user.
+Manual fallbacks expose a policy code in `payload.approvalReason` while pending
+and `approval.reason` on completion. Agent commands run outside Pudding's sandbox.
+
 Project Git adds independent `POST /sessions/:id/project/git/fetch`, `/pull` and
 `/push` operations. They reuse `projectGitRootRequest` and return `projectGitStatus`.
 Fetch refreshes Git's configured default remote (including the current branch's
@@ -81,6 +89,8 @@ Session usage separates `contextUsedTokens` from `contextEstimatedTokens`.
 For API models, used tokens are the latest matching provider/model request's
 reported input plus output, while estimated tokens describe the next request.
 For local agents, used tokens come from their context occupancy report.
+When only a fraction is available, `contextUsageRatio` is in [0, 1]. It can
+drive a progress indicator without inventing token counts or a window size.
 `contextUsedTokens: null` means no measurement is available; it is not zero.
 This is a reported snapshot, so edits and tools can change the next request
 estimate before another usage report arrives. Successful compaction invalidates

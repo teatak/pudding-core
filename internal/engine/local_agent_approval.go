@@ -11,6 +11,7 @@ import (
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/projectpath"
 	"github.com/teatak/pudding-core/internal/sessionworkspace"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -94,8 +95,8 @@ func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command
 	if err != nil {
 		return nil
 	}
-	risk, ok := prepareAgentCommand(ctx, &call, roots, command, reason)
-	if !ok {
+	risk, err := prepareAgentCommand(ctx, &call, roots, command, reason)
+	if err != nil {
 		return nil
 	}
 	return e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
@@ -112,14 +113,19 @@ func (e *Engine) agentReviewRoots(ctx context.Context, call tool.Call) ([]string
 	return workspace.RootDirs, nil
 }
 
-func prepareAgentCommand(ctx context.Context, call *tool.Call, roots []string, command agentCommand, reason string) (tool.ToolRisk, bool) {
+var errUnverifiedOperation = errors.New("incomplete or unsupported agent operation")
+
+func prepareAgentCommand(ctx context.Context, call *tool.Call, roots []string, command agentCommand, reason string) (tool.ToolRisk, error) {
 	// ACP normally omits cwd. Use the CLI's actual launch directory in that case.
 	if parent := parentTurnModel(ctx); command.cwd == "" && parent != nil && parent.config.LocalAgent != nil {
 		command.cwd = parent.config.LocalAgent.CWD
 	}
 	dirs, err := approvedDirectories([]string{command.cwd})
-	if err != nil || len(dirs) != 1 || len(directoriesOutside(dirs, roots)) != 0 {
-		return tool.ToolRisk{}, false
+	if err != nil || len(dirs) != 1 {
+		return tool.ToolRisk{}, errUnverifiedOperation
+	}
+	if len(directoriesOutside(dirs, roots)) != 0 {
+		return tool.ToolRisk{}, projectpath.ErrPathNotAllowed
 	}
 	input := map[string]any{"scope": "project", "command": command.command, "cwd": dirs[0]}
 	if command.host {
@@ -133,7 +139,11 @@ func prepareAgentCommand(ctx context.Context, call *tool.Call, roots []string, c
 	}
 	call.ProjectDirs = roots
 	call.Args = mustJSON(input)
-	return tool.ClassifyToolCallForProject(tool.CommandRun, call.Args, call.ProjectDirs)
+	risk, ok := tool.ClassifyToolCallForProject(tool.CommandRun, call.Args, call.ProjectDirs)
+	if !ok {
+		return tool.ToolRisk{}, errUnverifiedOperation
+	}
+	return risk, nil
 }
 
 func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, command *agentCommand) acp.Outcome {
@@ -149,16 +159,20 @@ func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, c
 			return acp.Outcome{Outcome: "selected", OptionID: once}
 		}
 	}
-	return e.askAgentPermission(ctx, sid, tid, source, callID, permission, review, agentApprovalDiagnostic(source, permission.ToolCall))
+	return e.askAgentPermission(ctx, sid, tid, source, callID, permission, review, "", agentApprovalDiagnostic(source, permission.ToolCall))
 }
 
-func (e *Engine) askAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, review *event.ToolReview, diagnostic approvalDiagnostic) acp.Outcome {
+func (e *Engine) askAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, review *event.ToolReview, reason string, diagnostic approvalDiagnostic) acp.Outcome {
 	payload := map[string]any{"source": source, "toolCall": permission.ToolCall, "options": permission.Options}
+	if reason != "" {
+		payload["approvalReason"] = reason
+		diagnostic.reasons = reason
+	}
 	if review != nil {
 		payload["modelReview"] = review
 	}
 	req := ApprovalRequest{ID: store.NewID("appr"), SessionID: sid, TurnID: tid, CallID: callID, Kind: ApprovalKindAgentPermission, Title: source, Reason: permission.ToolCall.Title, CreatedAt: time.Now(), Payload: mustJSON(payload)}
-	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options, review: review}
+	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options, review: review, approvalReason: reason}
 	e.mu.Lock()
 	if e.commandDiagnosticsEnabled {
 		pending.diagnostic = diagnostic

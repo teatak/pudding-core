@@ -696,7 +696,8 @@ export const modelOutput = z.object({
 export type ModelOutputSpec = z.infer<typeof modelOutput>;
 
 export const toolApproval = z.object({
-  source: z.enum(["user", "model"]),
+  source: z.enum(["user", "model", "rule"]),
+  reason: z.enum(["safe_read", "outside_scope", "unverified", "no_reviewer", "review_disabled", "review_unavailable", "no_allow_once"]).optional(),
   status: z.enum(["approved", "denied", "cancelled"]),
   review: z.object({
     model: z.string(),
@@ -987,6 +988,7 @@ export const sessionUsage = z.object({
   contextSource: z.enum(["estimate", "agent"]).optional(),
   contextWindow: z.number(),
   contextUsedTokens: z.number().nullable().optional(),
+  contextUsageRatio: z.number().min(0).max(1).optional(),
   contextEstimatedTokens: z.number(),
   contextRawEstimatedTokens: z.number(),
   inputCalibrationFactor: z.number(),

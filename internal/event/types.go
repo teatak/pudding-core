@@ -106,6 +106,7 @@ type Event struct {
 type ToolApproval struct {
 	Status string      `json:"status"`
 	Source string      `json:"source"`
+	Reason string      `json:"reason,omitempty"` // Policy code for display, distinct from the reviewer's explanation.
 	Review *ToolReview `json:"review,omitempty"`
 }
 

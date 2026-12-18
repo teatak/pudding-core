@@ -11,6 +11,7 @@ import (
 	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/projectpath"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
@@ -1274,6 +1275,10 @@ func TestStandardACPApprovalModes(t *testing.T) {
 	binary := buildLocalAgentFixture(t)
 	db := storetest.New(t)
 	useQoderFixture(t, db, binary)
+	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Other ACP", Command: binary, Args: []string{"--acp"}, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(t.TempDir()))
 	e.localAgentPaths = []string{binary}
 	t.Cleanup(func() { e.Stop(); e.Wait() })
@@ -1281,18 +1286,36 @@ func TestStandardACPApprovalModes(t *testing.T) {
 	for _, tc := range []struct {
 		mode              store.ApprovalMode
 		operation, choice string
+		selected          *store.ApprovalModel
+		reason            string
 	}{
-		{store.ApprovalAsk, "command", "deny-this"},
-		{store.ApprovalAsk, "edit", "deny-this"},
-		{store.ApprovalAuto, "edit", "allow-this"},
-		{store.ApprovalFull, "edit", "allow-this"},
-		{store.ApprovalFull, "command", "allow-this"},
+		{store.ApprovalAsk, "command", "deny-this", reviewer, ""},
+		{store.ApprovalAsk, "edit", "deny-this", reviewer, ""},
+		{store.ApprovalAsk, "read", "deny-this", reviewer, ""},
+		{store.ApprovalAuto, "read", "allow-this", nil, "safe_read"},
+		{store.ApprovalAuto, "custom-read", "allow-this", nil, "safe_read"},
+		{store.ApprovalAuto, "outside-read", "deny-this", reviewer, "outside_scope"},
+		{store.ApprovalAuto, "unknown-read", "deny-this", reviewer, "unverified"},
+		{store.ApprovalAuto, "remember-read", "deny-this", reviewer, "no_allow_once"},
+		{store.ApprovalAuto, "edit", "allow-this", reviewer, ""},
+		{store.ApprovalAuto, "command", "allow-this", reviewer, ""},
+		{store.ApprovalAuto, "custom-command", "allow-this", reviewer, ""},
+		{store.ApprovalAuto, "edit", "deny-this", &store.ApprovalModel{Enabled: true}, "no_reviewer"},
+		{store.ApprovalAuto, "command", "deny-this", nil, "no_reviewer"},
+		{store.ApprovalAuto, "command", "deny-this", &store.ApprovalModel{Enabled: false, Provider: reviewer.Provider, Model: reviewer.Model}, "review_disabled"},
+		{store.ApprovalAuto, "command", "deny-this", &store.ApprovalModel{Enabled: true, Provider: "missing", Model: "missing"}, "review_unavailable"},
+		{store.ApprovalFull, "edit", "allow-this", reviewer, ""},
+		{store.ApprovalFull, "command", "allow-this", reviewer, ""},
 	} {
-		t.Run(string(tc.mode)+"/"+tc.operation, func(t *testing.T) {
+		t.Run(string(tc.mode)+"/"+tc.operation+"/"+tc.reason, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 10*time.Second)
 			defer cancel()
 			sid := store.NewID("s")
-			if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: acp.QoderProvider, Model: "flash", ApprovalMode: tc.mode, ApprovalModel: reviewer}); err != nil {
+			providerID := acp.QoderProvider
+			if strings.HasPrefix(tc.operation, "custom-") {
+				providerID = custom.ID
+			}
+			if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: providerID, Model: "flash", ApprovalMode: tc.mode, ApprovalModel: tc.selected}); err != nil {
 				t.Fatal(err)
 			}
 			sent, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "one", Text: tc.operation + "-permission-test"})
@@ -1300,8 +1323,12 @@ func TestStandardACPApprovalModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer e.Cancel(sid)
-			if tc.mode == store.ApprovalAsk {
+			if tc.choice == "deny-this" {
 				req := waitAssistantTaskApproval(t, e, sid)
+				var payload struct{ ApprovalReason string }
+				if json.Unmarshal(req.Payload, &payload) != nil || payload.ApprovalReason != tc.reason {
+					t.Fatalf("pending reason %q, want %q", payload.ApprovalReason, tc.reason)
+				}
 				if _, err := e.ResolveLocalPermission(ctx, sid, req.ID, tc.choice); err != nil {
 					t.Fatal(err)
 				}
@@ -1328,16 +1355,20 @@ func TestStandardACPApprovalModes(t *testing.T) {
 			if !strings.Contains(response, `"optionId":"`+tc.choice+`"`) {
 				t.Fatalf("wrong option: %s", response)
 			}
-			switch tc.mode {
-			case store.ApprovalAsk:
-				if approval == nil || approval.Source != "user" || approval.Status != "denied" || approval.Review != nil {
+			switch {
+			case tc.choice == "deny-this":
+				if approval == nil || approval.Source != "user" || approval.Status != "denied" || approval.Review != nil || approval.Reason != tc.reason {
 					t.Fatalf("manual: %+v", approval)
 				}
-			case store.ApprovalAuto:
+			case tc.reason == "safe_read":
+				if approval == nil || approval.Source != "rule" || approval.Status != "approved" || approval.Reason != tc.reason || approval.Review != nil {
+					t.Fatalf("rule: %+v", approval)
+				}
+			case tc.mode == store.ApprovalAuto:
 				if approval == nil || approval.Source != "model" || approval.Review == nil || approval.Review.Decision != "allow" {
 					t.Fatalf("model review: %+v", approval)
 				}
-			case store.ApprovalFull:
+			case tc.mode == store.ApprovalFull:
 				if approval != nil {
 					t.Fatalf("unexpected review: %+v", approval)
 				}
@@ -1352,12 +1383,25 @@ func TestStandardACPFileAndCommandScope(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "test.txt"), []byte("test"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+		var call tool.Call
+		_, err := prepareStandardACP(ctx, &call, []string{root}, acp.Update{Kind: "read", RawInput: mustJSON(map[string]string{"path": "link/test.txt"})})
+		if !errors.Is(err, projectpath.ErrPathNotAllowed) {
+			t.Fatalf("read via outside symlink: %v", err)
+		}
+	}
 	for _, tc := range []struct {
 		kind  string
 		input map[string]string
 		want  bool
 	}{
 		{"read", map[string]string{"path": "test.txt"}, true},
+		{"read", map[string]string{"file_path": "test.txt"}, true},
+		{"read", map[string]string{"path": "test.txt", "content": "replace"}, false},
+		{"read", map[string]string{"path": "test.txt", "file_path": "another.txt"}, false},
 		{"edit", map[string]string{"file_path": "test.txt", "old_string": "test", "new_string": "sample"}, true},
 		{"edit", map[string]string{"path": filepath.Join(outside, "new.txt"), "content": "hello"}, false},
 		{"edit", map[string]string{"path": "test.txt", "grant": "always"}, false},
@@ -1367,7 +1411,8 @@ func TestStandardACPFileAndCommandScope(t *testing.T) {
 		{"other", map[string]string{"command": "pwd"}, false},
 	} {
 		call := tool.Call{}
-		risk, ok := prepareStandardACP(ctx, &call, []string{root}, acp.Update{Kind: tc.kind, RawInput: mustJSON(tc.input)})
+		risk, err := prepareStandardACP(ctx, &call, []string{root}, acp.Update{Kind: tc.kind, RawInput: mustJSON(tc.input)})
+		ok := err == nil
 		if ok != tc.want || ok && (len(risk.Paths) != 1 || filepath.Base(risk.Paths[0]) != "test.txt" || !json.Valid(call.Args)) {
 			t.Fatalf("%s %v: risk=%+v ok=%v", tc.kind, tc.input, risk, ok)
 		}
