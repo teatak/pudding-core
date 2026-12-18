@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -48,6 +49,62 @@ func TestAgentEnvironmentIsLocal(t *testing.T) {
 	env := cmd.Environ()
 	if !slices.Contains(env, "SAMPLE_ENV=child=a b") || !slices.Contains(env, "OTHER_ENV=") || slices.Contains(env, HostedProcessEnv+"=1") || os.Getenv("SAMPLE_ENV") != "parent" {
 		t.Fatal(env)
+	}
+}
+
+func TestAgentSearchPathAfterInstall(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	old, fresh := filepath.Join(root, "old"), filepath.Join(root, "Agent Tools")
+	for _, dir := range []string{old, fresh} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", old)
+	sep := string(os.PathListSeparator)
+	name := "probe"
+	if runtime.GOOS == "windows" {
+		name += ".cmd"
+	}
+	freshExe := filepath.Join(fresh, name)
+	if err := os.WriteFile(freshExe, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	agent := Agent{Programs: []string{"probe"}}
+	if got := agent.Candidates(); len(got) != 0 {
+		t.Fatalf("unexpected discovery: %v", got)
+	}
+	agent = agent.WithSearchPath(strings.Join([]string{"relative", old, fresh}, sep))
+	if got := agent.Candidates(); !slices.Equal(got, []string{freshExe}) {
+		t.Fatal(got)
+	}
+	// A launcher can delegate to a second tool on the new PATH. An explicit
+	// per-agent environment must still win and never affect the daemon.
+	for _, want := range []string{old + sep + fresh, "custom"} {
+		if want == "custom" {
+			agent.Env = map[string]string{"PATH": want}
+		}
+		cmd := &exec.Cmd{Env: []string{"PATH=" + old}}
+		agent.applyACPEnvironment(cmd)
+		if !slices.Contains(cmd.Environ(), "PATH="+want) || os.Getenv("PATH") != old {
+			t.Fatal(cmd.Environ())
+		}
+	}
+	oldExe := filepath.Join(old, name)
+	if err := os.WriteFile(oldExe, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := agent.Candidates(); !slices.Equal(got, []string{oldExe}) {
+		t.Fatalf("existing installation changed: %v", got)
+	}
+	agent.Programs = []string{freshExe}
+	if got := agent.Candidates(); !slices.Equal(got, []string{freshExe}) {
+		t.Fatalf("explicit command changed: %v", got)
 	}
 }
 

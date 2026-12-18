@@ -115,7 +115,7 @@ func (e *Engine) agentAdapter(id string) (agentAdapter, error) {
 		if !p.Enabled {
 			return agentAdapter{}, fmt.Errorf("%w: disabled agent", ErrLocalAgent)
 		}
-		agent := p.Agent()
+		agent := p.Agent().WithSearchPath(tool.AgentSearchPath())
 		if id == acp.Provider {
 			adapter := agentAdapters[id]
 			adapter.acpAgent = &agent
@@ -173,11 +173,21 @@ func (e *Engine) TestAgent(ctx context.Context, profile config.AgentProfile) (ac
 	if !IsDesktopRequest(ctx) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
-	profile.ID = ""
+	// An existing generic profile keeps its runtime even if the Windows
+	// launcher is now also recognized as a preset.
+	if !strings.HasPrefix(profile.ID, "local_agent:acp_") {
+		profile.ID = ""
+	}
 	if err := profile.Normalize(); err != nil {
 		return acp.Catalog{}, err
 	}
-	agent := profile.Agent()
+	if err := tool.RefreshAgentSearchPath(ctx); err != nil {
+		if ctx.Err() != nil {
+			return acp.Catalog{}, ctx.Err()
+		}
+		slog.Warn("agent: could not refresh shell PATH, using existing search path", "err", err)
+	}
+	agent := profile.Agent().WithSearchPath(tool.AgentSearchPath())
 	if agent.Provider == acp.Provider {
 		return e.discoverAgy(ctx, agyLaunch{agent, agent.Candidates()})
 	}

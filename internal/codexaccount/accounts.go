@@ -96,15 +96,16 @@ func Executable() string {
 		os.Getenv("LOCALAPPDATA"),
 		os.Getenv("APPDATA"),
 		pathExecutable,
+		os.Stat,
 	)
 }
 
-func resolveExecutable(goos, home, localAppData, appData, pathExecutable string) string {
+func resolveExecutable(goos, home, localAppData, appData, pathExecutable string, stat func(string) (os.FileInfo, error)) string {
 	if pathExecutable != "" && filepath.IsAbs(pathExecutable) && (goos != "windows" || strings.EqualFold(filepath.Ext(pathExecutable), ".exe")) {
 		return pathExecutable
 	}
 	for _, p := range fallbackExecutables(goos, home, localAppData, appData) {
-		f, err := os.Stat(p)
+		f, err := stat(p)
 		if err != nil || !f.Mode().IsRegular() {
 			continue
 		}

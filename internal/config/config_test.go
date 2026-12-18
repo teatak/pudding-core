@@ -6,9 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -328,6 +330,57 @@ func TestManagerMigratesExistingAgyProfile(t *testing.T) {
 	}
 	if saved, err := m.readSettings(); err != nil || saved.Compact.LegacyAgyAutoCompactOverride != nil {
 		t.Fatalf("legacy setting not retired: %+v, %v", saved.Compact, err)
+	}
+}
+
+func TestWindowsAgentLaunchersKeepProfileIDs(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows filenames")
+	}
+	for _, a := range []acp.Agent{acp.Antigravity, acp.Qoder, acp.QoderCN} {
+		t.Run(a.Name, func(t *testing.T) {
+			home := t.TempDir()
+			m := newTestManager(home)
+			if err := m.Prepare(); err != nil {
+				t.Fatal(err)
+			}
+			p, err := m.SaveAgent("", AgentProfile{DisplayName: a.Name, Command: a.Programs[0], Args: a.Args, Enabled: true})
+			if err != nil || p.ID != a.Provider {
+				t.Fatal(p, err)
+			}
+			for _, ext := range []string{".EXE", ".CmD", ".bat"} {
+				p.Command = filepath.Join(home, "Agent Tools", strings.ToUpper(a.Programs[0])+ext)
+				if _, err = m.SaveAgent(p.ID, p); err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := newTestManager(home).ListAgents()
+				if err != nil || len(loaded) != 1 || !reflect.DeepEqual(loaded[0], p) || loaded[0].Agent().Provider != a.Provider {
+					t.Fatal(loaded, err)
+				}
+				if _, err = m.SaveAgent("", AgentProfile{DisplayName: "another", Command: p.Command, Args: a.Args}); !errors.Is(err, ErrAgentConflict) {
+					t.Fatalf("duplicate: %v", err)
+				}
+			}
+			// A file written by a version that did not recognize this launcher
+			// must still open under its original, generic ACP provider.
+			p.ID = "local_agent:acp_existing"
+			if err = writeYAML(m.path(agentsFile), agentsYAML{agentsVersion, []AgentProfile{p}}, true); err != nil {
+				t.Fatal(err)
+			}
+			p.Command = a.Programs[0]
+			saved, err := m.SaveAgent(p.ID, p)
+			if err != nil || saved.ID != p.ID {
+				t.Fatal(saved, err)
+			}
+			loaded, err := newTestManager(home).ListAgents()
+			if err != nil || len(loaded) != 1 || loaded[0].Agent().Provider != p.ID {
+				t.Fatal(loaded, err)
+			}
+			p.Command = "unrelated"
+			if _, err = m.SaveAgent(p.ID, p); !errors.Is(err, ErrInvalidSetting) {
+				t.Fatalf("allowed a different agent: %v", err)
+			}
+		})
 	}
 }
 

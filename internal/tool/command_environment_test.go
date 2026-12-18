@@ -2,6 +2,8 @@ package tool
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -47,6 +49,32 @@ func TestLoginShellEnvironmentUsesInteractiveLoginShell(t *testing.T) {
 	}
 	if args[3] != loginShellEnvironmentScript() {
 		t.Fatalf("login shell script = %q, want environment capture script", args[3])
+	}
+}
+
+func TestRefreshAgentSearchPathAfterInstall(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS login shell")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", home)
+	t.Setenv("SHELL", "/bin/zsh")
+	setCommandEnvironmentSnapshotForTest(t, []string{"PATH=/original", "JAVA_HOME=/original/java"})
+	if AgentSearchPath() != "/original" {
+		t.Fatal(AgentSearchPath())
+	}
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("export PATH=\"$HOME/New Tools:$PATH\"\nexport JAVA_HOME=/other\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshAgentSearchPath(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(filepath.SplitList(AgentSearchPath()), filepath.Join(home, "New Tools")) {
+		t.Fatal("new directory missing")
+	}
+	if got := commandEnvironmentSnapshot(); !slices.Equal(got, []string{"PATH=/original", "JAVA_HOME=/original/java"}) {
+		t.Fatalf("other commands changed: %v", got)
 	}
 }
 

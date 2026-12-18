@@ -31,6 +31,7 @@ type Agent struct {
 	Provider, Name string
 	Programs, Args []string
 	Env            map[string]string
+	searchDirs     []string
 }
 
 var (
@@ -39,11 +40,44 @@ var (
 	QoderCN     = Agent{Provider: QoderCNProvider, Name: "Qoder CN", Programs: []string{"qoderclicn"}, Args: []string{"--acp"}}
 )
 
-func (a Agent) Candidates() []string {
-	if a.Provider == Provider && a.Programs[0] == "agy" {
-		return Candidates()
+// WithSearchPath supplements the process PATH without changing it. Keep
+// explicit commands and existing installations ahead of newly added directories.
+func (a Agent) WithSearchPath(path string) Agent {
+	if path == "" {
+		return a
 	}
+	seen := make(map[string]bool)
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		seen[dir] = true
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if filepath.IsAbs(dir) && !seen[dir] {
+			a.searchDirs = append(a.searchDirs, dir)
+			seen[dir] = true
+		}
+	}
+	return a
+}
+
+func (a Agent) lookup(name string) string {
+	if path, err := exec.LookPath(name); err == nil {
+		return path
+	}
+	if filepath.Base(name) == name {
+		for _, dir := range a.searchDirs {
+			if path, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+func (a Agent) Candidates() []string {
 	home, _ := os.UserHomeDir()
+	if a.Provider == Provider && a.Programs[0] == "agy" {
+		return candidateExecutables(runtime.GOOS, home, os.Getenv("LOCALAPPDATA"), a.lookup("agy"))
+	}
 	var paths []string
 	for _, name := range a.Programs {
 		if home != "" && !filepath.IsAbs(name) {
@@ -51,7 +85,7 @@ func (a Agent) Candidates() []string {
 				paths = append(paths, path)
 			}
 		}
-		if path, err := exec.LookPath(name); err == nil {
+		if path := a.lookup(name); path != "" {
 			paths = append(paths, path)
 		}
 	}
@@ -66,12 +100,7 @@ func IsProvider(name string) bool { return strings.HasPrefix(strings.TrimSpace(n
 
 // Candidates prefers the standalone installation, then PATH, then the app copy.
 func Candidates() []string {
-	home, _ := os.UserHomeDir()
-	path, err := exec.LookPath("agy")
-	if err != nil {
-		path = ""
-	}
-	return candidateExecutables(runtime.GOOS, home, os.Getenv("LOCALAPPDATA"), path)
+	return Antigravity.Candidates()
 }
 
 func candidateExecutables(goos, home, localAppData, pathExecutable string) []string {
@@ -271,10 +300,18 @@ type ClientOptions struct {
 
 // Only the child receives the overrides. os/exec keeps the last value of a key.
 func (a Agent) applyEnvironment(cmd *exec.Cmd) {
-	if len(a.Env) == 0 {
+	if len(a.Env) == 0 && len(a.searchDirs) == 0 {
 		return
 	}
 	cmd.Env = cmd.Environ()
+	// Script launchers may need another newly installed program, e.g. node.
+	if len(a.searchDirs) > 0 {
+		path := strings.Join(a.searchDirs, string(os.PathListSeparator))
+		if inherited := os.Getenv("PATH"); inherited != "" {
+			path = inherited + string(os.PathListSeparator) + path
+		}
+		cmd.Env = append(cmd.Env, "PATH="+path)
+	}
 	for k, v := range a.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

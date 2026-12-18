@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
@@ -438,7 +439,7 @@ func TestResolveExecutableWindowsAndUnix(t *testing.T) {
 	if err := os.WriteFile(npmCmd, []byte("@echo off\r\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolveExecutable("windows", home, localAppData, appData, npmCmd); got != "" {
+	if got := resolveExecutable("windows", home, localAppData, appData, npmCmd, os.Stat); got != "" {
 		t.Fatalf("windows .cmd shim should be ignored, got %q", got)
 	}
 
@@ -449,29 +450,30 @@ func TestResolveExecutableWindowsAndUnix(t *testing.T) {
 	if err := os.WriteFile(officialExe, []byte("exe"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolveExecutable("windows", home, localAppData, appData, npmCmd); got != officialExe {
+	if got := resolveExecutable("windows", home, localAppData, appData, npmCmd, os.Stat); got != officialExe {
 		t.Fatalf("windows official installer fallback = %q, want %q", got, officialExe)
 	}
 
 	pathBin := filepath.Join(root, "custom", "codex.exe")
-	if got := resolveExecutable("windows", home, localAppData, appData, pathBin); got != pathBin {
+	if got := resolveExecutable("windows", home, localAppData, appData, pathBin, os.Stat); got != pathBin {
 		t.Fatalf("PATH executable should take priority: got %q, want %q", got, pathBin)
 	}
 
 	unixBin := filepath.Join(home, ".local", "bin", "codex")
-	if err := os.MkdirAll(filepath.Dir(unixBin), 0755); err != nil {
-		t.Fatal(err)
+	// Windows filesystems do not expose Unix execute bits through os.Chmod.
+	files := fstest.MapFS{".local/bin/codex": {Mode: 0644}}
+	stat := func(path string) (os.FileInfo, error) {
+		name, err := filepath.Rel(home, path)
+		if err != nil {
+			return nil, err
+		}
+		return files.Stat(filepath.ToSlash(name))
 	}
-	if err := os.WriteFile(unixBin, []byte("#!/bin/sh\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if got := resolveExecutable("linux", home, "", "", ""); got != "" {
+	if got := resolveExecutable("linux", home, "", "", "", stat); got != "" {
 		t.Fatalf("non-executable unix fallback should be ignored, got %q", got)
 	}
-	if err := os.Chmod(unixBin, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if got := resolveExecutable("linux", home, "", "", ""); got != unixBin {
+	files[".local/bin/codex"].Mode = 0755
+	if got := resolveExecutable("linux", home, "", "", "", stat); got != unixBin {
 		t.Fatalf("executable unix fallback = %q, want %q", got, unixBin)
 	}
 }

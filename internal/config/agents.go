@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,7 +46,16 @@ type agentsYAML struct {
 // The original CLI identities also key saved native sessions and model preferences.
 // Only the exact agy ACP invocation can opt into the specialized AGY runtime.
 func (p AgentProfile) legacyID() string {
-	program := strings.TrimSuffix(filepath.Base(p.Command), ".exe")
+	program := filepath.Base(p.Command)
+	if runtime.GOOS == "windows" {
+		program = strings.ToLower(program)
+		switch filepath.Ext(program) {
+		case ".exe", ".cmd", ".bat":
+			program = strings.TrimSuffix(program, filepath.Ext(program))
+		}
+	} else {
+		program = strings.TrimSuffix(program, ".exe")
+	}
 	if program == "agy" && slices.Equal(p.Args, []string{"acp"}) {
 		return acp.Provider
 	}
@@ -91,7 +101,17 @@ func (p *AgentProfile) Normalize() error {
 			return ErrAgentEnv
 		}
 	}
-	if value, ok := p.Env[AgyCompactEnv]; ok && p.legacyID() == acp.Provider {
+	// Older Windows launchers such as agy.cmd were saved as generic ACP
+	// profiles. Their stored IDs also key native sessions and must keep
+	// selecting the generic runtime. SaveAgent checks changes of type.
+	kind := p.legacyID()
+	if strings.HasPrefix(p.ID, "local_agent:acp_") && (kind == "" || runtime.GOOS == "windows") {
+		return nil
+	}
+	if p.ID != "" && p.ID != kind {
+		return fmt.Errorf("%w: incompatible agent identity", ErrInvalidSetting)
+	}
+	if value, ok := p.Env[AgyCompactEnv]; ok && kind == acp.Provider {
 		value = strings.ToUpper(strings.TrimSpace(value))
 		if !validAgyAutoCompactOverride(value) {
 			return ErrAgentThreshold
@@ -101,9 +121,6 @@ func (p *AgentProfile) Normalize() error {
 		} else {
 			p.Env[AgyCompactEnv] = value
 		}
-	}
-	if p.ID != "" && p.ID != p.legacyID() && !(strings.HasPrefix(p.ID, "local_agent:acp_") && p.legacyID() == "") {
-		return fmt.Errorf("%w: incompatible agent identity", ErrInvalidSetting)
 	}
 	return nil
 }
@@ -234,6 +251,9 @@ func (m *Manager) SaveAgent(id string, p AgentProfile) (AgentProfile, error) {
 	index := -1
 	for i, old := range agents {
 		if old.ID == id {
+			if old.legacyID() != p.legacyID() {
+				return p, fmt.Errorf("%w: incompatible agent identity", ErrInvalidSetting)
+			}
 			index = i
 			continue
 		}

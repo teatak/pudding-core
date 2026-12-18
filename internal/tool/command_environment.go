@@ -6,9 +6,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -24,7 +26,8 @@ type CommandEnvironmentSnapshot struct {
 
 var capturedCommandEnvironment struct {
 	sync.RWMutex
-	entries []string
+	entries   []string
+	agentPath string
 }
 
 // CaptureCommandEnvironment records a filtered login-shell environment for
@@ -114,7 +117,36 @@ func filterCommandEnvironmentEntries(entries []string) []string {
 func setCapturedCommandEnvironment(entries []string) {
 	capturedCommandEnvironment.Lock()
 	capturedCommandEnvironment.entries = append([]string(nil), entries...)
+	capturedCommandEnvironment.agentPath = executableEnvValue(entries, "PATH")
 	capturedCommandEnvironment.Unlock()
+}
+
+// AgentSearchPath also sees installations made after the desktop app started.
+func AgentSearchPath() string {
+	if runtime.GOOS == "windows" {
+		return persistedWindowsPATH()
+	}
+	capturedCommandEnvironment.RLock()
+	defer capturedCommandEnvironment.RUnlock()
+	return capturedCommandEnvironment.agentPath
+}
+
+// RefreshAgentSearchPath runs only on explicit connection tests. Keep the
+// original environment of built-in commands and only retain the shell PATH.
+func RefreshAgentSearchPath(ctx context.Context) error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	entries, _, _, err := captureLoginShellEnvironment(ctx)
+	if err != nil {
+		return err
+	}
+	capturedCommandEnvironment.Lock()
+	capturedCommandEnvironment.agentPath = executableEnvValue(entries, "PATH")
+	capturedCommandEnvironment.Unlock()
+	return nil
 }
 
 func commandEnvironmentSnapshot() []string {
