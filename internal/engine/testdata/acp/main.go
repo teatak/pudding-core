@@ -112,6 +112,7 @@ func main() {
 	var pendingHandoff, revise bool
 	handoffUsage := map[string]int{"inputTokens": 10, "cachedReadTokens": 3, "outputTokens": 7, "thoughtTokens": 5, "totalTokens": 17}
 	var formSupported bool
+	var sessionForm bool
 	failedToolOnCancel := false
 	slowExit := false
 	scanner := bufio.NewScanner(os.Stdin)
@@ -221,7 +222,9 @@ func main() {
 				if len(m.Error) > 0 {
 					status, result = "failed", m.Error
 				}
-				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "panel", "status": status, "rawOutput": result})
+				if !sessionForm {
+					notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "panel", "status": status, "rawOutput": result})
+				}
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Panel response: " + string(result)}})
 				reply(pending, map[string]string{"stopReason": "end_turn"})
 				pending = nil
@@ -418,8 +421,18 @@ func main() {
 				}})
 				continue
 			}
-			if strings.HasSuffix(text, "ask-panel") {
-				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "panel", "name": "ask_question", "status": "pending", "rawInput": map[string]any{"questions": []map[string]string{{"question": "Choose a color"}, {"question": "Choose shapes"}}}})
+			if strings.HasSuffix(text, "ask-panel") || strings.HasSuffix(text, "session-panel") {
+				sessionForm = strings.HasSuffix(text, "session-panel")
+				if !sessionForm {
+					update := map[string]any{"sessionUpdate": "tool_call", "toolCallId": "panel", "status": "pending", "rawInput": map[string]any{"questions": []map[string]string{{"question": "Choose a color"}, {"question": "Choose shapes"}}}}
+					if qoder {
+						// A standard peer need not supply a machine-readable name.
+						update["title"] = "Choose an option"
+					} else {
+						update["name"] = "ask_question"
+					}
+					notify(sessionID, update)
+				}
 				if !formSupported {
 					notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "Choose a color\nChoose shapes"}})
 					reply(m.ID, map[string]string{"stopReason": "end_turn"})
@@ -428,7 +441,11 @@ func main() {
 				pending = m.ID
 				// The schema and IDs match the single- and multi-choice form emitted by agy.
 				schema := json.RawMessage(`{"type":"object","properties":{"q1":{"type":"string","title":"Choose a color","oneOf":[{"const":"1","title":"Red"},{"const":"2","title":"Blue"}]},"q1_other":{"type":"string","title":"Other"},"q2":{"type":"array","title":"Choose shapes","items":{"anyOf":[{"const":"1","title":"Circle"},{"const":"2","title":"Square"}]}},"q2_other":{"type":"string","title":"Other"}}}`)
-				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "native-question", "method": "elicitation/create", "params": map[string]any{"sessionId": sessionID, "toolCallId": "panel", "mode": "form", "message": "Two questions", "requestedSchema": schema}})
+				params := map[string]any{"sessionId": sessionID, "mode": "form", "message": "Two questions", "requestedSchema": schema}
+				if !sessionForm {
+					params["toolCallId"] = "panel"
+				}
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "native-question", "method": "elicitation/create", "params": params})
 				continue
 			}
 			if strings.HasSuffix(text, "ask-colour") || strings.HasSuffix(text, "undelivered-question") {

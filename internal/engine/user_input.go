@@ -29,7 +29,7 @@ type pendingUserInput struct {
 	UserInputRequest
 	ctx  context.Context
 	wake chan struct{}
-	agy  *pendingAgyForm
+	acp  *pendingACPForm
 }
 
 type UserInputAction struct {
@@ -150,7 +150,7 @@ func (e *Engine) UserInputRequest(ctx context.Context, sessionID, requestID stri
 			answered = true
 		}
 		for _, part := range message.Parts {
-			if part.Type == store.ContentPartToolUse && part.Name == agyAskQuestion && message.TurnID+":"+part.CallID == requestID {
+			if part.Type == store.ContentPartToolUse && isACPQuestion(part.Name) && message.TurnID+":"+part.CallID == requestID {
 				// An ended/restarted ACP request can no longer receive answers.
 				found = &UserInputRequest{ID: requestID, SessionID: sessionID, TurnID: message.TurnID, Args: json.RawMessage(`{}`), Status: "cancelled", nativeForm: true}
 				continue
@@ -283,13 +283,13 @@ func (e *Engine) answerUserInput(ctx context.Context, sessionID, requestID strin
 		return out, nil
 	}
 	if req.nativeForm {
-		return e.answerAgyInput(ctx, req, in)
+		return e.answerACPInput(ctx, req, in)
 	}
-	// A synchronous answer uses the same steer path as a late answer. The turn
-	// loop persists the tool result before applying steers and sampling again.
+	// A waiting ACP host tool can deliver the answer even if its agent
+	// cannot accept ordinary steering. Late answers use normal admission.
 	// Never steer an unrelated running turn; Submit queues behind it instead.
 	clientID := "input-flow-" + requestID
-	steer, err := e.Steer(ctx, SteerInput{SessionID: sessionID, TurnID: req.TurnID, ClientMessageID: clientID, Text: in.Text, Parts: in.Parts})
+	steer, err := e.steer(ctx, SteerInput{SessionID: sessionID, TurnID: req.TurnID, ClientMessageID: clientID, Text: in.Text, Parts: in.Parts}, req.Status == "waiting")
 	if err == nil {
 		out.SubmitResult = &SubmitResult{TurnID: steer.TurnID, UserMessageID: steer.UserMessageID, Duplicate: steer.Duplicate, ClientMessageID: clientID}
 	} else if errors.Is(err, ErrTurnNotActive) {

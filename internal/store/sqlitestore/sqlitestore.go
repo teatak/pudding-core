@@ -1614,7 +1614,7 @@ func (s *Store) AppendTurnOutput(ctx context.Context, in store.AppendTurnOutputI
 	return out, err
 }
 
-func (s *Store) UpdateTurnToolArguments(ctx context.Context, turnID, callID string, args json.RawMessage) error {
+func (s *Store) UpdateTurnToolCall(ctx context.Context, turnID, callID, name string, args json.RawMessage) error {
 	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		turn, err := getTurnTx(ctx, tx, turnID)
 		if err != nil {
@@ -1633,8 +1633,9 @@ func (s *Store) UpdateTurnToolArguments(ctx context.Context, turnID, callID stri
 			return err
 		}
 		parts := decodeParts(raw)
+		parts[0].Name = name
 		parts[0].Args = append(json.RawMessage(nil), args...)
-		_, err = tx.ExecContext(ctx, `UPDATE messages SET parts=? WHERE id=?`, encodeParts(parts), id)
+		_, err = tx.ExecContext(ctx, `UPDATE messages SET text=?, parts=? WHERE id=?`, store.MessageTextFromParts(parts), encodeParts(parts), id)
 		return err
 	})
 }

@@ -1312,6 +1312,10 @@ func (e *Engine) cancelOne(sessionID string) error {
 }
 
 func (e *Engine) Steer(ctx context.Context, in SteerInput) (*SteerResult, error) {
+	return e.steer(ctx, in, false)
+}
+
+func (e *Engine) steer(ctx context.Context, in SteerInput, waitingAnswer bool) (*SteerResult, error) {
 	in.SessionID = strings.TrimSpace(in.SessionID)
 	in.TurnID = strings.TrimSpace(in.TurnID)
 	in.ClientMessageID = strings.TrimSpace(in.ClientMessageID)
@@ -1332,7 +1336,9 @@ func (e *Engine) Steer(ctx context.Context, in SteerInput) (*SteerResult, error)
 	}
 
 	active.mu.Lock()
-	if !active.acceptingSteers {
+	// A waiting host tool already has a return channel. executeSessionTool
+	// consumes its answer after committing the result, without a second prompt.
+	if !active.acceptingSteers && !(waitingAnswer && active.localAgent) {
 		active.mu.Unlock()
 		return nil, ErrTurnNotActive
 	}
@@ -1363,7 +1369,9 @@ func (e *Engine) Steer(ctx context.Context, in SteerInput) (*SteerResult, error)
 			messageID: res.UserMessage.ID,
 			event:     res.Event,
 		})
-		active.notifySteer()
+		if active.acceptingSteers {
+			active.notifySteer()
+		}
 	}
 	active.mu.Unlock()
 
@@ -3517,9 +3525,11 @@ func (a *turnPartAccumulator) AppendTool(chunk provider.ToolCallChunk) (string, 
 	return part.CallID, part.Name, chunk.ArgsDelta
 }
 
-// ReplaceToolArguments applies a full snapshot for an already registered ACP call.
-func (a *turnPartAccumulator) ReplaceToolArguments(callID string, args json.RawMessage) {
-	builder := a.toolArgs["id:"+callID]
+// ReplaceToolCall applies a full snapshot for an already registered call.
+func (a *turnPartAccumulator) ReplaceToolCall(callID, name string, args json.RawMessage) {
+	key := "id:" + callID
+	a.parts[a.toolPartByKey[key]].Name = name
+	builder := a.toolArgs[key]
 	builder.Reset()
 	builder.Write(args)
 }

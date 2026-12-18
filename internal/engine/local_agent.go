@@ -644,10 +644,10 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		r.state = state
 	}
 	formElicitation := false
-	if agy && !executor && e.tools != nil && plugin.RuntimeIDFromContext(ctx) != "" {
+	if !executor && e.tools != nil && plugin.RuntimeIDFromContext(ctx) != "" {
 		defs, err := e.tools.Definitions(ctx, id)
 		if err != nil {
-			return fmt.Errorf("check Antigravity input panel availability: %w", err)
+			return fmt.Errorf("check ACP input panel availability: %w", err)
 		}
 		formElicitation = tool.HasDefinition(defs, tool.RequestUserInput)
 	}
@@ -1217,7 +1217,24 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	callOrder := []string{}
 	finished := map[string]bool{}
 	// Keep the tool use at its start position. ACP may replace its input later
-	// or finish a background command after the answer has already streamed.
+	// or identify a previously unlabelled call as a form via elicitation/create.
+	recordACPTool := func(toolID string, call tool.Call) error {
+		if _, exists := calls[toolID]; exists {
+			if err := e.store.UpdateTurnToolCall(context.Background(), turnID, call.CallID, call.Name, call.Args); err != nil {
+				return err
+			}
+			parts.ReplaceToolCall(call.CallID, call.Name, call.Args)
+		} else {
+			parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: call.CallID, Name: call.Name, ArgsDelta: string(call.Args)})
+			if err := e.commitTurnParts(turnID, parts, true); err != nil {
+				return err
+			}
+			callOrder = append(callOrder, toolID)
+		}
+		calls[toolID] = call
+		e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnTool, CallID: call.CallID, Name: call.Name, Phase: "running", ArgsText: string(call.Args)})
+		return nil
+	}
 	completeACPTool := func(call tool.Call, result tool.Result) error {
 		if finished[call.CallID] {
 			return nil
@@ -1226,10 +1243,10 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		if err := e.completeToolCall(id, turnID, nil, parts, call, result); err != nil {
 			return err
 		}
-		if call.Name == agyAskQuestion {
-			// Record the answer after its native tool result. agy already
-			// receives the answer through the outstanding elicitation request.
-			return e.applyAgyInput(id, turnID, call.CallID)
+		if isACPQuestion(call.Name) {
+			// The outstanding elicitation delivers the answer to the agent.
+			// Commit its user bubble after the corresponding tool result.
+			return e.applyACPInput(id, turnID, call.CallID)
 		}
 		return nil
 	}
@@ -1321,28 +1338,16 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 						callID = fmt.Sprintf("acp:%t:%d:%s", parts.execution != nil, len(flow.plans), update.ToolCallID)
 					}
 					call = tool.Call{CallID: callID, Name: strings.TrimPrefix(agent.Provider, "local_agent:") + "." + name, Args: args}
-					calls[update.ToolCallID] = call
-					callOrder = append(callOrder, update.ToolCallID)
-					parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: call.CallID, Name: call.Name, ArgsDelta: string(call.Args)})
-					if outputErr = e.commitTurnParts(turnID, parts, true); outputErr != nil {
-						stop()
-						return
-					}
-					e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnTool, CallID: call.CallID, Name: call.Name, Phase: "running", ArgsText: string(call.Args)})
+					outputErr = recordACPTool(update.ToolCallID, call)
 				} else if !finished[call.CallID] {
-					if args, ok := acpToolRawInput(update.RawInput); ok {
-						changed := !bytes.Equal(call.Args, args)
+					if args, ok := acpToolRawInput(update.RawInput); ok && !bytes.Equal(call.Args, args) {
 						call.Args = args
-						calls[update.ToolCallID] = call
-						if changed {
-							parts.ReplaceToolArguments(call.CallID, args)
-							if outputErr = e.store.UpdateTurnToolArguments(context.Background(), turnID, call.CallID, args); outputErr != nil {
-								stop()
-								return
-							}
-							e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnTool, CallID: call.CallID, Name: call.Name, Phase: "running", ArgsText: string(call.Args)})
-						}
+						outputErr = recordACPTool(update.ToolCallID, call)
 					}
+				}
+				if outputErr != nil {
+					stop()
+					return
 				}
 				if !finished[call.CallID] && (update.Status == "completed" || update.Status == "failed") {
 					if update.ToolCallID == r.state.PendingQuestionID {
@@ -1392,13 +1397,52 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			case <-formCtx.Done():
 				return acp.FormResponse{Action: "cancel"}, nil
 			}
-			outputMu.Lock()
-			call := calls[form.ToolCallID]
-			outputMu.Unlock()
-			if call.Name != agyAskQuestion {
-				return acp.FormResponse{}, errors.New("form does not belong to a current Antigravity question")
+			panel, err := acpQuestionForm(form)
+			if err != nil {
+				return acp.FormResponse{}, err
 			}
-			return e.requestAgyInput(formCtx, id, turnID, form)
+			// Session-scoped requests have no parent tool. Give them a row
+			// of their own so a collapsed panel can be reopened while pending.
+			outputMu.Lock()
+			if formCtx.Err() != nil || outputErr != nil {
+				outputMu.Unlock()
+				return acp.FormResponse{Action: "cancel"}, nil
+			}
+			toolID := form.ToolCallID
+			call, exists := calls[toolID]
+			standalone := toolID == ""
+			if standalone {
+				toolID = store.NewID("form")
+				call = tool.Call{CallID: "acp:" + toolID, Args: form.Schema}
+			} else if !exists || finished[call.CallID] {
+				outputMu.Unlock()
+				return acp.FormResponse{}, errors.New("form does not belong to a current ACP tool call")
+			}
+			if !isACPQuestion(call.Name) {
+				call.Name = acpAskQuestion
+				if saveErr := recordACPTool(toolID, call); saveErr != nil {
+					outputErr = saveErr
+					stop()
+					outputMu.Unlock()
+					return acp.FormResponse{}, saveErr
+				}
+			}
+			outputMu.Unlock()
+			answer, err := e.requestACPInput(formCtx, id, turnID, call.CallID, panel)
+			if standalone {
+				outputMu.Lock()
+				defer outputMu.Unlock()
+				result := tool.Result{Ok: err == nil, Content: string(mustJSON(map[string]string{"action": answer.Action}))}
+				if err != nil {
+					result.Content = err.Error()
+				}
+				if saveErr := completeACPTool(call, result); saveErr != nil {
+					outputErr = saveErr
+					stop()
+					return acp.FormResponse{}, saveErr
+				}
+			}
+			return answer, err
 		}})
 	active.stopAcceptingSteers()
 	stop()

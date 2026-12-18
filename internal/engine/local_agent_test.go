@@ -1900,10 +1900,43 @@ func TestLocalAgentQuestionAcrossTurns(t *testing.T) {
 	}
 }
 
+func TestACPQuestionTypedAnswers(t *testing.T) {
+	form, err := acpQuestionForm(acp.FormRequest{Message: "Setup", Schema: json.RawMessage(`{
+		"type":"object","required":["enabled","count"],"properties":{
+			"enabled":{"type":"boolean","title":"Enabled"},
+			"count":{"type":"integer","minimum":0,"maximum":2},
+			"ratio":{"type":"number","maximum":0.75},
+			"name":{"type":"string"}
+		}
+	}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !form.Steps[0].Integer || form.Steps[0].Type != "number_input" || form.Steps[1].Type != "single_select" || form.Steps[1].Options[1].Value != false {
+		t.Fatalf("wrong panel fields: %+v", form.Steps)
+	}
+	answers, err := form.answers(json.RawMessage(`{"title":"Setup","count":0,"ratio":0.5,"enabled":false,"name":"sample"}`))
+	if err != nil || string(mustJSON(answers)) != `{"count":0,"enabled":false,"name":"sample","ratio":0.5}` {
+		t.Fatalf("typed answers changed: %s %v", mustJSON(answers), err)
+	}
+	for _, invalid := range []string{
+		`{"count":1,"enabled":"false"}`, `{"count":0.5,"enabled":true}`, `{"count":3,"enabled":false}`,
+		`{"count":-1,"enabled":true}`, `{"count":2,"enabled":true,"ratio":0.8}`, `{"count":0}`,
+	} {
+		if _, err := form.answers(json.RawMessage(invalid)); !errors.Is(err, ErrEmptyInput) {
+			t.Fatalf("accepted invalid answer: %s", invalid)
+		}
+	}
+}
+
 func TestLocalAgentQuestionPanel(t *testing.T) {
 	binary := buildLocalAgentFixture(t)
-	for _, action := range []string{"answer", "dismiss", "stop", "display_error", "no_ui", "no_panel"} {
-		t.Run(action, func(t *testing.T) {
+	for _, tc := range []struct{ agent, action string }{
+		{"agy", "answer"}, {"agy", "dismiss"}, {"agy", "stop"}, {"agy", "display_error"}, {"agy", "no_ui"}, {"agy", "no_panel"},
+		{"custom", "answer"}, {"custom", "dismiss"}, {"custom", "stop"}, {"custom", "no_panel"}, {"session", "answer"},
+	} {
+		t.Run(tc.agent+"/"+tc.action, func(t *testing.T) {
+			action := tc.action
 			ctx := WithRequestSource(context.Background(), "desktop")
 			if action != "no_ui" {
 				ctx = plugin.WithRuntimeID(ctx, "question-ui")
@@ -1920,10 +1953,17 @@ func TestLocalAgentQuestionPanel(t *testing.T) {
 			e.localAgentPaths = []string{binary}
 			defer func() { e.Stop(); e.Wait() }()
 			const id = "ask"
-			if err := ms.CreateSession(ctx, &store.Session{ID: id, Provider: acp.Provider, Model: "flash"}); err != nil {
+			providerID, prompt, questionName := acp.Provider, "ask-panel", agyAskQuestion
+			if tc.agent != "agy" {
+				providerID, questionName = saveTestACP(t, ms, binary), acpAskQuestion
+			}
+			if tc.agent == "session" {
+				prompt = "session-panel"
+			}
+			if err := ms.CreateSession(ctx, &store.Session{ID: id, Provider: providerID, Model: "flash"}); err != nil {
 				t.Fatal(err)
 			}
-			out, err := e.Submit(ctx, SubmitInput{SessionID: id, ClientMessageID: "start", Text: "ask-panel"})
+			out, err := e.Submit(ctx, SubmitInput{SessionID: id, ClientMessageID: "start", Text: prompt})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1933,9 +1973,15 @@ func TestLocalAgentQuestionPanel(t *testing.T) {
 			if action != "no_ui" && action != "no_panel" {
 				select {
 				case panel := <-shown:
-					var form agyForm
-					if panel.Name != tool.RequestUserInput || panel.CallID != "acp:panel" || panel.SessionID != id || json.Unmarshal(panel.Args, &form) != nil || len(form.Steps) != 2 ||
-						form.Steps[0].Type != "single_select" || form.Steps[1].Type != "multi_select" || form.Steps[1].Options[0] != (agyFormOption{Value: "1", Title: "Circle"}) || form.Steps[1].CustomField != "q2_other" {
+					var form acpForm
+					if tc.agent == "session" {
+						if !strings.HasPrefix(panel.CallID, "acp:form_") {
+							t.Fatalf("unbound form needs a unique ID, got %q", panel.CallID)
+						}
+						requestID = out.TurnID + ":" + panel.CallID
+					}
+					if panel.Name != tool.RequestUserInput || out.TurnID+":"+panel.CallID != requestID || panel.SessionID != id || json.Unmarshal(panel.Args, &form) != nil || len(form.Steps) != 2 ||
+						form.Steps[0].Type != "single_select" || form.Steps[1].Type != "multi_select" || form.Steps[1].Options[0] != (acpFormOption{Value: "1", Title: "Circle"}) || form.Steps[1].CustomField != "q2_other" {
 						t.Fatalf("wrong panel: %+v %s", panel, panel.Args)
 					}
 				case <-time.After(5 * time.Second):
@@ -1947,7 +1993,11 @@ func TestLocalAgentQuestionPanel(t *testing.T) {
 				if err != nil || req.Status != "waiting" || req.Deadline != nil {
 					t.Fatalf("cannot reopen pending question: %+v %v", req, err)
 				}
-				if _, err = e.Steer(ctx, SteerInput{SessionID: id, TurnID: out.TurnID, ClientMessageID: "ordinary", Text: "ordinary input"}); !errors.Is(err, acp.ErrSteerBlocked) {
+				blocked := acp.ErrSteerBlocked
+				if tc.agent != "agy" {
+					blocked = ErrTurnNotActive
+				}
+				if _, err = e.Steer(ctx, SteerInput{SessionID: id, TurnID: out.TurnID, ClientMessageID: "ordinary", Text: "ordinary input"}); !errors.Is(err, blocked) {
 					t.Fatalf("unexpected ordinary steer during elicitation: %v", err)
 				}
 				switch action {
@@ -1990,6 +2040,9 @@ func TestLocalAgentQuestionPanel(t *testing.T) {
 				}
 				for _, part := range msg.Parts {
 					if part.Type == store.ContentPartToolUse || part.Type == store.ContentPartToolResult || part.Type == store.ContentPartFormResult {
+						if action == "answer" && part.Type != store.ContentPartFormResult && (part.Name != questionName || out.TurnID+":"+part.CallID != requestID) {
+							t.Fatalf("missing native question identity: %+v", part)
+						}
 						order = append(order, part.Type)
 					}
 				}

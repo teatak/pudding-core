@@ -1839,10 +1839,10 @@ func TestAppendTurnOutputBeforeFinish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateTurnToolArguments(context.Background(), "turn_1", "call_1", json.RawMessage(`{"timezone":"UTC"}`)); err != nil {
+	if err := st.UpdateTurnToolCall(context.Background(), "turn_1", "call_1", "updated", json.RawMessage(`{"timezone":"UTC"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateTurnToolArguments(context.Background(), "turn_1", "missing", json.RawMessage(`{}`)); !errors.Is(err, store.ErrNotFound) {
+	if err := st.UpdateTurnToolCall(context.Background(), "turn_1", "missing", "updated", json.RawMessage(`{}`)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing tool update: %v", err)
 	}
 	if _, err := st.FinishTurn(context.Background(), store.FinishTurnInput{
@@ -1856,16 +1856,16 @@ func TestAppendTurnOutputBeforeFinish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := messageLabels(msgs), []string{"user:hello", "assistant:first", "assistant:builtin_time_get_current"}; !sameStrings(got, want) {
+	if got, want := messageLabels(msgs), []string{"user:hello", "assistant:first", "assistant:updated"}; !sameStrings(got, want) {
 		t.Fatalf("finish must not duplicate appended output: got %v want %v", got, want)
 	}
 	if msgs[1].Text != "first" || msgs[2].Kind != store.MessageKindToolUse {
 		t.Fatalf("unexpected appended messages: %+v", msgs)
 	}
-	if msgs[2].ID != before[2].ID || msgs[2].TurnIndex != before[2].TurnIndex || !msgs[2].CreatedAt.Equal(before[2].CreatedAt) || string(msgs[2].Parts[0].Args) != `{"timezone":"UTC"}` {
+	if msgs[2].ID != before[2].ID || msgs[2].TurnIndex != before[2].TurnIndex || !msgs[2].CreatedAt.Equal(before[2].CreatedAt) || msgs[2].Text != "updated" || msgs[2].Parts[0].Name != "updated" || string(msgs[2].Parts[0].Args) != `{"timezone":"UTC"}` {
 		t.Fatalf("tool arguments changed identity, order or failed to persist: %+v", msgs[2])
 	}
-	if err := st.UpdateTurnToolArguments(context.Background(), "turn_1", "call_1", json.RawMessage(`{}`)); !errors.Is(err, store.ErrNotFound) {
+	if err := st.UpdateTurnToolCall(context.Background(), "turn_1", "call_1", "updated", json.RawMessage(`{}`)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("finished turn accepted tool update: %v", err)
 	}
 	evs, err := st.EventsAfter(context.Background(), "sess_1", 0, 0)

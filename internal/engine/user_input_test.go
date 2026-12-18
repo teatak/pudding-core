@@ -255,6 +255,64 @@ func TestUserInputModelLoopAndCanonicalRecovery(t *testing.T) {
 	}
 }
 
+func TestUserInputWaitingACPHostDoesNotNeedPromptSteering(t *testing.T) {
+	e, db, _, sid := newTestEngine(t)
+	t.Cleanup(e.Stop)
+	ctx, cancel := context.WithTimeout(WithRequestSource(t.Context(), "desktop"), 5*time.Second)
+	defer cancel()
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "turn", UserMessageID: "initial", ClientMessageID: "initial", UserText: "ask"}); err != nil {
+		t.Fatal(err)
+	}
+	active := newActiveTurn("turn", cancel)
+	active.localAgent = true
+	active.stopAcceptingSteers()
+	e.running[sid] = active
+	turn := &LocalHostTurn{SessionID: sid, TurnID: "turn", Context: ctx, active: active, mu: &sync.Mutex{}, parts: &turnPartAccumulator{}}
+	shown := make(chan tool.Call, 1)
+	e.tools = &recordingToolRunner{
+		defs:   []provider.ToolDef{{Name: tool.RequestUserInput, Capability: store.ModeChat}},
+		result: tool.Result{Ok: true}, callFunc: func(call tool.Call) { shown <- call },
+	}
+	done := make(chan externalResponse, 1)
+	go func() {
+		reply, err := e.CallLocalHost(ctx, turn, tool.RequestUserInput, json.RawMessage(`{"title":"Test","type":"form","steps":[{"id":"word","type":"text_input","title":"Word"}]}`))
+		done <- externalResponse{result: reply, err: err}
+	}()
+	var requestID string
+	select {
+	case call := <-shown:
+		requestID = call.TurnID + ":" + call.CallID
+	case reply := <-done:
+		t.Fatalf("host did not wait for the question: %+v", reply)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := e.Steer(ctx, SteerInput{SessionID: sid, TurnID: "turn", ClientMessageID: "ordinary", Text: "ordinary"}); !errors.Is(err, ErrTurnNotActive) {
+		t.Fatalf("form must not open ordinary steering: %v", err)
+	}
+	answer := inputAnswer()
+	answer.Parts = []store.ContentPart{{Type: store.ContentPartFormResult, Title: "Test", Schema: json.RawMessage(`{"type":"form"}`), Result: json.RawMessage(`{"word":"确认"}`)}}
+	if _, err := e.ActOnUserInput(context.Background(), sid, requestID, answer); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("untrusted answer accepted: %v", err)
+	}
+	submission, err := e.ActOnUserInput(ctx, sid, requestID, answer)
+	if err != nil || submission.SubmitResult == nil || submission.Queued || submission.TurnID != "turn" {
+		t.Fatalf("answer did not stay in the current turn: %+v %v", submission, err)
+	}
+	reply := <-done
+	if reply.err != nil || !reply.result.Result.Ok || !strings.Contains(reply.result.Result.Content, `"status":"answered"`) || strings.Contains(reply.result.Result.Content, "确认") ||
+		len(reply.result.UserMessages) != 1 || reply.result.UserMessages[0] != answer.Text {
+		t.Fatalf("expected one separate user answer in host response: %+v", reply)
+	}
+	if len(active.steerNotify) != 0 || len(active.pendingSteers) != 0 {
+		t.Fatal("answer also triggered a follow-up prompt")
+	}
+	messages, err := db.ListMessages(ctx, sid, 0)
+	if err != nil || len(messages) != 4 || messages[2].Role != store.RoleTool || messages[3].ClientMessageID != "input-flow-"+requestID || messages[3].Parts[0].Type != store.ContentPartFormResult {
+		t.Fatalf("expected tool result followed by one user form: %+v %v", messages, err)
+	}
+}
+
 func TestLateUserInputRestoresCanonicalAndQueuesBehindOtherTurn(t *testing.T) {
 	for _, sqlite := range []bool{false, true} {
 		for _, drainCancelled := range []bool{false, true} {

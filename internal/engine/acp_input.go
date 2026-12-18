@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,54 +17,63 @@ import (
 	"github.com/teatak/pudding-core/internal/tool"
 )
 
-// agy supplies the display labels and wire values separately, including a
-// sibling free-text field for each question that allows an "Other" answer.
-type agyFormField struct {
+const acpAskQuestion = "acp.ask_question"
+
+func isACPQuestion(name string) bool {
+	return name == acpAskQuestion || name == agyAskQuestion
+}
+
+// ACP choice labels can differ from wire values. Some agents also supply
+// a sibling free-text field for each question allowing an "Other" answer.
+type acpFormField struct {
 	Type     string
 	Title    string
 	Enum     []string
 	OneOf    []struct{ Const, Title string }
 	AnyOf    []struct{ Const, Title string }
-	Items    *agyFormField
-	MinItems *int
-	MaxItems *int
+	Items    *acpFormField
+	MinItems *float64
+	MaxItems *float64
+	Minimum  *float64
+	Maximum  *float64
 }
 
-type agyFormOption struct {
-	Title string `json:"title"`
-	Value string `json:"value"`
+type acpFormOption struct {
+	Title string `json:"title,omitempty"`
+	Value any    `json:"value"`
 }
 
-type agyFormStep struct {
+type acpFormStep struct {
 	ID          string          `json:"id"`
 	Type        string          `json:"type"`
 	Title       string          `json:"title"`
 	Required    bool            `json:"required"`
-	Options     []agyFormOption `json:"options,omitempty"`
+	Options     []acpFormOption `json:"options,omitempty"`
 	CustomField string          `json:"customField,omitempty"`
 	CustomLabel string          `json:"customLabel,omitempty"`
-	Min         *int            `json:"min,omitempty"`
-	Max         *int            `json:"max,omitempty"`
+	Min         *float64        `json:"min,omitempty"`
+	Max         *float64        `json:"max,omitempty"`
+	Integer     bool            `json:"integer,omitempty"`
 }
 
-type agyForm struct {
+type acpForm struct {
 	Type  string        `json:"type"`
 	Title string        `json:"title"`
-	Steps []agyFormStep `json:"steps"`
+	Steps []acpFormStep `json:"steps"`
 }
 
-func agyQuestionForm(request acp.FormRequest) (*agyForm, error) {
+func acpQuestionForm(request acp.FormRequest) (*acpForm, error) {
 	var schema struct {
 		Type       string
-		Properties map[string]agyFormField
+		Properties map[string]acpFormField
 		Required   []string
 	}
 	if err := json.Unmarshal(request.Schema, &schema); err != nil || schema.Type != "object" || len(schema.Properties) == 0 {
-		return nil, errors.New("expected an Antigravity question form with fields")
+		return nil, errors.New("expected an ACP question form with fields")
 	}
-	form := &agyForm{Type: "form", Title: request.Message}
+	form := &acpForm{Type: "form", Title: request.Message}
 	keys := slices.Sorted(maps.Keys(schema.Properties))
-	// agy names questions q1, q2, ... . Keep the original question numbering.
+	// Keep numbered questions in order (q0, q1, …, q10).
 	slices.SortStableFunc(keys, func(a, b string) int {
 		number := func(key string) int {
 			n, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(key, "q"), "_other"))
@@ -77,7 +87,7 @@ func agyQuestionForm(request acp.FormRequest) (*agyForm, error) {
 			continue
 		}
 		field := schema.Properties[key]
-		step := agyFormStep{ID: key, Title: field.Title, Required: slices.Contains(schema.Required, key)}
+		step := acpFormStep{ID: key, Title: field.Title, Required: slices.Contains(schema.Required, key)}
 		if step.Title == "" {
 			step.Title = key
 		}
@@ -86,6 +96,12 @@ func agyQuestionForm(request acp.FormRequest) (*agyForm, error) {
 		}
 		choices := field.OneOf
 		switch field.Type {
+		case "boolean":
+			step.Type = "single_select"
+			step.Options = []acpFormOption{{Value: true}, {Value: false}}
+		case "integer", "number":
+			step.Type, step.Min, step.Max = "number_input", field.Minimum, field.Maximum
+			step.Integer = field.Type == "integer"
 		case "string":
 			step.Type = "text_input"
 		case "array":
@@ -95,15 +111,15 @@ func agyQuestionForm(request acp.FormRequest) (*agyForm, error) {
 			step.Type, step.Min, step.Max = "multi_select", field.MinItems, field.MaxItems
 			field, choices = *field.Items, field.Items.AnyOf
 		default:
-			return nil, fmt.Errorf("unsupported Antigravity question field type %q", field.Type)
+			return nil, fmt.Errorf("unsupported ACP question field type %q", field.Type)
 		}
 		for _, choice := range choices {
-			step.Options = append(step.Options, agyFormOption{Title: choice.Title, Value: choice.Const})
+			step.Options = append(step.Options, acpFormOption{Title: choice.Title, Value: choice.Const})
 		}
 		for _, choice := range field.Enum {
-			step.Options = append(step.Options, agyFormOption{Title: choice, Value: choice})
+			step.Options = append(step.Options, acpFormOption{Title: choice, Value: choice})
 		}
-		if len(step.Options) > 0 {
+		if len(choices)+len(field.Enum) > 0 {
 			if step.Type == "text_input" {
 				step.Type = "single_select"
 			}
@@ -122,7 +138,7 @@ func agyQuestionForm(request acp.FormRequest) (*agyForm, error) {
 
 // Send only fields from the originating ACP schema. The panel's title, summary,
 // and user_input_result metadata belong to Pudding's transcript.
-func (f *agyForm) answers(result json.RawMessage) (map[string]json.RawMessage, error) {
+func (f *acpForm) answers(result json.RawMessage) (map[string]json.RawMessage, error) {
 	var values map[string]json.RawMessage
 	if json.Unmarshal(result, &values) != nil || values == nil {
 		return nil, ErrEmptyInput
@@ -143,58 +159,72 @@ func (f *agyForm) answers(result json.RawMessage) (map[string]json.RawMessage, e
 		if !ok || string(raw) == "null" {
 			return nil, ErrEmptyInput
 		}
-		var selected []string
-		if step.Type == "multi_select" {
-			if json.Unmarshal(raw, &selected) != nil || (step.Min != nil && len(selected) < *step.Min) || (step.Max != nil && len(selected) > *step.Max) {
-				return nil, ErrEmptyInput
-			}
-		} else {
-			var value string
-			if json.Unmarshal(raw, &value) != nil {
-				return nil, ErrEmptyInput
-			}
-			selected = []string{value}
-		}
-		for _, value := range selected {
-			if len(step.Options) > 0 && !slices.ContainsFunc(step.Options, func(option agyFormOption) bool { return option.Value == value }) {
-				return nil, ErrEmptyInput
-			}
+		if !step.accepts(raw) {
+			return nil, ErrEmptyInput
 		}
 		out[step.ID] = raw
 	}
 	return out, nil
 }
 
-type pendingAgyForm struct {
-	schema  *agyForm
+func (step acpFormStep) accepts(raw json.RawMessage) bool {
+	inRange := func(n float64) bool {
+		return (step.Min == nil || n >= *step.Min) && (step.Max == nil || n <= *step.Max)
+	}
+	isOption := func(value any) bool {
+		return slices.ContainsFunc(step.Options, func(option acpFormOption) bool { return option.Value == value })
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	switch step.Type {
+	case "text_input":
+		_, ok := value.(string)
+		return ok
+	case "number_input":
+		n, ok := value.(float64)
+		return ok && inRange(n) && (!step.Integer || n == math.Trunc(n))
+	case "single_select":
+		return isOption(value)
+	case "multi_select":
+		selected, ok := value.([]any)
+		if !ok || !inRange(float64(len(selected))) {
+			return false
+		}
+		for _, choice := range selected {
+			if !isOption(choice) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+type pendingACPForm struct {
+	schema  *acpForm
 	content map[string]json.RawMessage
 	steer   *pendingSteer
 }
 
-func (e *Engine) requestAgyInput(ctx context.Context, sessionID, turnID string, request acp.FormRequest) (acp.FormResponse, error) {
+func (e *Engine) requestACPInput(ctx context.Context, sessionID, turnID, callID string, form *acpForm) (acp.FormResponse, error) {
 	cancelled := acp.FormResponse{Action: "cancel"}
-	if e.tools == nil || request.ToolCallID == "" {
-		return cancelled, errors.New("no input panel for this Antigravity question")
-	}
-	form, err := agyQuestionForm(request)
-	if err != nil {
-		return cancelled, err
-	}
 	args, err := json.Marshal(form)
 	if err != nil {
 		return cancelled, err
 	}
-	call := tool.Call{SessionID: sessionID, TurnID: turnID, CallID: "acp:" + request.ToolCallID, Name: tool.RequestUserInput, Args: args}
+	call := tool.Call{SessionID: sessionID, TurnID: turnID, CallID: callID, Name: tool.RequestUserInput, Args: args}
 	p := &pendingUserInput{UserInputRequest: UserInputRequest{
 		ID: turnID + ":" + call.CallID, SessionID: sessionID, TurnID: turnID, Title: form.Title, Args: args, Status: "waiting", nativeForm: true,
-	}, ctx: ctx, wake: make(chan struct{}, 1), agy: &pendingAgyForm{schema: form}}
+	}, ctx: ctx, wake: make(chan struct{}, 1), acp: &pendingACPForm{schema: form}}
 	display := e.showUserInput(ctx, call, p)
 	e.mu.Lock()
 	settleUserInputWait(p, time.Now())
 	if !display.Ok && p.Status == "waiting" {
 		p.Status = "failed"
 		e.mu.Unlock()
-		return cancelled, fmt.Errorf("could not display Antigravity question: %s", display.Content)
+		return cancelled, fmt.Errorf("could not display ACP question: %s", display.Content)
 	}
 	e.mu.Unlock()
 	select {
@@ -205,17 +235,17 @@ func (e *Engine) requestAgyInput(ctx context.Context, sessionID, turnID string, 
 	defer e.mu.Unlock()
 	settleUserInputWait(p, time.Now())
 	if p.Status == "answered" {
-		return acp.FormResponse{Action: "accept", Content: p.agy.content}, nil
+		return acp.FormResponse{Action: "accept", Content: p.acp.content}, nil
 	}
 	return cancelled, nil
 }
 
-func (e *Engine) applyAgyInput(sessionID, turnID, callID string) error {
+func (e *Engine) applyACPInput(sessionID, turnID, callID string) error {
 	e.mu.Lock()
 	p := e.inputRequests[sessionID+":"+turnID+":"+callID]
 	var answer *pendingSteer
-	if p != nil && p.agy != nil {
-		answer = p.agy.steer
+	if p != nil && p.acp != nil {
+		answer = p.acp.steer
 	}
 	e.mu.Unlock()
 	if answer != nil {
@@ -224,7 +254,7 @@ func (e *Engine) applyAgyInput(sessionID, turnID, callID string) error {
 	return nil
 }
 
-func (e *Engine) answerAgyInput(ctx context.Context, req *UserInputRequest, in UserInputAction) (*UserInputReply, error) {
+func (e *Engine) answerACPInput(ctx context.Context, req *UserInputRequest, in UserInputAction) (*UserInputReply, error) {
 	if !IsDesktopRequest(ctx) {
 		if err := e.CheckLocalAgentConversation(ctx, req.SessionID); err != nil {
 			return nil, err
@@ -243,7 +273,7 @@ func (e *Engine) answerAgyInput(ctx context.Context, req *UserInputRequest, in U
 			break
 		}
 	}
-	content, err := p.agy.schema.answers(form.Result)
+	content, err := p.acp.schema.answers(form.Result)
 	if err != nil {
 		return nil, err
 	}
@@ -256,9 +286,9 @@ func (e *Engine) answerAgyInput(ctx context.Context, req *UserInputRequest, in U
 	if err != nil {
 		return nil, err
 	}
-	p.Status, p.agy.content = "answered", content
+	p.Status, p.acp.content = "answered", content
 	if !stored.Duplicate {
-		p.agy.steer = &pendingSteer{messageID: stored.UserMessage.ID, event: stored.Event}
+		p.acp.steer = &pendingSteer{messageID: stored.UserMessage.ID, event: stored.Event}
 	}
 	p.wake <- struct{}{}
 	return &UserInputReply{Request: p.UserInputRequest, SubmitResult: &SubmitResult{
