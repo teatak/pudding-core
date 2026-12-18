@@ -4,16 +4,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/teatak/cart/v3"
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
 func (s *Server) registerRemote(app *cart.Engine) {
 	app.Route("/remote/access").GET(s.remoteAccess)
 	app.Route("/remote/models").GET(s.remoteModels)
+	app.Route("/remote/models/acp").GET(s.remoteACPModels)
+	app.Route("/remote/quota/acp").GET(s.remoteACPQuota)
 	app.Route("/remote/models/antigravity").GET(s.remoteAntigravityModels)
 	app.Route("/remote/quota/antigravity").GET(s.remoteAntigravityQuota)
 	app.Route("/remote/models/codex").GET(s.remoteCodexModels)
@@ -155,6 +159,13 @@ func remoteModelConfiguration(model store.ProviderModel) store.ProviderModel {
 	return model
 }
 
+// Keep launch arguments, environment and paths on the desktop. Listing
+// configured agents must not start any CLI processes.
+type remoteAgent struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"displayName"`
+}
+
 func (s *Server) remoteModels(c *cart.Context) error {
 	c.Response.Header().Set("Cache-Control", "no-store")
 	profiles, err := s.config.ListProviderProfiles(c.Request.Context())
@@ -170,7 +181,20 @@ func (s *Server) remoteModels(c *cart.Context) error {
 			}
 		}
 	}
-	c.JSON(http.StatusOK, map[string]any{"models": models})
+	response := map[string]any{"models": models}
+	agents, err := s.config.ListAgents()
+	if err != nil {
+		slog.Warn("cannot list remote ACP agents", "err", err)
+	} else {
+		available := []remoteAgent{}
+		for _, agent := range agents {
+			if agent.Enabled && agent.ID != acp.Provider {
+				available = append(available, remoteAgent{ID: agent.ID, DisplayName: agent.DisplayName})
+			}
+		}
+		response["agents"] = available
+	}
+	c.JSON(http.StatusOK, response)
 	return nil
 }
 

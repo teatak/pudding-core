@@ -77,9 +77,6 @@ func standardACPProvider(id string) bool {
 }
 
 func agentSourceAllowed(source, providerName string) bool {
-	if source == remoteConversationSource && providerName != "" {
-		return SupportsRemoteLocalAgent(providerName)
-	}
 	return isInteractiveAgentSource(source) || isACPProvider(providerName) && isTaskAgentSource(source)
 }
 
@@ -88,9 +85,27 @@ func interactiveAgentRequest(ctx context.Context) bool {
 	return isInteractiveAgentSource(source)
 }
 
-// Remote access is separate from ACP transport support.
-func SupportsRemoteLocalAgent(provider string) bool {
-	return provider == acp.Provider || provider == codexaccount.Provider
+// Check remote model selections before storing a reference to a local agent.
+// An actual launch always resolves the enabled profile through agentAdapter.
+func (e *Engine) SupportsRemoteLocalAgent(provider string) bool {
+	if provider == acp.Provider || provider == codexaccount.Provider {
+		return true
+	}
+	if !standardACPProvider(provider) {
+		return false
+	}
+	profiles, err := e.config.ListAgents()
+	if err != nil {
+		slog.Warn("remote ACP access disabled: cannot read profiles", "err", err)
+		return false
+	}
+	return slices.ContainsFunc(profiles, func(p config.AgentProfile) bool { return p.Enabled && p.ID == provider })
+}
+
+// Only the dedicated remote endpoints upgrade a paired request to an
+// interactive source. The adapter still resolves an enabled profile locally.
+func allowACPDiscovery(ctx context.Context, id string) bool {
+	return IsDesktopRequest(ctx) || ctx.Value(requestSourceKey{}) == remoteConversationSource && standardACPProvider(id)
 }
 
 var ErrLocalAgent = errors.New("local agent unavailable")
@@ -156,13 +171,13 @@ func (e *Engine) acpPaths(agent *acp.Agent) []string {
 
 // Discovery uses a disposable workspace without chat tools or prompts.
 func (e *Engine) ACPCatalog(ctx context.Context, providerID, modelID string) (acp.Catalog, error) {
-	if !IsDesktopRequest(ctx) {
+	if !allowACPDiscovery(ctx, providerID) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
 	return e.agentCatalog(ctx, providerID, modelID)
 }
 
-// The caller checks the desktop request or the accepted parent turn's source.
+// The caller checks the interactive request or the accepted parent turn's source.
 func (e *Engine) agentCatalog(ctx context.Context, providerID, modelID string) (acp.Catalog, error) {
 	adapter, err := e.agentAdapter(providerID)
 	if err != nil {

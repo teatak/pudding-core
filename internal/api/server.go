@@ -525,8 +525,8 @@ func (s *Server) createSession(c *cart.Context) error {
 		return nil
 	}
 	req.Provider = strings.TrimSpace(req.Provider)
-	if isRemoteLocalAgent(c.Request.Context(), req.Provider) && !engine.SupportsRemoteLocalAgent(req.Provider) ||
-		req.ExecutionModel != nil && isRemoteLocalAgent(c.Request.Context(), req.ExecutionModel.Provider) && !engine.SupportsRemoteLocalAgent(strings.TrimSpace(req.ExecutionModel.Provider)) {
+	ctx := c.Request.Context()
+	if s.remoteAgentDenied(ctx, req.Provider) || req.ExecutionModel != nil && s.remoteAgentDenied(ctx, req.ExecutionModel.Provider) {
 		return badRequest(c, "unsupported local agent")
 	}
 	req.Model = strings.TrimSpace(req.Model)
@@ -809,7 +809,7 @@ func (s *Server) patchSession(c *cart.Context) error {
 		return nil
 	}
 	if m := upd.ExecutionModel; m != nil && isRemoteLocalAgent(c.Request.Context(), m.Provider) {
-		if !engine.SupportsRemoteLocalAgent(strings.TrimSpace(m.Provider)) {
+		if !s.engine.SupportsRemoteLocalAgent(strings.TrimSpace(m.Provider)) {
 			return badRequest(c, "unsupported local agent")
 		}
 		if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(c.Request.Context()), id); err != nil {
@@ -822,7 +822,7 @@ func (s *Server) patchSession(c *cart.Context) error {
 			return badRequest(c, "provider is required")
 		}
 		if ctx := c.Request.Context(); isRemoteLocalAgent(ctx, provider) {
-			if !engine.SupportsRemoteLocalAgent(provider) {
+			if !s.engine.SupportsRemoteLocalAgent(provider) {
 				return badRequest(c, "unsupported local agent")
 			}
 			if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(ctx), id); err != nil {
@@ -1262,7 +1262,7 @@ func (s *Server) patchQueuedInput(c *cart.Context) error {
 			return s.fail(c, err)
 		}
 		if queued != nil && acp.IsProvider(queued.Provider) {
-			if !engine.SupportsRemoteLocalAgent(queued.Provider) {
+			if !s.engine.SupportsRemoteLocalAgent(queued.Provider) {
 				return badRequest(c, "unsupported local agent")
 			}
 			if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(ctx), id); err != nil {

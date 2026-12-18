@@ -49,7 +49,7 @@ func (s *Server) checkRemoteScheduleTarget(ctx context.Context, sessionID string
 		}
 		provider = session.Provider
 	}
-	if isRemoteLocalAgent(ctx, provider) && !engine.SupportsRemoteLocalAgent(provider) {
+	if s.remoteAgentDenied(ctx, provider) {
 		return engine.ErrLocalAgentDesktop
 	}
 	return nil

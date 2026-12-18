@@ -91,7 +91,7 @@ func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, mode
 	if e.localHostEndpoint == "" || s.ProjectID == "" {
 		return agentAdapter{}, fmt.Errorf("%w: local orchestration requires a supported agent and a project with Pudding tools", ErrProviderConfig)
 	}
-	if !interactiveAgentRequest(ctx) || !IsDesktopRequest(ctx) && !SupportsRemoteLocalAgent(name) {
+	if !interactiveAgentRequest(ctx) {
 		return agentAdapter{}, ErrLocalAgentDesktop
 	}
 	if executing && adapter.executor == nil {

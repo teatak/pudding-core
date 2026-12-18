@@ -79,9 +79,8 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 			if err != nil {
 				return nil, err
 			}
-			source, _ := local.Value(requestSourceKey{}).(string)
 			for _, agent := range agents {
-				if !agent.Enabled || !isACPProvider(agent.ID) || !agentSourceAllowed(source, agent.ID) {
+				if !agent.Enabled || !isACPProvider(agent.ID) {
 					continue
 				}
 				if agent.ID == acp.Provider {

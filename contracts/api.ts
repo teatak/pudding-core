@@ -1746,7 +1746,7 @@ export const remoteModels = z.object({ models: z.array(z.object({
   provider: z.string(), model: z.string(), label: z.string().optional(),
   providerLabel: z.string(), providerBrand: z.string().optional(), providerProtocol,
   configuration: providerModel,
-}))});
+})), agents: z.array(z.object({ id: z.string(), displayName: z.string() })).optional() });
 export const remoteChanged = z.object({deviceID: z.string().optional(), pairingID: z.string().optional()});
 export type RemoteModel = z.infer<typeof remoteModels>["models"][number];
 export type RemoteDevice = z.infer<typeof remoteDevice>;

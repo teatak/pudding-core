@@ -51,6 +51,8 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, test := range []struct{ method, path, body string }{
+		{"GET", "/remote/models/acp?provider=local_agent:codex", ""},
+		{"GET", "/remote/quota/acp?provider=local_agent:antigravity", ""},
 		{"GET", "/desktop/local-agent-catalog", ""},
 		{"GET", "/desktop/agents", ""},
 		{"POST", "/desktop/agents", "{}"},
@@ -355,7 +357,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Fatalf("legacy: %+v, ACP: %+v, connection test: %+v", legacy, catalog, probe)
 		}
 	})
-	t.Run("Qoder catalog and desktop conversation boundary", func(t *testing.T) {
+	t.Run("paired Qoder access follows the enabled desktop profile", func(t *testing.T) {
 		var saved config.AgentProfile
 		qoder := config.AgentProfile{DisplayName: "Qoder", Command: "qodercli", Args: []string{"--acp"}, Enabled: true}
 		var probe acp.Catalog
@@ -397,19 +399,58 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Fatalf("Qoder quota: %+v", quota)
 		}
 		choice := map[string]string{"provider": acp.QoderProvider, "model": catalog.Models[0].ID}
-		requestFrom(t, "remote", http.MethodPost, "/sessions", choice, http.StatusBadRequest, nil)
 		var session store.Session
-		requestFrom(t, "desktop", http.MethodPost, "/sessions", choice, http.StatusCreated, &session)
-		requestFrom(t, "remote", http.MethodPatch, "/sessions/"+session.ID, choice, http.StatusBadRequest, nil)
-		// A delayed run must not turn an unsupported remote request into a local one.
-		schedule := map[string]any{"name": "check", "prompt": "status", "schedule": map[string]string{"kind": "once", "timezone": "UTC"}, "delaySeconds": 60, "requestID": "new", "newSession": choice}
-		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, http.StatusForbidden, nil)
-		delete(schedule, "newSession")
-		schedule["sessionID"] = session.ID
-		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, http.StatusForbidden, nil)
+		requestFrom(t, "remote", http.MethodPost, "/sessions", choice, http.StatusCreated, &session)
+		schedule := map[string]any{"name": "check", "prompt": "status", "schedule": map[string]string{"kind": "once", "timezone": "UTC"}, "delaySeconds": 60, "requestID": "new", "sessionID": session.ID}
 		var task store.ScheduledTask
-		requestFrom(t, "desktop", "POST", "/scheduled-tasks", schedule, http.StatusCreated, &task)
-		requestFrom(t, "remote", "PATCH", "/scheduled-tasks/"+task.ID, map[string]any{"revision": task.Revision, "prompt": "change"}, http.StatusForbidden, nil)
+		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, http.StatusCreated, &task)
+		var remoteCatalog acp.Catalog
+		var remoteQuota acp.CreditQuota
+		requestFrom(t, "remote", "GET", "/remote/models/acp?provider=local_agent%3Aqoder&model=pro", nil, 200, &remoteCatalog)
+		requestFrom(t, "remote", "GET", "/remote/quota/acp?provider=local_agent%3Aqoder", nil, 200, &remoteQuota)
+		if !reflect.DeepEqual(selected, remoteCatalog) || !reflect.DeepEqual(quota, remoteQuota) {
+			t.Fatalf("remote selection or quota differs: %+v %+v", remoteCatalog, remoteQuota)
+		}
+		requestFrom(t, "remote", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 403, nil)
+		requestFrom(t, "remote", "GET", "/desktop/acp-quota?provider=local_agent:qoder", nil, 403, nil)
+		requestFrom(t, "remote", "GET", "/desktop/agents", nil, 403, nil)
+		requestFrom(t, "remote", "POST", "/sessions", map[string]string{"provider": "local_agent:unknown", "model": "test"}, 400, nil)
+		requestFrom(t, "remote", "PATCH", "/scheduled-tasks/"+task.ID, map[string]any{"revision": task.Revision, "prompt": "change"}, 200, nil)
+		requestFrom(t, "remote", "PATCH", "/sessions/"+session.ID, choice, 200, nil)
+		var run engine.ScheduledRunView
+		requestFrom(t, "remote", "POST", "/scheduled-tasks/"+task.ID+"/runs", map[string]string{"requestID": "manual"}, 202, &run)
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := eng.WaitSession(wait, session.ID); err != nil {
+			t.Fatal(err)
+		}
+		var completed struct{ Runs []engine.ScheduledRunView }
+		requestFrom(t, "remote", "GET", "/scheduled-tasks/"+task.ID+"/runs", nil, 200, &completed)
+		if len(completed.Runs) != 1 || completed.Runs[0].ID != run.ID || completed.Runs[0].Status != "completed" {
+			t.Fatalf("remote run failed: %+v", completed)
+		}
+		saved.Enabled = false
+		requestFrom(t, "desktop", "PATCH", "/desktop/agents/"+saved.ID, saved, 200, nil)
+		requestFrom(t, "remote", "POST", "/sessions", choice, 400, nil)
+		requestFrom(t, "remote", "GET", "/remote/models/acp?provider=local_agent:qoder", nil, 503, nil)
+		requestFrom(t, "remote", "GET", "/remote/quota/acp?provider=local_agent:qoder", nil, 400, nil)
+		requestFrom(t, "remote", "PATCH", "/sessions/"+session.ID, choice, 400, nil)
+		if raw := requestFrom(t, "remote", "GET", "/remote/models", nil, 200, nil); strings.Contains(raw, saved.ID) {
+			t.Fatal("disabled agent still appears in remote models")
+		}
+		// A delayed run must not turn a disabled profile into a local launch.
+		schedule["requestID"] = "disabled"
+		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, 403, nil)
+		delete(schedule, "sessionID")
+		schedule["newSession"] = choice
+		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, 403, nil)
+		requestFrom(t, "remote", "PATCH", "/scheduled-tasks/"+task.ID, map[string]any{"revision": task.Revision + 1, "prompt": "blocked"}, 403, nil)
+		requestFrom(t, "remote", "POST", "/scheduled-tasks/"+task.ID+"/runs", map[string]string{"requestID": "disabled"}, 403, nil)
+		requestFrom(t, "remote", "POST", "/sessions/"+session.ID+"/submit", map[string]string{"clientMessageID": "disabled", "text": "blocked"}, 400, nil)
+		requestFrom(t, "remote", "GET", "/sessions/"+session.ID, nil, 200, nil)
+		saved.Enabled = true
+		requestFrom(t, "desktop", "PATCH", "/desktop/agents/"+saved.ID, saved, 200, nil)
+		requestFrom(t, "remote", "GET", "/remote/models/acp?provider=local_agent:qoder", nil, 200, nil)
 		requestFrom(t, "desktop", "DELETE", "/desktop/agents/"+saved.ID, nil, 204, nil)
 		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
 		if _, err := ms.GetSession(ctx, session.ID); err != nil {
@@ -1091,6 +1132,18 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			}
 		}
 	})
+	// Newly enabled custom agents are available to paired browsers without launch details.
+	testACP.Env = map[string]string{"PRIVATE_VAR": "private-launch-value"}
+	var peer config.AgentProfile
+	requestFrom(t, "desktop", "POST", "/desktop/agents", testACP, 200, &peer)
+	requestFrom(t, "desktop", "POST", "/desktop/agents", config.AgentProfile{DisplayName: "Disabled", Command: "disabled-cli"}, 200, nil)
+	var index struct {
+		Agents []map[string]string `json:"agents"`
+	}
+	requestFrom(t, "remote", "GET", "/remote/models", nil, 200, &index)
+	if !reflect.DeepEqual(index.Agents, []map[string]string{{"id": peer.ID, "displayName": testACP.DisplayName}}) {
+		t.Fatalf("remote profile list exposes extra fields or disabled agents: %+v", index)
+	}
 	for _, source := range []string{"desktop", "remote"} {
 		t.Run(source, func(t *testing.T) {
 			request := func(method, path string, body any, expected int, dst any) string {
@@ -1138,6 +1191,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			}
 			request(http.MethodPost, selectPath, map[string]string{"id": accountID}, http.StatusOK, nil)
 			for _, test := range []struct{ provider, model, catalog, option, output, approvalOutput string }{
+				{peer.ID, "flash", "/remote/models/acp?provider=" + peer.ID, "allow-this", "flash/", "allow-this"},
 				{acp.Provider, "flash", "/remote/models/antigravity", "allow-this", "flash/", "allow-this"},
 				{codexaccount.Provider, "fixture-model", "/remote/models/codex", "accept", "fixture reply", "approval decision accept"},
 			} {

@@ -349,6 +349,23 @@ func (e *Engine) RunScheduledTask(ctx context.Context, id, requestID string) (*S
 			break
 		}
 	}
+	// Run now uses the paired browser session. Keep the original request source
+	// for API, Antigravity and Codex tasks, and leave timer runs unchanged.
+	if ctx.Value(requestSourceKey{}) == "remote" {
+		target, err := e.store.GetSession(ctx, t.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		if standardACPProvider(target.Provider) {
+			if !e.SupportsRemoteLocalAgent(target.Provider) {
+				return nil, ErrLocalAgentDesktop
+			}
+			ctx = AllowRemoteConversation(ctx)
+			if err := e.checkLocalAgentConversation(ctx, target.ID, target.Provider); err != nil {
+				return nil, err
+			}
+		}
+	}
 	_, active, err := e.scheduledTaskLatest(ctx, id)
 	if err != nil {
 		return nil, err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/acp"
@@ -122,8 +123,16 @@ func writeAgentCatalog(c *cart.Context, catalog acp.Catalog, err error) error {
 }
 
 func (s *Server) acpQuota(c *cart.Context) error {
+	return s.writeACPQuota(c, c.Request.Context())
+}
+
+func (s *Server) remoteACPQuota(c *cart.Context) error {
+	return s.writeACPQuota(c, engine.AllowRemoteConversation(c.Request.Context()))
+}
+
+func (s *Server) writeACPQuota(c *cart.Context, ctx context.Context) error {
 	c.Response.Header().Set("Cache-Control", "no-store")
-	quota, err := s.engine.ACPQuota(c.Request.Context(), c.Request.URL.Query().Get("provider"))
+	quota, err := s.engine.ACPQuota(ctx, c.Request.URL.Query().Get("provider"))
 	if err != nil {
 		return quotaFailure(c, err)
 	}
@@ -161,6 +170,27 @@ func quotaFailure(c *cart.Context, err error) error {
 		code = "local_agent_quota_cli_too_old"
 	}
 	c.JSON(http.StatusBadGateway, map[string]string{"error": code})
+	return nil
+}
+
+func (s *Server) remoteACPModels(c *cart.Context) error {
+	c.Response.Header().Set("Cache-Control", "no-store")
+	query := c.Request.URL.Query()
+	catalog, err := s.engine.ACPCatalog(engine.AllowRemoteConversation(c.Request.Context()), query.Get("provider"), query.Get("model"))
+	if errors.Is(err, engine.ErrLocalAgentDesktop) {
+		return localAgentFailure(c, err)
+	}
+	if err != nil {
+		// CLI errors may include local paths, command lines or sign-in URLs.
+		var rpc *acp.RPCError
+		if errors.As(err, &rpc) && rpc.Code == -32000 {
+			c.JSON(http.StatusBadRequest, map[string]string{"error": "local_agent_auth_required"})
+		} else {
+			c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "local_agent_unavailable"})
+		}
+		return nil
+	}
+	c.JSON(http.StatusOK, catalog)
 	return nil
 }
 
@@ -214,6 +244,10 @@ func (s *Server) remoteCodexModels(c *cart.Context) error {
 
 func isRemoteLocalAgent(ctx context.Context, provider string) bool {
 	return !engine.IsDesktopRequest(ctx) && acp.IsProvider(provider)
+}
+
+func (s *Server) remoteAgentDenied(ctx context.Context, provider string) bool {
+	return isRemoteLocalAgent(ctx, provider) && !s.engine.SupportsRemoteLocalAgent(strings.TrimSpace(provider))
 }
 
 func isLocalAgentFailure(err error) bool {

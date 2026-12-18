@@ -44,9 +44,9 @@ func (e *Engine) LocalAgentQuota(ctx context.Context, refresh bool) (acp.QuotaSn
 	return snapshot, nil
 }
 
-// ACP account queries are local, opt-in and only use a saved, enabled profile.
+// Quota queries use the saved, enabled profile on the host computer.
 func (e *Engine) ACPQuota(ctx context.Context, provider string) (acp.CreditQuota, error) {
-	if !IsDesktopRequest(ctx) {
+	if !allowACPDiscovery(ctx, provider) {
 		return acp.CreditQuota{}, ErrLocalAgentDesktop
 	}
 	if provider != acp.QoderProvider && provider != acp.QoderCNProvider {

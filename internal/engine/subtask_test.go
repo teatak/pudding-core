@@ -238,27 +238,31 @@ func TestStandardACPSubsessionDispatch(t *testing.T) {
 	eng, st, _ := newCollaborationEngine(t, mock.New())
 	eng.attachmentHome = t.TempDir()
 	custom := saveTestACP(t, st, buildLocalAgentFixture(t))
-	parent := &resolvedModel{providerName: "mock", model: "model", config: provider.ModelConfig{ConversationSource: "desktop"}}
+	parent := &resolvedModel{providerName: "mock", model: "model"}
 	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
 	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate"}); err != nil {
 		t.Fatal(err)
 	}
-	providers, err := eng.childModelChoices(ctx, "root", "*")
-	if err != nil || !slices.Contains(providers, custom) {
-		t.Fatalf("custom ACP missing: %v %v", providers, err)
-	}
 	args := childDispatch{Title: "Review", Prompt: "review", Provider: custom, Model: "pro"}
-	child, err := eng.dispatchChild(ctx, "root", "parent", "custom", args, store.ModeWork)
-	if err != nil {
-		t.Fatal(err)
+	for _, source := range []string{"desktop", remoteConversationSource} {
+		parent.config.ConversationSource = source
+		providers, err := eng.childModelChoices(ctx, "root", "*")
+		if err != nil || !slices.Contains(providers, custom) {
+			t.Fatalf("%s custom ACP missing: %v %v", source, providers, err)
+		}
+		child, err := eng.dispatchChild(ctx, "root", "parent", "custom_"+source, args, store.ModeWork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Wait()
+		page, err := st.ListTurnsPage(ctx, child.ID, "", 1)
+		if err != nil || len(page.Turns) != 1 || page.Turns[0].Status != store.TurnCompleted || page.Turns[0].Provider != custom || page.Turns[0].Model != "pro" {
+			t.Fatalf("%s custom ACP child turn: %+v %v", source, page, err)
+		}
 	}
-	eng.Wait()
-	page, err := st.ListTurnsPage(ctx, child.ID, "", 1)
-	if err != nil || len(page.Turns) != 1 || page.Turns[0].Status != store.TurnCompleted || page.Turns[0].Provider != custom || page.Turns[0].Model != "pro" {
-		t.Fatalf("explicit custom ACP child turn: %+v %v", page, err)
-	}
-	parent.config.ConversationSource = remoteConversationSource
-	providers, err = eng.childModelChoices(ctx, "root", "*")
+	// A raw remote source has not been admitted as a paired conversation.
+	parent.config.ConversationSource = "remote"
+	providers, err := eng.childModelChoices(ctx, "root", "*")
 	if err != nil || slices.Contains(providers, custom) {
 		t.Fatalf("unexpected remote child choices: %v %v", providers, err)
 	}
