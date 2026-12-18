@@ -27,6 +27,7 @@ import (
 	"github.com/teatak/pudding-core/internal/home"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
+	"github.com/teatak/pudding-core/internal/sessionworkspace"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
 )
@@ -386,7 +387,20 @@ func (e *Engine) localCWD(ctx context.Context, sess *store.Session) (string, err
 	return e.localWorkspace(sess.ID), nil
 }
 func (e *Engine) localWorkspace(id string) string {
-	return home.LocalAgentWorkspacePath(e.attachmentHome, id)
+	return home.SessionWorkspacePath(e.attachmentHome, id)
+}
+
+func (e *Engine) prepareLocalWorkspace(ctx context.Context, sessionID, turnID string, mode store.AgentMode) error {
+	if mode == store.ModeCode {
+		// Apply the same rules as project tools. A CLI still needs a private
+		// cwd when session/turn directories already satisfy the Code grant.
+		workspace, err := e.SessionWorkspace(ctx, sessionID, turnID, sessionworkspace.ScratchEnsure)
+		if err != nil || workspace.ScratchRoot != "" {
+			return err
+		}
+	}
+	_, err := home.PrepareSessionWorkspace(e.attachmentHome, sessionID)
+	return err
 }
 
 func (e *Engine) localDuplicate(ctx context.Context, in SubmitInput) (*SubmitResult, error) {
@@ -1303,7 +1317,15 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			}
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
 			if !agy && parts.execution == nil {
-				return e.requestAgentPermission(permissionCtx, id, turnID, agent.Name, "acp:"+p.ToolCall.ToolCallID, p, nil)
+				// A permission prompt may use a different title from its tool row.
+				outputMu.Lock()
+				name := calls[p.ToolCall.ToolCallID].Name
+				outputMu.Unlock()
+				if name == "" {
+					name = strings.TrimPrefix(agent.Provider, "local_agent:") + "." + p.ToolCall.Kind
+				}
+				call := tool.Call{SessionID: id, TurnID: turnID, CallID: "acp:" + p.ToolCall.ToolCallID, Name: name}
+				return e.requestStandardACPPermission(permissionCtx, call, r.hostSecret, agent.Name, p)
 			}
 			return e.requestLocalPermission(permissionCtx, id, turnID, r.hostSecret, p)
 		}, Elicit: func(formCtx context.Context, form acp.FormRequest) (acp.FormResponse, error) {

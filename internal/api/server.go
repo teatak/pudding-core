@@ -1028,8 +1028,8 @@ func (s *Server) cancelSessionWork(ctx context.Context, id string) ([]*store.Ses
 func (s *Server) releaseSessionResources(ctx context.Context, id string, removeScratch bool) {
 	s.engine.ReleaseSessionResources(id)
 	if removeScratch {
-		if err := home.RemoveCodeScratch(s.home, id); err != nil {
-			slog.Warn("remove session code scratch failed", "sessionID", id, "err", err)
+		if err := home.RemoveSessionWorkspace(s.home, id); err != nil {
+			slog.Warn("remove session workspace failed", "sessionID", id, "err", err)
 		}
 		if err := home.RemoveSessionArtifacts(s.home, id); err != nil {
 			slog.Warn("remove session artifacts failed", "sessionID", id, "err", err)

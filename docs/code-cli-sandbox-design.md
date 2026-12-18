@@ -113,7 +113,7 @@ direct runner 都按该合并值解析可执行文件,因此从 Finder 启动 El
 第一版使用独立的 Darwin runner 生成逐次执行的 Seatbelt profile:
 
 - Project roots:可读写。
-- 没有 Project/turn grant 时,session 隔离的 Pudding Code 临时工作区作为唯一
+- 没有项目、会话或本轮授权目录时，独立的会话工作区作为唯一
   Project root,可读写。
 - Pudding 管理的命令临时目录和构建缓存:可读写。
 - `TMPDIR` / `TMP` / `TEMP` 指向 Pudding 管理的私有临时目录;不开放共享 `/tmp`。
@@ -149,6 +149,8 @@ macOS Seatbelt 将 `0.0.0.0` bind 也归入 `localhost` 规则,无法在保留�
 Windows 的启用条件见第 2 节。沙箱不可用时拒绝请求，不自动降级到宿主机。
 
 ### 临时产物与审批诊断
+
+无项目时的默认工作目录和会话文件保存在 [会话工作区](agent-modes-design.md)，与下述临时目录分开管理。
 
 首次使用命令或临时文件时，Core 在系统临时目录下创建 `pudding-<随机后缀>/<会话 ID>`。
 前后台命令的 `TMPDIR`、`TMP`、`TEMP` 指向该目录，文件工具通过 `scope="temp"` 和相对路径访问。
@@ -294,7 +296,7 @@ clean filters。免弹窗不意味着任务授权:模型只应在用户要求提
 - 已运行后台进程不受后续权限变化影响。
 - 只有明确需要项目外路径、系统工具或用户凭证的命令在批准后绕过沙箱。
 - 仅需确认的风险命令批准后仍在沙箱内运行。
-- 无 Project 的 Code session 使用隔离临时工作区,且删除 session 时清理。
+- 没有其他授权目录的 Code 会话使用独立工作区，永久删除会话时清理。
 - `full` 保持无沙箱执行语义。
 - 沙箱不可用或策略生成失败时明确失败,不静默降级。
 

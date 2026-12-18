@@ -118,7 +118,7 @@ func TestCodeScratchLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(homeDir, "temp", ".code", "sess_code_1")
+	want := filepath.Join(homeDir, "workspaces", "sess_code_1")
 	want, err = filepath.EvalSymlinks(want)
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +129,7 @@ func TestCodeScratchLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(path, "main.go"), []byte("package main\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := RemoveCodeScratch(homeDir, "sess_code_1"); err != nil {
+	if err := RemoveSessionWorkspace(homeDir, "sess_code_1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -139,8 +139,8 @@ func TestCodeScratchLifecycle(t *testing.T) {
 
 func TestCodeScratchSanitizesUnexpectedSessionID(t *testing.T) {
 	homeDir := t.TempDir()
-	path := CodeScratchPath(homeDir, "../outside")
-	root := filepath.Join(homeDir, "temp", ".code")
+	path := SessionWorkspacePath(homeDir, "../outside")
+	root := filepath.Join(homeDir, "workspaces")
 	if path == "" || filepath.Dir(path) != root {
 		t.Fatalf("unsafe scratch path: %q", path)
 	}
@@ -149,10 +149,7 @@ func TestCodeScratchSanitizesUnexpectedSessionID(t *testing.T) {
 func TestCodeScratchRejectsSymlinkedManagedRoot(t *testing.T) {
 	homeDir := t.TempDir()
 	outside := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(homeDir, "temp"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(homeDir, "temp", ".code")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(homeDir, "workspaces")); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	outsideSession := filepath.Join(outside, "sess_code_1")
@@ -167,10 +164,45 @@ func TestCodeScratchRejectsSymlinkedManagedRoot(t *testing.T) {
 	if _, err := PrepareCodeScratch(homeDir, "sess_code_1"); err == nil {
 		t.Fatal("symlinked scratch root should be rejected")
 	}
-	if err := RemoveCodeScratch(homeDir, "sess_code_1"); err == nil {
+	if err := RemoveSessionWorkspace(homeDir, "sess_code_1"); err == nil {
 		t.Fatal("cleanup through a symlinked scratch root should be rejected")
 	}
 	if data, err := os.ReadFile(marker); err != nil || string(data) != "keep" {
 		t.Fatalf("outside file changed: %q %v", data, err)
+	}
+}
+
+func TestAgentAndCodeShareSessionWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	const id = "sess_qoder"
+	path, err := PrepareSessionWorkspace(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != filepath.Join(dir, "workspaces", id) {
+		t.Fatalf("inconsistent workspace: %q", path)
+	}
+	writeLayoutFile(t, filepath.Join(path, ".qoder", "settings.local.json"), "grant")
+	writeLayoutFile(t, filepath.Join(path, "answer.txt"), "42")
+	if _, ok, err := ExistingCodeScratch(dir, id); err != nil || ok {
+		t.Fatalf("agent-only directory exposed to project tools: %v %v", ok, err)
+	}
+	code, err := PrepareCodeScratch(dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"answer.txt": "42", ".qoder/settings.local.json": "grant"} {
+		if got, err := os.ReadFile(filepath.Join(code, name)); err != nil || string(got) != want {
+			t.Fatalf("%s: %q %v", name, got, err)
+		}
+	}
+	if existing, ok, err := ExistingCodeScratch(dir, id); err != nil || !ok || existing != code {
+		t.Fatalf("reopen: %q %v %v", existing, ok, err)
+	}
+	if err := RemoveSessionWorkspace(dir, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("workspace retained: %v", err)
 	}
 }

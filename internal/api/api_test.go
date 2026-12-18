@@ -4201,6 +4201,13 @@ func TestArchiveSessionHidesRestoresAndExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	grant := filepath.Join(scratch, ".qoder", "settings.local.json")
+	if err := os.Mkdir(filepath.Dir(grant), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(grant, []byte("allow"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	doRequest := func(method, target string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
 		req.Header.Set("Authorization", "Bearer "+testToken)
@@ -4228,6 +4235,9 @@ func TestArchiveSessionHidesRestoresAndExpires(t *testing.T) {
 	if _, err := ms.GetSession(ctx, sessionID); err != nil {
 		t.Fatalf("restored session unavailable: %v", err)
 	}
+	if b, err := os.ReadFile(grant); err != nil || string(b) != "allow" {
+		t.Fatalf("lost CLI permission on restore: %s %v", b, err)
+	}
 	if recorder := doRequest(http.MethodPost, "/sessions/"+sessionID+"/archive"); recorder.Code != http.StatusOK {
 		t.Fatalf("second archive status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -4240,6 +4250,12 @@ func TestArchiveSessionHidesRestoresAndExpires(t *testing.T) {
 	}
 	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
 		t.Fatalf("expired archive scratch still exists: %v", err)
+	}
+	if _, err := home.PrepareSessionWorkspace(homeDir, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, granted, err := home.ExistingCodeScratch(homeDir, sessionID); err != nil || granted {
+		t.Fatalf("deleted session retained its Code grant: %v %v", granted, err)
 	}
 }
 

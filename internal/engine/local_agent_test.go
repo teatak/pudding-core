@@ -545,6 +545,9 @@ func TestLocalAgentQoder(t *testing.T) {
 		if err != nil || state.LastTurnID != out.TurnID || state.AgentSessionID == "" || !state.Image || state.ContextUsed != 123 {
 			t.Fatalf("state: %+v %v", state, err)
 		}
+		if state.CWD != filepath.Join(e.attachmentHome, "workspaces", sid) {
+			t.Fatalf("%s uses unexpected cwd %s", providerID, state.CWD)
+		}
 		want := map[string]string{acp.QoderProvider: "qodercli", acp.QoderCNProvider: "qoderclicn"}[providerID]
 		if want != "" && filepath.Base(state.Executable) != want+filepath.Ext(binary) {
 			t.Fatalf("unexpected executable for %s: %s", providerID, state.Executable)
@@ -581,7 +584,7 @@ func TestLocalAgentQoder(t *testing.T) {
 		t.Fatal("lost Qoder context")
 	}
 
-	// Even in full Pudding access mode, a native ACP prompt waits for an
+	// Even in full access mode, an unknown native ACP prompt waits for an
 	// explicit option. Stopping while it waits must clear the approval.
 	for _, choice := range []string{"allow-this", "deny-this", "stop"} {
 		out, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: choice, Text: "permission-test"})
@@ -1172,6 +1175,10 @@ func TestLocalAgentConversation(t *testing.T) {
 func TestNativeAgentCommandReview(t *testing.T) {
 	e, db, _ := newCodexFixtureEngine(t)
 	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	path := os.Getenv("PATH")
+	useQoderFixture(t, db, e.localAgentPaths[0])
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+path)
+	agyReview := &store.ApprovalModel{Enabled: true, Provider: acp.Provider, Model: "flash"}
 	for _, tc := range []struct {
 		name, provider, model, callID, option, decision string
 		reviewer                                        *store.ApprovalModel
@@ -1180,12 +1187,12 @@ func TestNativeAgentCommandReview(t *testing.T) {
 		{"codex asks user", codexaccount.Provider, "fixture-model", "codex:fixture-item", "accept", "ask", &store.ApprovalModel{Enabled: true}},
 		{"agy allows once", acp.Provider, "flash", "acp:fixture-call", "allow-this", "allow", &store.ApprovalModel{Enabled: true}},
 		{"qoder asks user", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "", nil},
+		{"qoder with agy reviewer", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "allow", agyReview},
+		{"qoder with codex asking user", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "ask", &store.ApprovalModel{Enabled: true, Provider: codexaccount.Provider, Model: "fixture-model"}},
+		{"qoder with no separate reviewer", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "", &store.ApprovalModel{Enabled: true}},
 		{"agy without review", acp.Provider, "flash", "acp:fixture-call", "allow-this", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.provider == acp.QoderProvider {
-				useQoderFixture(t, db, e.localAgentPaths[0])
-			}
 			ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 15*time.Second)
 			defer cancel()
 			sid := store.NewID("s")
@@ -1259,6 +1266,110 @@ func TestNativeAgentCommandReview(t *testing.T) {
 				t.Fatalf("incorrect review: %+v", saved.Review)
 			}
 		})
+	}
+}
+
+func TestStandardACPApprovalModes(t *testing.T) {
+	binary := buildLocalAgentFixture(t)
+	db := storetest.New(t)
+	useQoderFixture(t, db, binary)
+	e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(t.TempDir()))
+	e.localAgentPaths = []string{binary}
+	t.Cleanup(func() { e.Stop(); e.Wait() })
+	reviewer := &store.ApprovalModel{Enabled: true, Provider: acp.Provider, Model: "flash"}
+	for _, tc := range []struct {
+		mode              store.ApprovalMode
+		operation, choice string
+	}{
+		{store.ApprovalAsk, "command", "deny-this"},
+		{store.ApprovalAsk, "edit", "deny-this"},
+		{store.ApprovalAuto, "edit", "allow-this"},
+		{store.ApprovalFull, "edit", "allow-this"},
+		{store.ApprovalFull, "command", "allow-this"},
+	} {
+		t.Run(string(tc.mode)+"/"+tc.operation, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 10*time.Second)
+			defer cancel()
+			sid := store.NewID("s")
+			if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: acp.QoderProvider, Model: "flash", ApprovalMode: tc.mode, ApprovalModel: reviewer}); err != nil {
+				t.Fatal(err)
+			}
+			sent, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "one", Text: tc.operation + "-permission-test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Cancel(sid)
+			if tc.mode == store.ApprovalAsk {
+				req := waitAssistantTaskApproval(t, e, sid)
+				if _, err := e.ResolveLocalPermission(ctx, sid, req.ID, tc.choice); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := e.WaitSession(ctx, sid); err != nil {
+				t.Fatalf("%v, pending: %+v", err, e.PendingApprovals(sid))
+			}
+			turn, err := db.GetConversationTurn(ctx, sid, sent.TurnID)
+			if err != nil || turn.Status != store.TurnCompleted {
+				t.Fatalf("%+v %v", turn, err)
+			}
+			var response string
+			var approval *event.ToolApproval
+			for _, m := range turn.Messages {
+				if m.Role == store.RoleAssistant {
+					response += store.TextFromParts(m.Parts)
+				}
+				for _, p := range m.Parts {
+					if p.Type == store.ContentPartToolResult {
+						approval = p.Approval
+					}
+				}
+			}
+			if !strings.Contains(response, `"optionId":"`+tc.choice+`"`) {
+				t.Fatalf("wrong option: %s", response)
+			}
+			switch tc.mode {
+			case store.ApprovalAsk:
+				if approval == nil || approval.Source != "user" || approval.Status != "denied" || approval.Review != nil {
+					t.Fatalf("manual: %+v", approval)
+				}
+			case store.ApprovalAuto:
+				if approval == nil || approval.Source != "model" || approval.Review == nil || approval.Review.Decision != "allow" {
+					t.Fatalf("model review: %+v", approval)
+				}
+			case store.ApprovalFull:
+				if approval != nil {
+					t.Fatalf("unexpected review: %+v", approval)
+				}
+			}
+		})
+	}
+}
+
+func TestStandardACPFileAndCommandScope(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{CWD: root}}})
+	if err := os.WriteFile(filepath.Join(root, "test.txt"), []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		kind  string
+		input map[string]string
+		want  bool
+	}{
+		{"read", map[string]string{"path": "test.txt"}, true},
+		{"edit", map[string]string{"file_path": "test.txt", "old_string": "test", "new_string": "sample"}, true},
+		{"edit", map[string]string{"path": filepath.Join(outside, "new.txt"), "content": "hello"}, false},
+		{"edit", map[string]string{"path": "test.txt", "grant": "always"}, false},
+		{"edit", map[string]string{"path": "test.txt"}, false},
+		{"execute", map[string]string{"command": "pwd", "cwd": outside}, false},
+		{"execute", map[string]string{"command": "pwd", "extraPermission": "network"}, false},
+		{"other", map[string]string{"command": "pwd"}, false},
+	} {
+		call := tool.Call{}
+		risk, ok := prepareStandardACP(ctx, &call, []string{root}, acp.Update{Kind: tc.kind, RawInput: mustJSON(tc.input)})
+		if ok != tc.want || ok && (len(risk.Paths) != 1 || filepath.Base(risk.Paths[0]) != "test.txt" || !json.Valid(call.Args)) {
+			t.Fatalf("%s %v: risk=%+v ok=%v", tc.kind, tc.input, risk, ok)
+		}
 	}
 }
 
@@ -1603,7 +1714,16 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 		e.MarkLocalHostInitialized("cn")
 		check(true)
 		turn.Context = ctx
+		check(true) // The same authenticated host is trusted in ordinary ACP chats.
+		p.ToolCall.Kind = "execute"
 		check(false)
+		p.ToolCall.Kind = "other"
+		p.ToolCall.Name = "mcp_call"
+		check(true)
+		p.ToolCall.Name = ""
+		p.ToolCall.RawInput = json.RawMessage(`{"toolName":"mcp__pudding__run_tool","arguments":{}}`)
+		check(false)
+		p.ToolCall.RawInput = json.RawMessage(`{"toolName":"mcp__pudding_host__run_tool","arguments":{}}`)
 		turn.Context = context.WithValue(ctx, executionKey{}, flow)
 		p.ToolCall.Name = "run_command"
 		check(false)

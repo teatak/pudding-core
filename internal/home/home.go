@@ -6,6 +6,7 @@ package home
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -65,137 +66,170 @@ func SkillsPath(dir string) string { return filepath.Join(dir, "skills") }
 
 func TempPath(dir string) string { return filepath.Join(dir, "temp") }
 
-// CodeScratchPath returns the session-isolated workspace used by Code mode
-// when the session is not bound to a Project.
-func CodeScratchPath(dir, sessionID string) string {
-	dir = strings.TrimSpace(dir)
-	sessionID = strings.TrimSpace(sessionID)
-	if dir == "" || sessionID == "" {
+// SessionWorkspacePath is the stable default cwd for local CLIs and projectless Code.
+// It is distinct from the disposable OS temp directory used by commands.
+func SessionWorkspacePath(dir, id string) string {
+	if strings.TrimSpace(dir) == "" || strings.TrimSpace(id) == "" {
 		return ""
 	}
-	return filepath.Join(TempPath(dir), ".code", safePathComponent(sessionID))
+	return filepath.Join(dir, "workspaces", safePathComponent(id))
 }
 
-func PrepareCodeScratch(dir, sessionID string) (string, error) {
-	if strings.TrimSpace(dir) == "" || strings.TrimSpace(sessionID) == "" {
-		return "", errors.New("home: code scratch requires home and session id")
+func OpenSessionWorkspace(dir, id string) (*os.Root, error) {
+	if SessionWorkspacePath(dir, id) == "" {
+		return nil, os.ErrNotExist
 	}
-	base, err := codeScratchBase(dir, true)
+	return OpenExistingArtifactRoot(dir, "workspaces", safePathComponent(id))
+}
+
+func PrepareSessionWorkspace(dir, id string) (string, error) {
+	path := SessionWorkspacePath(dir, id)
+	if path == "" {
+		return "", errors.New("home: workspace requires home and session id")
+	}
+	root, err := openArtifactRoot(dir, true, "workspaces", safePathComponent(id))
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(base, safePathComponent(sessionID))
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return "", fmt.Errorf("home: prepare code scratch: %w", err)
-	}
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", errors.New("home: code scratch must be a directory, not a symlink")
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", fmt.Errorf("home: resolve code scratch: %w", err)
-	}
-	if !pathWithin(resolved, base) {
-		return "", errors.New("home: code scratch escapes temp directory")
-	}
-	return resolved, nil
+	root.Close()
+	return path, nil
 }
 
-// ExistingCodeScratch returns the validated session scratch directory without
-// creating it. The boolean is false when the session has not used one yet.
-func ExistingCodeScratch(dir, sessionID string) (string, bool, error) {
-	if strings.TrimSpace(dir) == "" || strings.TrimSpace(sessionID) == "" {
+// Keep the Code grant outside the directory the agent can edit. A chat-only
+// CLI working directory must not by itself authorize project file APIs.
+const workspaceMeta = "workspace-meta"
+
+// WorkspacePreviousPaths maps old absolute roots to their relative locations
+// in the session workspace. The keys are for link resolution, never for I/O.
+func WorkspacePreviousPaths(dir, id string) (map[string]string, error) {
+	meta, err := OpenExistingArtifactRoot(dir, "data", workspaceMeta, safePathComponent(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer meta.Close()
+	b, err := meta.ReadFile("paths.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths map[string]string
+	err = json.Unmarshal(b, &paths)
+	return paths, err
+}
+
+// TODO(2027-02-18): remove this writer with the one-time migration.
+// Existing links still need the reader after that date.
+func RecordWorkspaceMove(dir, id, from, prefix string) error {
+	paths, err := WorkspacePreviousPaths(dir, id)
+	if err != nil {
+		return err
+	}
+	if paths == nil {
+		paths = make(map[string]string)
+	}
+	paths[from] = prefix
+	b, err := json.Marshal(paths)
+	if err != nil {
+		return err
+	}
+	meta, err := openArtifactRoot(dir, true, "data", workspaceMeta, safePathComponent(id))
+	if err != nil {
+		return err
+	}
+	defer meta.Close()
+	if err := meta.WriteFile("paths.tmp", b, 0600); err != nil {
+		return err
+	}
+	return meta.Rename("paths.tmp", "paths.json")
+}
+
+func PrepareCodeScratch(dir, id string) (string, error) {
+	path, err := PrepareSessionWorkspace(dir, id)
+	if err != nil {
+		return "", err
+	}
+	grants, err := openArtifactRoot(dir, true, "data", workspaceMeta, safePathComponent(id))
+	if err != nil {
+		return "", err
+	}
+	defer grants.Close()
+	f, err := grants.OpenFile("code", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err == nil {
+		if err := f.Close(); err != nil {
+			return "", err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return "", err
+	} else if info, err := grants.Lstat("code"); err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("home: invalid Code workspace grant")
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+func ExistingCodeScratch(dir, id string) (string, bool, error) {
+	path := SessionWorkspacePath(dir, id)
+	if path == "" {
 		return "", false, nil
 	}
-	base, err := codeScratchBase(dir, false)
+	grants, err := OpenExistingArtifactRoot(dir, "data", workspaceMeta, safePathComponent(id))
 	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	path := filepath.Join(base, safePathComponent(sessionID))
-	info, err := os.Lstat(path)
+	defer grants.Close()
+	info, err := grants.Lstat("code")
 	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("home: inspect code scratch: %w", err)
+		return "", false, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", false, errors.New("home: code scratch must be a directory, not a symlink")
+	if !info.Mode().IsRegular() {
+		return "", false, errors.New("home: invalid Code workspace grant")
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	root, err := OpenSessionWorkspace(dir, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
 	if err != nil {
-		return "", false, fmt.Errorf("home: resolve code scratch: %w", err)
+		return "", false, err
 	}
-	if !pathWithin(resolved, base) {
-		return "", false, errors.New("home: code scratch escapes temp directory")
-	}
-	return resolved, true, nil
+	root.Close()
+	resolved, err := filepath.EvalSymlinks(path)
+	return resolved, err == nil, err
 }
 
-func RemoveCodeScratch(dir, sessionID string) error {
-	if strings.TrimSpace(dir) == "" || strings.TrimSpace(sessionID) == "" {
+// RemoveSessionWorkspace only targets the private child of this Pudding home.
+// Never use a saved cwd here: it could point at a user's project.
+func RemoveSessionWorkspace(dir, id string) error {
+	if SessionWorkspacePath(dir, id) == "" {
 		return nil
 	}
-	base, err := codeScratchBase(dir, false)
+	name := safePathComponent(id)
+	grants, err := OpenExistingArtifactRoot(dir, "data", workspaceMeta)
+	if err == nil {
+		err = grants.RemoveAll(name)
+		grants.Close()
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	base, err := OpenExistingArtifactRoot(dir, "workspaces")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(base, safePathComponent(sessionID))
-	return os.RemoveAll(path)
-}
-
-func codeScratchBase(dir string, create bool) (string, error) {
-	tempRoot := TempPath(strings.TrimSpace(dir))
-	if create {
-		if err := os.MkdirAll(tempRoot, 0o700); err != nil {
-			return "", fmt.Errorf("home: prepare temp root: %w", err)
-		}
-	}
-	tempInfo, err := os.Lstat(tempRoot)
-	if err != nil {
-		return "", err
-	}
-	if tempInfo.Mode()&os.ModeSymlink != 0 || !tempInfo.IsDir() {
-		return "", errors.New("home: temp root must be a directory, not a symlink")
-	}
-	resolvedTemp, err := filepath.EvalSymlinks(tempRoot)
-	if err != nil {
-		return "", fmt.Errorf("home: resolve temp root: %w", err)
-	}
-
-	base := filepath.Join(tempRoot, ".code")
-	if create {
-		if err := os.MkdirAll(base, 0o700); err != nil {
-			return "", fmt.Errorf("home: prepare code scratch root: %w", err)
-		}
-	}
-	baseInfo, err := os.Lstat(base)
-	if err != nil {
-		return "", err
-	}
-	if baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
-		return "", errors.New("home: code scratch root must be a directory, not a symlink")
-	}
-	resolvedBase, err := filepath.EvalSymlinks(base)
-	if err != nil {
-		return "", fmt.Errorf("home: resolve code scratch root: %w", err)
-	}
-	if !pathWithin(resolvedBase, resolvedTemp) {
-		return "", errors.New("home: code scratch root escapes temp directory")
-	}
-	return resolvedBase, nil
-}
-
-func pathWithin(path, root string) bool {
-	rel, err := filepath.Rel(root, path)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	defer base.Close()
+	return base.RemoveAll(name)
 }
 
 func safePathComponent(value string) string {

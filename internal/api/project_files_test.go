@@ -116,17 +116,25 @@ func TestSessionWorkspaceListsTemporaryFilesWithoutProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	old := filepath.Join(homeDir, "temp", ".code", sessionID)
+	if err := home.RecordWorkspaceMove(homeDir, sessionID, old, "Recovered Code"); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(scratch, "result.md"), []byte("# Result\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	roots := decodeJSON[struct {
-		ProjectID string            `json:"projectID"`
-		Roots     []projectRootView `json:"roots"`
-		Temporary bool              `json:"temporary"`
+		ProjectID      string            `json:"projectID"`
+		Roots          []projectRootView `json:"roots"`
+		Temporary      bool              `json:"temporary"`
+		WorkspaceLinks sessionWorkspaceLinks
 	}](t, req(t, http.MethodGet, srv.URL+"/sessions/"+sessionID+"/project/tree", nil))
 	if roots.ProjectID != "" || !roots.Temporary || len(roots.Roots) != 1 || !roots.Roots[0].Temporary || roots.Roots[0].Path != scratch {
 		t.Fatalf("unexpected temporary workspace: %+v", roots)
+	}
+	if roots.WorkspaceLinks.Root != scratch || roots.WorkspaceLinks.PreviousPaths[old] != "Recovered Code" {
+		t.Fatalf("missing old links: %+v", roots.WorkspaceLinks)
 	}
 	query := url.Values{"rootID": {roots.Roots[0].ID}, "path": {"result.md"}}
 	file := decodeJSON[projectFileView](t, req(t, http.MethodGet, srv.URL+"/sessions/"+sessionID+"/project/file?"+query.Encode(), nil))
@@ -424,10 +432,14 @@ func TestSessionOutputImageWithoutProject(t *testing.T) {
 	if err := st.CreateSession(context.Background(), &store.Session{ID: id, Provider: "mock", Model: "mock"}); err != nil {
 		t.Fatal(err)
 	}
-	cwd := home.LocalAgentWorkspacePath(homeDir, id)
-	other := home.LocalAgentWorkspacePath(homeDir, "other-chat")
+	cwd := home.SessionWorkspacePath(homeDir, id)
+	other := home.SessionWorkspacePath(homeDir, "other-chat")
 	var poster bytes.Buffer
 	if err := png.Encode(&poster, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(homeDir, "local-agents", "workspaces", id)
+	if err := home.RecordWorkspaceMove(homeDir, id, old, ""); err != nil {
 		t.Fatal(err)
 	}
 	const name = "art/hotel poster.png"
@@ -449,7 +461,7 @@ func TestSessionOutputImageWithoutProject(t *testing.T) {
 		t.Cleanup(func() { response.Body.Close() })
 		return response
 	}
-	for _, path := range []string{filepath.Join(cwd, name), name} {
+	for _, path := range []string{filepath.Join(cwd, name), filepath.Join(old, name), name} {
 		resp := preview(t, path)
 		got, err := io.ReadAll(resp.Body)
 		if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "image/png" || !bytes.Equal(got, poster.Bytes()) {
@@ -468,7 +480,17 @@ func TestSessionOutputImageWithoutProject(t *testing.T) {
 			t.Errorf("preview %q: got %s, want %d", path, resp.Status, want)
 		}
 	}
-	roots := decodeJSON[struct{ Roots []projectRootView }](t, req(t, http.MethodGet, srv.URL+"/sessions/"+id+"/project/tree", nil))
+	roots := decodeJSON[struct {
+		Roots          []projectRootView
+		WorkspaceLinks sessionWorkspaceLinks
+	}](t, req(t, http.MethodGet, srv.URL+"/sessions/"+id+"/project/tree", nil))
+	realCWD, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefix, ok := roots.WorkspaceLinks.PreviousPaths[old]; !ok || prefix != "" || roots.WorkspaceLinks.Root != realCWD {
+		t.Fatalf("missing private workspace links: %+v", roots.WorkspaceLinks)
+	}
 	if len(roots.Roots) != 0 {
 		t.Fatalf("preview granted a workspace directory: %+v", roots.Roots)
 	}

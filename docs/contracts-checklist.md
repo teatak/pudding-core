@@ -175,7 +175,7 @@ macOS desktop daemon 启动时通过用户交互式登录 shell 捕获一次开�
 direct/sandbox runner 均必须按这份合并后的环境解析可执行文件,不能依赖 Electron
 进程启动时的精简环境。
 
-`ask` 和 `auto` 下,低风险前台与后台 CLI 默认在当前 Project 或 session 临时工作区
+`ask` 和 `auto` 下,低风险前台与后台 CLI 默认在当前 Project 或会话工作区
 沙箱中运行;风险命令经用户批准后,仅该次原始调用绕过 CLI 沙箱。`full` 不套 CLI
 沙箱。沙箱拒绝是普通命令结果,通过
 `sandboxDenied=true` 展示,不得静默用 `full` 重跑。当前 macOS 实现允许 Project

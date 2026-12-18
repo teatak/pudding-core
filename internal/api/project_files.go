@@ -16,6 +16,7 @@ import (
 
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/attachment"
+	"github.com/teatak/pudding-core/internal/home"
 	"github.com/teatak/pudding-core/internal/projectfs"
 	"github.com/teatak/pudding-core/internal/projectpath"
 	"github.com/teatak/pudding-core/internal/sessionworkspace"
@@ -36,6 +37,13 @@ type projectRootView struct {
 	Path      string   `json:"path"`
 	Temporary bool     `json:"temporary,omitempty"`
 	Sources   []string `json:"sources"`
+}
+
+// Old absolute links may belong to a private chat. Keep them out of the
+// granted root list; only a clicked file can be previewed in that case.
+type sessionWorkspaceLinks struct {
+	Root          string            `json:"root"`
+	PreviousPaths map[string]string `json:"previousPaths"`
 }
 
 type projectTreeEntry struct {
@@ -159,15 +167,28 @@ func (s *Server) listProjectTree(c *cart.Context) error {
 	}
 	rootID := strings.TrimSpace(c.Request.URL.Query().Get("rootID"))
 	if rootID == "" {
+		sessionID, _ := c.Param("id")
+		paths, err := home.WorkspacePreviousPaths(s.home, sessionID)
+		if err != nil {
+			return s.fail(c, err)
+		}
 		projectID := ""
 		if workspace.Project != nil {
 			projectID = workspace.Project.ID
 		}
-		c.JSON(http.StatusOK, map[string]any{
+		result := map[string]any{
 			"projectID": projectID,
 			"roots":     roots,
 			"temporary": workspace.Temporary,
-		})
+		}
+		if len(paths) != 0 {
+			base, err := filepath.EvalSymlinks(s.home)
+			if err != nil {
+				return s.fail(c, err)
+			}
+			result["workspaceLinks"] = sessionWorkspaceLinks{Root: home.SessionWorkspacePath(base, sessionID), PreviousPaths: paths}
+		}
+		c.JSON(http.StatusOK, result)
 		return nil
 	}
 	root, ok := projectRootByID(roots, rootID)

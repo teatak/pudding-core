@@ -10,21 +10,6 @@ import (
 
 const mcpScreenshotsDir = "mcp-screenshots"
 
-const localAgentDir = "local-agents"
-const localAgentWorkspaces = "workspaces"
-
-func LocalAgentWorkspacePath(dir, sessionID string) string {
-	return filepath.Join(dir, localAgentDir, localAgentWorkspaces, sessionID)
-}
-
-// OpenLocalAgentWorkspace opens only this chat's existing private directory.
-func OpenLocalAgentWorkspace(dir, sessionID string) (*os.Root, error) {
-	if dir == "" || !filepath.IsLocal(sessionID) || filepath.Base(sessionID) != sessionID || sessionID == "." {
-		return nil, os.ErrNotExist
-	}
-	return OpenExistingArtifactRoot(dir, localAgentDir, localAgentWorkspaces, sessionID)
-}
-
 // OpenMCPScreenshots opens the session's export directory under the folder
 // external clients can connect for local image reads.
 func OpenMCPScreenshots(dir, sessionID string) (*os.Root, string, error) {
@@ -119,12 +104,16 @@ func sessionTempBase(dir, area string, create bool) (*os.Root, string, error) {
 
 // OpenExistingArtifactRoot pins each named directory without following symlinks.
 func OpenExistingArtifactRoot(base string, components ...string) (*os.Root, error) {
+	return openArtifactRoot(base, false, components...)
+}
+
+func openArtifactRoot(base string, create bool, components ...string) (*os.Root, error) {
 	root, err := os.OpenRoot(base)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range components {
-		child, err := openArtifactDirectory(root, name, false)
+		child, err := openArtifactDirectory(root, name, create)
 		root.Close()
 		if err != nil {
 			return nil, err

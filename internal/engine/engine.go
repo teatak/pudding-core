@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -1497,7 +1496,7 @@ func (e *Engine) runTurn(ctx context.Context, sessionID, turnID string, resolved
 	// Create a private working directory only for an admitted turn. Rejected
 	// or deduplicated dispatches must not leave a directory for a phantom child.
 	if cfg := resolved.config.LocalAgent; cfg != nil && cfg.CWD == e.localWorkspace(sessionID) {
-		if err := os.MkdirAll(cfg.CWD, 0700); err != nil {
+		if err := e.prepareLocalWorkspace(ctx, sessionID, turnID, resolved.mode); err != nil {
 			e.finishTurn(sessionID, turnID, resolved.mode, store.TurnFailed, err.Error(), nil)
 			return
 		}

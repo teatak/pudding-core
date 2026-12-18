@@ -175,11 +175,42 @@ func TestFileCopyAbsoluteManagedPathsKeepRestrictions(t *testing.T) {
 
 func TestFileCopyAbsoluteAuthorizedScratch(t *testing.T) {
 	homeDir := t.TempDir()
-	root, err := home.PrepareCodeScratch(homeDir, "session")
+	// A migrated Agent directory may have just one explicitly approved
+	// subdirectory and no automatic Code grant.
+	private, err := home.PrepareSessionWorkspace(homeDir, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err = filepath.EvalSymlinks(private)
 	if err != nil {
 		t.Fatal(err)
 	}
 	runner := NewBuiltinRunner(WithHomeDir(homeDir))
+	docs := filepath.Join(private, "docs")
+	note := filepath.Join(docs, "note.md")
+	writeCopyFixture(t, note, "notes")
+	approved := copyPathCall(note, filepath.Join(docs, "saved.md"), docs)
+	details, err := runner.ApprovalDetails(t.Context(), approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved.FileCopyGrant = FileCopyPlanFromDetails(details)
+	if approved.FileCopyGrant.ExternalAccess {
+		t.Fatal("session directory grant was treated as external")
+	}
+	if result := runner.Call(t.Context(), approved); !result.Ok {
+		t.Fatal(result.Content)
+	}
+	if saved, err := os.ReadFile(filepath.Join(docs, "saved.md")); err != nil || string(saved) != "notes" {
+		t.Fatalf("subdirectory copy: %q %v", saved, err)
+	}
+	if _, err := runner.ApprovalDetails(t.Context(), copyPathCall(note, filepath.Join(private, "outside.md"), docs)); err == nil {
+		t.Fatal("explicit subdirectory grant was expanded to the whole workspace")
+	}
+	root, err := home.PrepareCodeScratch(homeDir, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
 	source := filepath.Join(root, "source.txt")
 	writeCopyFixture(t, source, "source")
 	for _, explicitScope := range []bool{false, true} {

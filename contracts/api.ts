@@ -205,6 +205,10 @@ export const projectBrowserRootsResponse = z.object({
   projectID: z.string(),
   roots: z.array(projectBrowserRoot),
   temporary: z.boolean().optional(),
+  workspaceLinks: z.object({
+    root: z.string(),
+    previousPaths: z.record(z.string(), z.string()),
+  }).optional(),
 });
 
 export const projectTreeEntry = z.object({

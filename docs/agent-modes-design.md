@@ -89,13 +89,22 @@ work | code
 - Code 可再次请求 Code，用于追加会话或本轮目录授权。
 - Work 不接受 `projectDirs`。
 - Code 不强制绑定 Project。没有项目目录、会话目录或当前 turn grant 时，项目工具使用
-  session 隔离的 Pudding 临时工作区；访问已有本地目录时才需要追加授权。
+  当前会话独立的工作区。访问已有本地目录时才需要追加授权。
 - turn scope 只影响当前 turn；session scope 原子更新 `Session.activeMode` 和会话目录授权。
   会话目录重启后仍有效，直到显式撤销或删除会话；切换项目或降低模式不会删除目录配置。
 
 普通新会话默认 Chat。由 Project 创建的会话默认 Code。Project 绑定不因切换到
-Chat 或 Work 而删除。临时工作区不创建 Project,不出现在侧边栏,删除 session 时
-一并清理。
+Chat 或 Work 而删除。会话工作区不创建 Project，也不出现在侧边栏。
+没有项目目录时，本地 Agent 的默认工作目录和 Code 的默认工作区统一为
+`<PUDDING_HOME>/workspaces/<会话 ID>`。切换 Agent、正常退出和归档时保留文件，
+永久删除会话时清理。单独预览聊天图片不会授予项目文件访问权限。
+
+新加坡时间 2027 年 2 月 18 日零点前首次升级时，Core 合并旧目录
+`local-agents/workspaces/<会话 ID>` 和 `temp/.code/<会话 ID>`。先迁移 Agent 文件及隐藏配置，
+若存在同名条目，后迁入的一整份目录存入独立的 `Recovered Code` 等子目录，保留文件间的相对关系。
+会话对旧工作区子目录的授权跟随原目录迁移，外部授权范围不变。
+没有对应会话的目录只清理空目录。迁移完成写入 `data/.session-workspaces-migrated`，
+失败时下次启动重试，截止后不再执行。旧绝对路径按会话解析，不修改原始消息。
 
 ### 权限申请工具旧名退役
 

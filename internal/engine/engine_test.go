@@ -3906,7 +3906,7 @@ func TestCodeCapabilityApprovalWithoutProjectUsesSessionScratch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := filepath.EvalSymlinks(home.CodeScratchPath(homeDir, sessionID))
+	want, err := filepath.EvalSymlinks(home.SessionWorkspacePath(homeDir, sessionID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3953,7 +3953,7 @@ func TestProjectRootDirsDoNotFallBackToScratchWhenSessionIsMissing(t *testing.T)
 	if _, err := eng.projectRootDirsForToolCall(ctx, "sess_missing", "turn_missing", store.ModeCode); err == nil {
 		t.Fatal("missing Session must fail instead of silently using scratch")
 	}
-	if _, err := os.Stat(home.CodeScratchPath(homeDir, "sess_missing")); !os.IsNotExist(err) {
+	if _, err := os.Stat(home.SessionWorkspacePath(homeDir, "sess_missing")); !os.IsNotExist(err) {
 		t.Fatalf("scratch should not be created after Session lookup failure: %v", err)
 	}
 }
@@ -4811,7 +4811,7 @@ func TestExecuteAllowedCodeToolUsesSessionScratchWithoutProject(t *testing.T) {
 	if !result.Ok || len(calls.calls) != 1 {
 		t.Fatalf("scratch tool was not executed once: result=%+v calls=%d", result, len(calls.calls))
 	}
-	want, err := filepath.EvalSymlinks(home.CodeScratchPath(homeDir, sessionID))
+	want, err := filepath.EvalSymlinks(home.SessionWorkspacePath(homeDir, sessionID))
 	if err != nil {
 		t.Fatal(err)
 	}

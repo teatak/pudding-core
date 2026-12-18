@@ -56,7 +56,7 @@ func TestResolveDoesNotCreateScratchWhileInspecting(t *testing.T) {
 	if !workspace.Temporary || len(workspace.RootDirs) != 0 {
 		t.Fatalf("unexpected empty workspace: %+v", workspace)
 	}
-	if path := home.CodeScratchPath(homeDir, sessionID); path == "" {
+	if path := home.SessionWorkspacePath(homeDir, sessionID); path == "" {
 		t.Fatal("scratch path should be derivable")
 	} else if _, exists, err := home.ExistingCodeScratch(homeDir, sessionID); err != nil || exists {
 		t.Fatalf("inspection created scratch %q: exists=%t err=%v", path, exists, err)

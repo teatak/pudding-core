@@ -3,12 +3,17 @@ package sqlitestore
 import (
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/teatak/pudding-core/internal/home"
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 // The fixture is the exact schema.sql from the published v0.2.11 tag.
@@ -161,5 +166,201 @@ func TestWorkspaceMigrationRejectsUnregisteredVersionsWithoutChanges(t *testing.
 				t.Fatalf("unsupported database was migrated: %v", backups)
 			}
 		})
+	}
+}
+
+func TestMigrateSessionWorkspaces(t *testing.T) {
+	st, db := openTestStore(t)
+	dir := filepath.Dir(db)
+	ctx := t.Context()
+	const id = "sess_live"
+	const archived = "sess_archived"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(home.Prepare(dir))
+	for _, sid := range []string{id, archived, "sess_agent"} {
+		createTestSession(t, st, sid)
+	}
+	_, err := st.ArchiveSession(ctx, archived)
+	must(err)
+	agent := filepath.Join(dir, "local-agents", "workspaces")
+	code := filepath.Join(dir, "temp", ".code")
+	old := filepath.Join(agent, id)
+	write := func(path, content string) {
+		t.Helper()
+		must(os.MkdirAll(filepath.Dir(path), 0700))
+		must(os.WriteFile(path, []byte(content), 0600))
+	}
+	check := func(path, want string) {
+		t.Helper()
+		b, e := os.ReadFile(path)
+		if e != nil || string(b) != want {
+			t.Fatalf("%s=%q, %v", path, b, e)
+		}
+	}
+	const grant = `{"permissions":{"allow":["Bash(which qodercli)"]}}`
+	write(filepath.Join(old, ".qoder", "settings.local.json"), grant)
+	write(filepath.Join(old, "notes.md"), "agent")
+	write(filepath.Join(old, "Recovered Code"), "keep")
+	write(filepath.Join(code, id, "notes.md"), "code")
+	write(filepath.Join(code, id, ".qoder", "settings.local.json"), "separate")
+	write(filepath.Join(agent, archived, ".hidden"), "archived")
+	write(filepath.Join(code, archived, "answer.js"), "42")
+	write(filepath.Join(agent, "sess_agent", "img.png"), "image")
+	write(filepath.Join(agent, "sess_deleted", "img.png"), "orphan")
+	empty := filepath.Join(code, "sess_deleted")
+	must(os.MkdirAll(empty, 0700))
+	must(st.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: id, Provider: "local_agent:codex", AccountID: "a", CWD: old, AgentSessionID: "thread", GuideDigests: map[string]string{"keep": "v1"}}))
+	project := t.TempDir()
+	write(filepath.Join(old, "docs", "agent.md"), "agent note")
+	write(filepath.Join(code, id, "docs", "code.md"), "code note")
+	agentDocs, err := filepath.EvalSymlinks(filepath.Join(old, "docs"))
+	must(err)
+	codeDocs, err := filepath.EvalSymlinks(filepath.Join(code, id, "docs"))
+	must(err)
+	grants := []string{project, agentDocs, codeDocs}
+	_, err = st.UpdateSession(ctx, id, store.SessionUpdate{DirectoryGrants: &grants})
+	must(err)
+	must(st.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: id, Provider: "local_agent:codex", AccountID: "b", CWD: project, AgentSessionID: "external"}))
+	// The child is queued before its first admitted turn, so it has no directory.
+	const child = "sess_queued_child"
+	must(st.CreateChildSession(ctx, id, &store.Session{ID: child, Provider: "mock", Model: "mock"}))
+	for _, sid := range []string{id, child} {
+		cfg, err := json.Marshal(map[string]any{"localAgent": map[string]string{"cwd": filepath.Join(agent, sid), "accountID": "a"}})
+		must(err)
+		_, err = st.QueueInput(ctx, store.QueueInputInput{SessionID: sid, ClientMessageID: "queued_" + sid, Text: "queued", ModelConfig: cfg, Provider: "local_agent:codex", Model: "mock"})
+		must(err)
+	}
+	beginTestTurn(t, st, id, "tid", "msg", "cm")
+	root, err := filepath.EvalSymlinks(filepath.Join(code, id))
+	must(err)
+	_, err = st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "tid", Status: store.TurnCompleted, FileChanges: []store.TurnFileChangeInput{
+		{RootPath: root, Path: "notes.md", Kind: store.FileChangeAdded, NewContent: "code"},
+		{RootPath: codeDocs, Path: "code.md", Kind: store.FileChangeAdded, NewContent: "code note"},
+	}})
+	must(err)
+	now := time.Date(2027, 2, 17, 15, 59, 59, 0, time.UTC)
+	must(st.MigrateSessionWorkspaces(dir, now))
+	dst := home.SessionWorkspacePath(dir, id)
+	paths, err := home.WorkspacePreviousPaths(dir, id)
+	must(err)
+	if prefix, ok := paths[old]; !ok || prefix != "" || paths[root] != "Recovered Code 2" {
+		t.Fatalf("previous workspace locations: %v", paths)
+	}
+	if prefix, ok := paths[filepath.Dir(agentDocs)]; !ok || prefix != "" {
+		t.Fatalf("missing physical Agent path: %v", paths)
+	}
+	dirs, err := st.GetSessionDirectories(ctx, id)
+	must(err)
+	if len(dirs) != 3 || dirs[0] != project {
+		t.Fatalf("changed project permissions: %v", dirs)
+	}
+	check(filepath.Join(dirs[1], "agent.md"), "agent note")
+	check(filepath.Join(dirs[2], "code.md"), "code note")
+	check(filepath.Join(dst, ".qoder", "settings.local.json"), grant)
+	check(filepath.Join(dst, "notes.md"), "agent")
+	check(filepath.Join(dst, "Recovered Code"), "keep")
+	check(filepath.Join(dst, "Recovered Code 2", "notes.md"), "code")
+	check(filepath.Join(dst, "Recovered Code 2", ".qoder", "settings.local.json"), "separate")
+	check(filepath.Join(home.SessionWorkspacePath(dir, archived), ".hidden"), "archived")
+	check(filepath.Join(home.SessionWorkspacePath(dir, archived), "answer.js"), "42")
+	check(filepath.Join(agent, "sess_deleted", "img.png"), "orphan")
+	for _, path := range []string{empty, old, filepath.Join(code, id)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("legacy directory %q: %v", path, err)
+		}
+	}
+	state, err := st.GetLocalAgentState(ctx, id, "local_agent:codex", "a")
+	must(err)
+	if state.CWD != dst || state.AgentSessionID != "thread" || state.GuideDigests["keep"] != "v1" {
+		t.Fatalf("lost native session: %+v", state)
+	}
+	state, err = st.GetLocalAgentState(ctx, id, "local_agent:codex", "b")
+	must(err)
+	if state.CWD != project || state.AgentSessionID != "external" {
+		t.Fatal("project cwd changed")
+	}
+	queue, err := st.ListQueuedInputs(ctx, id)
+	must(err)
+	var q struct {
+		LocalAgent struct{ CWD, AccountID string }
+	}
+	if len(queue) != 1 || json.Unmarshal(queue[0].ModelConfig, &q) != nil || q.LocalAgent.CWD != dst || q.LocalAgent.AccountID != "a" {
+		t.Fatalf("queue: %+v", queue)
+	}
+	if _, err := os.Stat(home.SessionWorkspacePath(dir, child)); !os.IsNotExist(err) {
+		t.Fatalf("migration created a speculative child workspace: %v", err)
+	}
+	promoted, err := st.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: child, TurnID: "first", UserMessageID: "first_input"})
+	must(err)
+	if promoted.Turn == nil || json.Unmarshal(promoted.Turn.ModelConfig, &q) != nil || q.LocalAgent.CWD != home.SessionWorkspacePath(dir, child) {
+		t.Fatalf("child started with stale workspace: %+v", promoted.Turn)
+	}
+	turn, err := st.GetConversationTurn(ctx, id, "tid")
+	must(err)
+	if len(turn.FileChanges) != 2 {
+		t.Fatalf("history: %+v", turn.FileChanges)
+	}
+	changes := map[string]string{}
+	for _, change := range turn.FileChanges {
+		changes[change.Path] = change.RootPath
+	}
+	check(filepath.Join(changes["Recovered Code 2/notes.md"], "Recovered Code 2", "notes.md"), "code")
+	if changes["code.md"] != dirs[2] {
+		t.Fatalf("history lost the granted subdirectory: %v", changes)
+	}
+	if _, ok, err := home.ExistingCodeScratch(dir, id); err != nil || !ok {
+		t.Fatalf("missing code grant %v", err)
+	}
+	if _, ok, err := home.ExistingCodeScratch(dir, "sess_agent"); err != nil || ok {
+		t.Fatalf("agent-only grant %v", err)
+	}
+	write(filepath.Join(old, "again"), "later")
+	must(st.MigrateSessionWorkspaces(dir, now))
+	check(filepath.Join(old, "again"), "later")
+}
+
+func TestWorkspaceMigrationDeadlineAndRetry(t *testing.T) {
+	st, db := openTestStore(t)
+	dir := filepath.Dir(db)
+	if err := home.Prepare(dir); err != nil {
+		t.Fatal(err)
+	}
+	createTestSession(t, st, "s")
+	src := filepath.Join(dir, "temp", ".code", "s")
+	if err := os.MkdirAll(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(src, "keep")
+	if err := os.WriteFile(file, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Date(2027, 2, 17, 16, 0, 0, 0, time.UTC)
+	if err := st.MigrateSessionWorkspaces(dir, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatal(err)
+	}
+	block := filepath.Join(dir, "workspaces")
+	if err := os.WriteFile(block, []byte("block"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := deadline.Add(-time.Second)
+	if err := st.MigrateSessionWorkspaces(dir, before); err == nil {
+		t.Fatal("failed move marked complete")
+	}
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MigrateSessionWorkspaces(dir, before); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(block, "s", "keep")); err != nil || string(got) != "ok" {
+		t.Fatalf("retry: %q %v", got, err)
 	}
 }

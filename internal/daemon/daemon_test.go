@@ -195,6 +195,54 @@ func TestStartCleansLegacyCommandTempOnce(t *testing.T) {
 	}
 }
 
+func TestStartMigratesSessionWorkspaceOnce(t *testing.T) {
+	dir := t.TempDir()
+	if err := home.Prepare(dir); err != nil {
+		t.Fatal(err)
+	}
+	st, err := sqlitestore.OpenWithHome(home.DBPath(dir), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "sess_agent"
+	if err := st.CreateSession(t.Context(), &store.Session{ID: id, Provider: "mock", Model: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "local-agents", "workspaces", id, ".qoder")
+	cutoff := time.Date(2027, 2, 17, 16, 0, 0, 0, time.UTC)
+	for attempt := range 2 {
+		if err := os.MkdirAll(old, 0700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(old, "settings.local.json")
+		if err := os.WriteFile(file, []byte("grant"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d, err := Start(Options{Home: dir, Addr: "127.0.0.1:0", Mock: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		err = d.Shutdown(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 0 && time.Now().Before(cutoff) {
+			if _, err := os.Lstat(file); !os.IsNotExist(err) {
+				t.Fatalf("legacy folder not moved: %v", err)
+			}
+			file = filepath.Join(home.SessionWorkspacePath(dir, id), ".qoder", "settings.local.json")
+		}
+		if b, err := os.ReadFile(file); err != nil || string(b) != "grant" {
+			t.Fatalf("unexpected contents after startup %d: %q, %v", attempt+1, b, err)
+		}
+	}
+}
+
 func TestStartRejectsNonLoopbackBeforeOpeningDatabase(t *testing.T) {
 	for _, addr := range []string{"0.0.0.0:0", "[::]:0", ":0", "192.0.2.1:0"} {
 		t.Run(addr, func(t *testing.T) {

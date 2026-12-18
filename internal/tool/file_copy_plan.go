@@ -232,12 +232,31 @@ func (r *BuiltinRunner) resolveCopyEndpoint(ctx context.Context, call Call, endp
 			resolved, err := r.resolveFilePath(ctx, call, managedScopeTemp, scratchPath, write, false, write)
 			return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: managedScopeTemp}, resolved: resolved}, err
 		}
-		// The current session's Code workspace is an explicitly authorized project,
-		// even though it lives below temp/.code. Keep project tracking and do
-		// not grant other sessions' scratch or ungranted managed paths.
-		if scratch, exists, err := home.ExistingCodeScratch(r.homeDir, call.SessionID); err == nil && exists && pathInsideRoot(canonical, scratch) {
-			resolved, err := r.resolveFilePath(ctx, call, managedScopeProject, canonical, write, false, write)
-			return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: managedScopeProject}, resolved: resolved}, err
+		// A private workspace is never an external copy endpoint. Only
+		// accept this session's authorized root or an explicit subdirectory.
+		if r.homeDir != "" {
+			base, err := filepath.EvalSymlinks(r.homeDir)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return copyEndpoint{}, err
+			}
+			if err == nil && pathInsideRoot(canonical, filepath.Join(base, "workspaces")) {
+				workspace := home.SessionWorkspacePath(base, call.SessionID)
+				if workspace == "" || !pathInsideRoot(canonical, workspace) {
+					return copyEndpoint{}, errProjectPathNotAllowed
+				}
+				var granted []string
+				for _, dir := range call.ProjectDirs {
+					if pathInsideRoot(dir, workspace) {
+						granted = append(granted, dir)
+					}
+				}
+				if len(granted) == 0 {
+					return copyEndpoint{}, errProjectPathNotAllowed
+				}
+				call.ProjectDirs = granted
+				resolved, err := r.resolveFilePath(ctx, call, managedScopeProject, canonical, write, false, write)
+				return copyEndpoint{FileCopyLocation: FileCopyLocation{Path: resolved.target, Scope: managedScopeProject}, resolved: resolved}, err
+			}
 		}
 		for _, scope := range []string{managedScopeTemp, managedScopeSkill, managedScopePlugin} {
 			root, _, err := r.managedRoot(scope)

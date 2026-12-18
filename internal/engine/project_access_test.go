@@ -448,6 +448,42 @@ func TestCombinedDirectoryGrantInvalidation(t *testing.T) {
 	}
 }
 
+func TestLocalWorkspaceRespectsCodeDirectoryGrants(t *testing.T) {
+	ctx := t.Context()
+	st := storetest.New(t)
+	eng := New(st, event.NewHub(), registry.Static(mock.New()), st, WithAttachmentHome(t.TempDir()))
+	t.Cleanup(func() { eng.Stop(); eng.Wait() })
+	if err := st.CreateSession(ctx, &store.Session{ID: "s", Provider: "mock", Model: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	granted, err := eng.SetSessionDirectories(ctx, "s", []string{t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.prepareLocalWorkspace(ctx, "s", "t1", store.ModeCode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(eng.localWorkspace("s"), "result.txt"), []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if roots, err := eng.projectRootDirsForToolCall(ctx, "s", "t1", store.ModeCode); err != nil || !reflect.DeepEqual(roots, granted) {
+		t.Fatalf("CLI launch expanded consent: %v, %v", roots, err)
+	}
+	if _, err := eng.SetSessionDirectories(ctx, "s", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.prepareLocalWorkspace(ctx, "s", "t2", store.ModeCode); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := eng.SessionWorkspace(ctx, "s", "t2", sessionworkspace.ScratchExisting)
+	if err != nil || workspace.ScratchRoot == "" {
+		t.Fatalf("missing session files: %+v %v", workspace, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(workspace.ScratchRoot, "result.txt")); err != nil || string(b) != "ok" {
+		t.Fatalf("CLI file not visible to Code: %s, %v", b, err)
+	}
+}
+
 func TestTurnDirectoryWorkspaceExpiresWithoutPersisting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

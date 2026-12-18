@@ -122,6 +122,10 @@ func Start(opts Options) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := st.MigrateSessionWorkspaces(dir, time.Now()); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("migrate session workspaces: %w", err)
+	}
 	cfg := config.NewManager(dir)
 	if opts.CredentialCipher != nil {
 		cfg.WithCredentialCipher(opts.CredentialCipher)

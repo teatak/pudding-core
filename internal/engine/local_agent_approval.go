@@ -90,20 +90,36 @@ func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command
 	if err != nil || session.ApprovalMode != store.ApprovalAuto || session.ApprovalModel == nil || !session.ApprovalModel.Enabled {
 		return nil
 	}
-	workspace, err := e.SessionWorkspace(ctx, call.SessionID, call.TurnID, sessionworkspace.ScratchExisting)
+	roots, err := e.agentReviewRoots(ctx, call)
 	if err != nil {
 		return nil
+	}
+	risk, ok := prepareAgentCommand(ctx, &call, roots, command, reason)
+	if !ok {
+		return nil
+	}
+	return e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
+}
+
+func (e *Engine) agentReviewRoots(ctx context.Context, call tool.Call) ([]string, error) {
+	workspace, err := e.SessionWorkspace(ctx, call.SessionID, call.TurnID, sessionworkspace.ScratchExisting)
+	if err != nil {
+		return nil, err
 	}
 	if e.attachmentHome != "" && (workspace.Project == nil || len(workspace.Project.RootDirs) == 0) {
 		workspace.AddRoots("agent", []string{e.localWorkspace(call.SessionID)})
 	}
+	return workspace.RootDirs, nil
+}
+
+func prepareAgentCommand(ctx context.Context, call *tool.Call, roots []string, command agentCommand, reason string) (tool.ToolRisk, bool) {
 	// ACP normally omits cwd. Use the CLI's actual launch directory in that case.
 	if parent := parentTurnModel(ctx); command.cwd == "" && parent != nil && parent.config.LocalAgent != nil {
 		command.cwd = parent.config.LocalAgent.CWD
 	}
 	dirs, err := approvedDirectories([]string{command.cwd})
-	if err != nil || len(dirs) != 1 || len(directoriesOutside(dirs, workspace.RootDirs)) != 0 {
-		return nil
+	if err != nil || len(dirs) != 1 || len(directoriesOutside(dirs, roots)) != 0 {
+		return tool.ToolRisk{}, false
 	}
 	input := map[string]any{"scope": "project", "command": command.command, "cwd": dirs[0]}
 	if command.host {
@@ -115,13 +131,9 @@ func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command
 	} else {
 		input["reason"] = reason
 	}
-	call.ProjectDirs = workspace.RootDirs
+	call.ProjectDirs = roots
 	call.Args = mustJSON(input)
-	risk, ok := tool.ClassifyToolCallForProject(tool.CommandRun, call.Args, call.ProjectDirs)
-	if !ok {
-		return nil
-	}
-	return e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
+	return tool.ClassifyToolCallForProject(tool.CommandRun, call.Args, call.ProjectDirs)
 }
 
 func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, command *agentCommand) acp.Outcome {
@@ -137,6 +149,10 @@ func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, c
 			return acp.Outcome{Outcome: "selected", OptionID: once}
 		}
 	}
+	return e.askAgentPermission(ctx, sid, tid, source, callID, permission, review, agentApprovalDiagnostic(source, permission.ToolCall))
+}
+
+func (e *Engine) askAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, review *event.ToolReview, diagnostic approvalDiagnostic) acp.Outcome {
 	payload := map[string]any{"source": source, "toolCall": permission.ToolCall, "options": permission.Options}
 	if review != nil {
 		payload["modelReview"] = review
@@ -145,7 +161,7 @@ func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, c
 	pending := &pendingApproval{req: req, ch: make(chan approvalDecision, 1), agentOptions: permission.Options, review: review}
 	e.mu.Lock()
 	if e.commandDiagnosticsEnabled {
-		pending.diagnostic = agentApprovalDiagnostic(source, permission.ToolCall)
+		pending.diagnostic = diagnostic
 	}
 	e.approvals[req.ID] = pending
 	e.mu.Unlock()
@@ -185,11 +201,12 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 		if !isLocalHostGatewayCall(permission.ToolCall) {
 			return acp.Outcome{}, false
 		}
-	} else {
-		flow := activeExecution(host.turn.Context)
-		if flow == nil || flow.model.Provider != acp.QoderCNProvider || !isQoderHostGatewayCall(permission.ToolCall) {
+	} else if flow := activeExecution(host.turn.Context); flow != nil {
+		if flow.model.Provider != acp.QoderCNProvider || !isQoderHostGatewayCall(permission.ToolCall) {
 			return acp.Outcome{}, false
 		}
+	} else if !standardACPHostGateway(permission.ToolCall) {
+		return acp.Outcome{}, false
 	}
 	if id := agentAllowOnce(permission.Options); id != "" {
 		return acp.Outcome{Outcome: "selected", OptionID: id}, true

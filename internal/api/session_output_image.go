@@ -25,12 +25,27 @@ func (s *Server) getSessionOutputImage(c *cart.Context) error {
 	}
 	path := filepath.FromSlash(c.Request.URL.Query().Get("path"))
 	if filepath.IsAbs(path) {
-		path, err = filepath.Rel(home.LocalAgentWorkspacePath(s.home, session.ID), path)
+		// Old chat links contain the CLI's original absolute path. Only
+		// translate this session's prefix; open the file under the new root.
+		absolute := path
+		path, err = filepath.Rel(home.SessionWorkspacePath(s.home, session.ID), absolute)
+		if err != nil || !filepath.IsLocal(path) {
+			paths, readErr := home.WorkspacePreviousPaths(s.home, session.ID)
+			if readErr != nil {
+				return s.fail(c, readErr)
+			}
+			for previous, prefix := range paths {
+				if rel, relErr := filepath.Rel(previous, absolute); relErr == nil && filepath.IsLocal(rel) {
+					path, err = filepath.Join(prefix, rel), nil
+					break
+				}
+			}
+		}
 	}
 	if err != nil || !filepath.IsLocal(path) || filepath.Clean(path) == "." {
 		return projectFileError(c, http.StatusForbidden, "outside_session_workspace")
 	}
-	root, err := home.OpenLocalAgentWorkspace(s.home, session.ID)
+	root, err := home.OpenSessionWorkspace(s.home, session.ID)
 	if err != nil {
 		return sessionOutputOpenError(c, err)
 	}
