@@ -34,10 +34,10 @@ func TestSessionCatalogUsesAdvertisedPresets(t *testing.T) {
 		t.Fatalf("catalog: %+v, %v", catalog, err)
 	}
 	neon, opus := catalog.Models[0], catalog.Models[1]
-	if neon.DefaultReasoning != "xhigh" || !reflect.DeepEqual(neon.ReasoningOptions, []Choice{{"high", "High"}, {"xhigh", "Extra"}}) {
+	if neon.DefaultReasoning != "xhigh" || !reflect.DeepEqual(neon.ReasoningOptions, []Choice{{Value: "high", Name: "High"}, {Value: "xhigh", Name: "Extra"}}) {
 		t.Errorf("current selector: %+v", neon)
 	}
-	if opus.DefaultReasoning != "" || !reflect.DeepEqual(opus.ReasoningOptions, []Choice{{"low", "Low"}, {"high", "High"}}) {
+	if opus.DefaultReasoning != "" || !reflect.DeepEqual(opus.ReasoningOptions, []Choice{{Value: "low", Name: "Low"}, {Value: "high", Name: "High"}}) {
 		t.Errorf("other model's presets: %+v", opus)
 	}
 	for i, id := range []string{"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon", "gpt-oss-120b-medium"} {
@@ -60,7 +60,7 @@ func TestStandardAgentCatalog(t *testing.T) {
 	caps := Capabilities{LoadSession: true}
 	caps.Prompt.Image = true
 	caps.Prompt.EmbeddedContext = true
-	catalog, err := result.Catalog(caps)
+	catalog, err := result.Catalog(caps, "custom")
 	if err != nil || catalog.CurrentModelID != "x" || catalog.SessionRestore != "load" || !catalog.Image || !catalog.EmbeddedContext || catalog.Audio || len(catalog.Models) != 2 || catalog.Models[0].DefaultReasoning != "low" || len(catalog.Models[1].ReasoningOptions) != 0 {
 		t.Fatalf("selectors: %+v, %v", catalog, err)
 	}
@@ -69,12 +69,12 @@ func TestStandardAgentCatalog(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"models":{"currentModelId":"second","availableModels":[{"modelId":"first"},{"modelId":"second"}]}}`), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	catalog, err = legacy.Catalog(caps)
+	catalog, err = legacy.Catalog(caps, "custom")
 	if err != nil || catalog.SessionRestore != "resume" || catalog.CurrentModelID != "second" || len(catalog.Models) != 2 || catalog.Models[0].ID != "first" {
 		t.Fatalf("legacy ACP selection or restore changed: %+v, %v", catalog, err)
 	}
 	result = SessionResult{}
-	catalog, err = result.Catalog(Capabilities{})
+	catalog, err = result.Catalog(Capabilities{}, "custom")
 	if err != nil || catalog.SessionRestore != "history" || catalog.CurrentModelID != "" || len(catalog.Models) != 1 || catalog.Models[0].ID != DefaultModel {
 		t.Fatalf("default: %+v, %v", catalog, err)
 	}
@@ -84,5 +84,27 @@ func TestStandardAgentCatalog(t *testing.T) {
 	}
 	if err := c.ConfigureSelection(t.Context(), &result, "removed", ""); err == nil {
 		t.Fatal("silently changed model")
+	}
+}
+
+func TestQoderCatalogCreditMultipliers(t *testing.T) {
+	for _, data := range []string{
+		`{"configOptions":[{"type":"select","id":"model","options":[{"value":"a","description":"Reasoning · Vision · 0.30x Credit"},{"value":"b","description":"2x faster"}]}]}`,
+		`{"models":{"availableModels":[{"modelId":"a","description":"0.30x Credit"},{"modelId":"b"}]}}`,
+	} {
+		var session SessionResult
+		if err := json.Unmarshal([]byte(data), &session); err != nil {
+			t.Fatal(err)
+		}
+		for _, provider := range []string{QoderProvider, QoderCNProvider, "custom"} {
+			catalog, err := session.Catalog(Capabilities{}, provider)
+			if err != nil || len(catalog.Models) != 2 || catalog.Models[1].CostMultiplier != nil {
+				t.Fatalf("catalog %+v, error %v", catalog, err)
+			}
+			m := catalog.Models[0].CostMultiplier
+			if provider == "custom" && m != nil || provider != "custom" && (m == nil || *m != 0.3) {
+				t.Errorf("%s: multiplier = %v", provider, m)
+			}
+		}
 	}
 }

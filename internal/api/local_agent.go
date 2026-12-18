@@ -120,6 +120,16 @@ func writeAgentCatalog(c *cart.Context, catalog acp.Catalog, err error) error {
 	return nil
 }
 
+func (s *Server) acpQuota(c *cart.Context) error {
+	c.Response.Header().Set("Cache-Control", "no-store")
+	quota, err := s.engine.ACPQuota(c.Request.Context(), c.Request.URL.Query().Get("provider"))
+	if err != nil {
+		return quotaFailure(c, err)
+	}
+	c.JSON(http.StatusOK, quota)
+	return nil
+}
+
 func (s *Server) localAgentQuota(c *cart.Context) error {
 	return s.writeLocalAgentQuota(c, c.Request.Context())
 }
@@ -135,7 +145,11 @@ func (s *Server) writeLocalAgentQuota(c *cart.Context, ctx context.Context) erro
 		c.JSON(http.StatusOK, quota)
 		return nil
 	}
-	if errors.Is(err, engine.ErrLocalAgentDesktop) {
+	return quotaFailure(c, err)
+}
+
+func quotaFailure(c *cart.Context, err error) error {
+	if errors.Is(err, engine.ErrLocalAgentDesktop) || errors.Is(err, engine.ErrLocalAgent) {
 		return localAgentFailure(c, err)
 	}
 	code := "local_agent_quota_unavailable"

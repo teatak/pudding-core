@@ -14,6 +14,25 @@ import (
 )
 
 func main() {
+	if slices.Equal(os.Args[1:], []string{"--sdk"}) && os.Getenv("QODER_AGENT_SDK_DAEMON") == "1" {
+		dec := json.NewDecoder(os.Stdin)
+		for _, step := range []struct{ method, result string }{
+			{"initialize", `{"daemon_protocol_version":2,"capabilities":["daemon_queries_v1"]}`},
+			{"get_usage_info", `{"usage":{"userQuota":{"total":100,"remaining":0},"expiresAt":1800000000000}}`},
+			{"shutdown", `{}`},
+		} {
+			var req struct {
+				Type    string
+				ID      string `json:"request_id"`
+				Request struct{ Type string }
+			}
+			if dec.Decode(&req) != nil || req.Type != "control_request" || req.Request.Type != "daemon."+step.method {
+				os.Exit(2)
+			}
+			fmt.Printf(`{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":%s}}`+"\n", req.ID, step.result)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "conversations" {
 		if len(os.Args) != 6 || strings.Join(os.Args[2:5], " ") != "clean --yes --" {
 			os.Exit(2)
@@ -63,7 +82,7 @@ func main() {
 		if qoder {
 			return []any{
 				map[string]any{"id": "fast", "type": "boolean", "currentValue": true},
-				map[string]any{"id": "variant", "category": "model", "type": "select", "currentValue": model, "options": []map[string]string{{"value": "flash", "name": "Quick"}, {"value": "pro", "name": "Pro"}}},
+				map[string]any{"id": "variant", "category": "model", "type": "select", "currentValue": model, "options": []map[string]string{{"value": "flash", "name": "Quick", "description": "Vision · 0.18x Credit"}, {"value": "pro", "name": "Pro"}}},
 			}
 		}
 		levels := []map[string]string{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}

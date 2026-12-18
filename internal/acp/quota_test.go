@@ -90,3 +90,19 @@ cat <<'JSON'
 		})
 	}
 }
+
+func TestQoderCreditBuckets(t *testing.T) {
+	usage := qoderUsage{
+		UserQuota:          qoderBucket{Remaining: new(10.0), Available: new(false)},
+		AddOnQuota:         qoderBucket{Remaining: new(3.5)},
+		OrgResourcePackage: qoderBucket{Remaining: new(4.0), Cap: new(100.0)},
+	}
+	q, err := usage.snapshot()
+	if err != nil || len(q.Credits) != 2 || q.Credits[0].Kind != "addon" || q.Credits[0].Total != nil || q.Credits[0].Remaining != 3.5 ||
+		q.Credits[1].Kind != "organization" || q.Credits[1].Total == nil || *q.Credits[1].Total != 100 || q.ExpiresAt != nil {
+		t.Fatalf("credits = %+v, err = %v", q, err)
+	}
+	if _, err := (qoderUsage{}).snapshot(); err == nil {
+		t.Fatal("missing account data must not look like zero balance")
+	}
+}

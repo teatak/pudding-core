@@ -5,16 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 type Choice struct {
-	Value string `json:"value"`
-	Name  string `json:"name"`
+	Value       string `json:"value"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 type CatalogModel struct {
+	CostMultiplier   *float64 `json:"costMultiplier,omitempty"`
 	CanPlan          bool     `json:"canPlan,omitempty"`
 	CanExecute       bool     `json:"canExecute,omitempty"`
 	ID               string   `json:"id"`
@@ -39,7 +43,8 @@ type Catalog struct {
 // session/new or session/load reply. It never changes the selected model.
 func SessionCatalog(session SessionResult, capabilities Capabilities) (Catalog, error) {
 	out := Catalog{
-		Models: []CatalogModel{}, Image: capabilities.Prompt.Image,
+		SessionRestore: strings.TrimPrefix(capabilities.restoreMethod(), "session/"),
+		Models:         []CatalogModel{}, Image: capabilities.Prompt.Image,
 		Audio: capabilities.Prompt.Audio, EmbeddedContext: capabilities.Prompt.EmbeddedContext,
 	}
 	var selector, thoughtLevel ConfigOption
@@ -108,8 +113,8 @@ func (o *ConfigOption) UnmarshalJSON(data []byte) error {
 		ID, Name, Category, Type string
 		CurrentValue             json.RawMessage
 		Options                  []struct {
-			Value, Name string
-			Options     []Choice
+			Choice
+			Options []Choice
 		}
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -128,7 +133,7 @@ func (o *ConfigOption) UnmarshalJSON(data []byte) error {
 		if v.Options != nil {
 			o.Options = append(o.Options, v.Options...)
 		} else {
-			o.Options = append(o.Options, Choice{v.Value, v.Name})
+			o.Options = append(o.Options, v.Choice)
 		}
 	}
 	return nil
@@ -147,7 +152,7 @@ const DefaultModel = "default"
 
 // Standard ACP peers can expose a model selector, the older models list,
 // or just their CLI default. Never infer agent-specific presets from IDs.
-func (s SessionResult) Catalog(caps Capabilities) (Catalog, error) {
+func (s SessionResult) Catalog(caps Capabilities, provider string) (Catalog, error) {
 	out := Catalog{Status: "ready", Image: caps.Prompt.Image, Audio: caps.Prompt.Audio, EmbeddedContext: caps.Prompt.EmbeddedContext}
 	out.SessionRestore = strings.TrimPrefix(caps.restoreMethod(), "session/")
 	if out.SessionRestore == "" {
@@ -157,18 +162,21 @@ func (s SessionResult) Catalog(caps Capabilities) (Catalog, error) {
 	if len(models.Options) == 0 {
 		models.CurrentValue = s.Models.CurrentModelID
 		for _, m := range s.Models.AvailableModels {
-			models.Options = append(models.Options, Choice{m.ID, m.Name})
+			models.Options = append(models.Options, Choice{Value: m.ID, Name: m.Name, Description: m.Description})
 		}
 	}
 	if len(models.Options) == 0 {
 		models.CurrentValue = ""
-		models.Options = []Choice{{DefaultModel, ""}}
+		models.Options = []Choice{{Value: DefaultModel}}
 	}
 	for _, m := range models.Options {
 		if m.Value == "" {
 			return Catalog{}, errors.New("ACP model option has an empty value")
 		}
 		item := CatalogModel{ID: m.Value, DisplayName: m.Name, ReasoningOptions: []Choice{}}
+		if provider == QoderProvider || provider == QoderCNProvider {
+			item.CostMultiplier = qoderMultiplier(m.Description)
+		}
 		if m.Value == models.CurrentValue || len(models.Options) == 1 && models.CurrentValue == "" {
 			out.CurrentModelID = models.CurrentValue
 			item.DefaultReasoning = level.CurrentValue
@@ -177,6 +185,21 @@ func (s SessionResult) Catalog(caps Capabilities) (Catalog, error) {
 		out.Models = append(out.Models, item)
 	}
 	return out, nil
+}
+
+// Qoder includes the credit factor among other model tags, e.g. "Vision · 0.30x Credit".
+var qoderCreditTag = regexp.MustCompile(`(?i)(?:^|·)\s*([0-9]+(?:\.[0-9]+)?)x\s+credits?\s*(?:·|$)`)
+
+func qoderMultiplier(description string) *float64 {
+	match := qoderCreditTag.FindStringSubmatch(description)
+	if match == nil {
+		return nil
+	}
+	value, err := strconv.ParseFloat(match[1], 64)
+	if err != nil {
+		return nil
+	}
+	return &value
 }
 
 // ConfigureSelection changes only advertised choices. Mode and permission

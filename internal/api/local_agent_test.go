@@ -57,6 +57,7 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 		{"PATCH", "/desktop/agents/local_agent:antigravity", "{}"},
 		{"DELETE", "/desktop/agents/local_agent:antigravity", ""},
 		{"GET", "/desktop/acp-catalog?provider=local_agent:qoder", ""},
+		{"GET", "/desktop/acp-quota?provider=local_agent:qoder", ""},
 		{"GET", "/desktop/local-agent-quota?refresh=1", ""},
 		{"GET", "/desktop/codex/account", ""},
 		{"GET", "/desktop/codex/models", ""},
@@ -358,6 +359,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		saved.Enabled = false
 		requestFrom(t, "desktop", "PATCH", "/desktop/agents/"+saved.ID, saved, 200, nil)
 		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
+		requestFrom(t, "desktop", "GET", "/desktop/acp-quota?provider=local_agent:qoder", nil, 400, nil)
 		saved.Enabled = true
 		saved.DisplayName = "Qoder Work"
 		requestFrom(t, "desktop", "PATCH", "/desktop/agents/"+saved.ID, saved, 200, nil)
@@ -365,6 +367,15 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		requestFrom(t, "desktop", http.MethodGet, "/desktop/acp-catalog?provider=local_agent%3Aqoder", nil, http.StatusOK, &catalog)
 		if catalog.Status != "ready" || catalog.SessionRestore != probe.SessionRestore || catalog.CurrentModelID != probe.CurrentModelID || len(catalog.Models) != 2 || catalog.Models[0].ID != "flash" {
 			t.Fatalf("Qoder catalog: %+v", catalog)
+		}
+		if m := catalog.Models[0].CostMultiplier; m == nil || *m != 0.18 || catalog.Models[1].CostMultiplier != nil {
+			t.Fatalf("Qoder model multipliers: %+v", catalog.Models)
+		}
+		var quota acp.CreditQuota
+		requestFrom(t, "desktop", "GET", "/desktop/acp-quota?provider=local_agent:qoder", nil, 200, &quota)
+		if len(quota.Credits) != 1 || quota.Credits[0].Kind != "plan" || quota.Credits[0].Remaining != 0 ||
+			quota.Credits[0].Total == nil || *quota.Credits[0].Total != 100 || quota.ExpiresAt == nil || quota.ExpiresAt.UnixMilli() != 1800000000000 {
+			t.Fatalf("Qoder quota: %+v", quota)
 		}
 		choice := map[string]string{"provider": acp.QoderProvider, "model": catalog.Models[0].ID}
 		requestFrom(t, "remote", http.MethodPost, "/sessions", choice, http.StatusBadRequest, nil)
@@ -1070,8 +1081,11 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			} {
 				t.Run(test.provider, func(t *testing.T) {
 					if source == "remote" {
-						var catalog struct{ Models []acp.CatalogModel }
+						var catalog acp.Catalog
 						raw := request(http.MethodGet, test.catalog, nil, http.StatusOK, &catalog)
+						if test.provider == acp.Provider && catalog.SessionRestore != "resume" {
+							t.Errorf("remote AGY session restore = %q, want resume", catalog.SessionRestore)
+						}
 						if len(catalog.Models) == 0 || catalog.Models[0].ID != test.model || len(catalog.Models[0].ReasoningOptions) == 0 ||
 							strings.Contains(raw, accountID) || strings.Contains(raw, "desktop@example.test") || strings.Contains(raw, accessToken) {
 							t.Fatalf("unexpected remote catalog: %s", raw)

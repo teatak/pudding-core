@@ -207,7 +207,7 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, 
 	if err := closeTemporaryACPSession(c, session.SessionID); err != nil {
 		return acp.Catalog{}, err
 	}
-	catalog, err := session.Catalog(c.Init.Capabilities)
+	catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)
 	if err == nil && e.localHostEndpoint != "" && supportsACPExecution(agent.Provider) {
 		for i := range catalog.Models {
 			catalog.Models[i].CanExecute = true

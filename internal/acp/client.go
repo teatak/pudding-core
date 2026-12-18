@@ -177,8 +177,9 @@ type SessionResult struct {
 	Models        struct {
 		CurrentModelID  string `json:"currentModelId"`
 		AvailableModels []struct {
-			ID   string `json:"modelId"`
-			Name string `json:"name"`
+			ID          string `json:"modelId"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
 		} `json:"availableModels"`
 	} `json:"models"`
 }

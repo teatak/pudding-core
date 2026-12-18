@@ -384,6 +384,7 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/desktop/agents/:id").PATCH(s.agentProfiles).DELETE(s.agentProfiles)
 	app.Route("/desktop/agent-test").POST(s.testAgent)
 	app.Route("/desktop/acp-catalog").GET(s.acpCatalog)
+	app.Route("/desktop/acp-quota").GET(s.acpQuota)
 	app.Route("/desktop/local-agent-quota").GET(s.localAgentQuota)
 	app.Route("/desktop/codex/account").GET(s.codexStatus)
 	app.Route("/desktop/codex/models").GET(s.codexModels)

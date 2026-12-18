@@ -43,3 +43,18 @@ func (e *Engine) LocalAgentQuota(ctx context.Context, refresh bool) (acp.QuotaSn
 	cache.expiresAt = time.Now().Add(time.Minute)
 	return snapshot, nil
 }
+
+// ACP account queries are local, opt-in and only use a saved, enabled profile.
+func (e *Engine) ACPQuota(ctx context.Context, provider string) (acp.CreditQuota, error) {
+	if !IsDesktopRequest(ctx) {
+		return acp.CreditQuota{}, ErrLocalAgentDesktop
+	}
+	if provider != acp.QoderProvider && provider != acp.QoderCNProvider {
+		return acp.CreditQuota{}, ErrLocalAgent
+	}
+	adapter, err := e.agentAdapter(provider)
+	if err != nil {
+		return acp.CreditQuota{}, err
+	}
+	return adapter.acpAgent.ReadQoderQuota(ctx)
+}
