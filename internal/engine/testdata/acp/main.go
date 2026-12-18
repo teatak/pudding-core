@@ -74,16 +74,22 @@ func main() {
 	sessionID, model, effort, hostName := "", "", "", ""
 	qoder := len(os.Args) > 1 && os.Args[1] == "--acp"
 	qoderHosted := slices.Equal(os.Args[1:], []string{"--acp", "--strict-mcp-config", "--tools", ""})
-	if qoder && (len(os.Args) != 2 && !qoderHosted || os.Getenv("PUDDING_HOSTED_AGY") != "") {
+	qoderProProbe := slices.Equal(os.Args[1:], []string{"--acp", "--model=pro"})
+	if qoder && (len(os.Args) != 2 && !qoderHosted && !qoderProProbe || os.Getenv("PUDDING_HOSTED_AGY") != "") {
 		os.Exit(24)
 	}
 	mode := "default"
 	configOptions := func() []any {
 		if qoder {
-			return []any{
+			options := []any{
 				map[string]any{"id": "fast", "type": "boolean", "currentValue": true},
 				map[string]any{"id": "variant", "category": "model", "type": "select", "currentValue": model, "options": []map[string]string{{"value": "flash", "name": "Quick", "description": "Vision · 0.18x Credit"}, {"value": "pro", "name": "Pro"}}},
 			}
+			if qoderProProbe {
+				options = append(options, map[string]any{"id": "reasoning_effort", "category": "thought_level", "type": "select", "currentValue": effort,
+					"options": []map[string]string{{"value": "high", "name": "High"}, {"value": "none", "name": "None"}}})
+			}
+			return options
 		}
 		levels := []map[string]string{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}
 		if model == "pro" {
@@ -181,6 +187,9 @@ func main() {
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "OLD REPLAY"}})
 			}
 			model, effort = "flash", "high"
+			if qoderProProbe {
+				model = "pro"
+			}
 			presets := []map[string]string{
 				{"modelId": "flash-high", "name": "Flash (High)"}, {"modelId": "flash-low", "name": "Flash (Low)"},
 				{"modelId": "pro-high", "name": "Pro (High)"}, {"modelId": "pro-low", "name": "Pro (Low)"}, {"modelId": "pro-max", "name": "Pro (Max)"},

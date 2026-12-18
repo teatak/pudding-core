@@ -22,7 +22,8 @@ func (s *Server) localAgentCatalog(c *cart.Context) error {
 }
 
 func (s *Server) acpCatalog(c *cart.Context) error {
-	catalog, err := s.engine.ACPCatalog(c.Request.Context(), c.Request.URL.Query().Get("provider"))
+	query := c.Request.URL.Query()
+	catalog, err := s.engine.ACPCatalog(c.Request.Context(), query.Get("provider"), query.Get("model"))
 	return writeAgentCatalog(c, catalog, err)
 }
 

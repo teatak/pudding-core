@@ -152,7 +152,7 @@ func (e *Engine) acpPaths(agent *acp.Agent) []string {
 }
 
 // Discovery uses a disposable workspace without chat tools or prompts.
-func (e *Engine) ACPCatalog(ctx context.Context, providerID string) (acp.Catalog, error) {
+func (e *Engine) ACPCatalog(ctx context.Context, providerID, modelID string) (acp.Catalog, error) {
 	if !IsDesktopRequest(ctx) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
@@ -166,7 +166,7 @@ func (e *Engine) ACPCatalog(ctx context.Context, providerID string) (acp.Catalog
 	if providerID == acp.Provider {
 		return e.antigravityCatalog(ctx)
 	}
-	return e.probeAgent(ctx, *adapter.acpAgent)
+	return e.probeAgent(ctx, *adapter.acpAgent, modelID)
 }
 
 func (e *Engine) TestAgent(ctx context.Context, profile config.AgentProfile) (acp.Catalog, error) {
@@ -191,10 +191,10 @@ func (e *Engine) TestAgent(ctx context.Context, profile config.AgentProfile) (ac
 	if agent.Provider == acp.Provider {
 		return e.discoverAgy(ctx, agyLaunch{agent, agent.Candidates()})
 	}
-	return e.probeAgent(ctx, agent)
+	return e.probeAgent(ctx, agent, "")
 }
 
-func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, error) {
+func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent, modelID string) (acp.Catalog, error) {
 	paths := agent.Candidates()
 	if len(paths) == 0 {
 		return acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}, nil
@@ -206,6 +206,12 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, 
 	defer os.RemoveAll(cwd)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	// Qoder persists set_config_option(model) even for a disposable session.
+	// Its startup flag selects the model for this process only.
+	qoder := agent.Provider == acp.QoderProvider || agent.Provider == acp.QoderCNProvider
+	if qoder && modelID != "" {
+		agent.Args = append(slices.Clone(agent.Args), "--model="+modelID)
+	}
 	c, err := agent.Open(ctx, e.auxCtx, paths, cwd, acp.ClientOptions{})
 	if err != nil {
 		return acp.Catalog{}, err
@@ -215,7 +221,10 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, 
 	if err != nil {
 		return acp.Catalog{}, err
 	}
-	if err := closeTemporaryACPSession(c, session.SessionID); err != nil {
+	if !qoder && modelID != "" {
+		err = c.ConfigureSelection(ctx, &session, modelID, "")
+	}
+	if err = errors.Join(err, closeTemporaryACPSession(c, session.SessionID)); err != nil {
 		return acp.Catalog{}, err
 	}
 	catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)

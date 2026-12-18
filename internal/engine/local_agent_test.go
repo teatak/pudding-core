@@ -472,27 +472,36 @@ func TestLocalAgentQoder(t *testing.T) {
 	t.Cleanup(func() { e.Stop(); e.Wait() })
 	log := filepath.Join(t.TempDir(), "calls")
 	t.Setenv("PUDDING_TEST_ACP_RPC_LOG", log)
-	if _, err := e.ACPCatalog(AllowRemoteConversation(context.Background()), acp.QoderProvider); !errors.Is(err, ErrLocalAgentDesktop) {
+	if _, err := e.ACPCatalog(AllowRemoteConversation(context.Background()), acp.QoderProvider, "pro"); !errors.Is(err, ErrLocalAgentDesktop) {
 		t.Fatalf("remote catalog: %v", err)
 	}
-	if _, err := e.ACPCatalog(ctx, "local_agent:unknown"); !errors.Is(err, ErrLocalAgent) {
+	if _, err := e.ACPCatalog(ctx, "local_agent:unknown", ""); !errors.Is(err, ErrLocalAgent) {
 		t.Fatalf("unregistered agent: %v", err)
 	}
 	// Having the international CLI must not silently enable a CN account.
-	missing, err := e.ACPCatalog(ctx, acp.QoderCNProvider)
+	missing, err := e.ACPCatalog(ctx, acp.QoderCNProvider, "")
 	if err != nil || missing.Status != "not_installed" {
 		t.Fatalf("unexpected CN fallback: %+v %v", missing, err)
 	}
 	if err := os.Link(binary, filepath.Join(os.Getenv("PATH"), "qoderclicn"+filepath.Ext(binary))); err != nil {
 		t.Fatal(err)
 	}
-	catalog, err := e.ACPCatalog(ctx, acp.QoderProvider)
+	catalog, err := e.ACPCatalog(ctx, acp.QoderProvider, "")
 	if err != nil || catalog.CurrentModelID != "flash" || catalog.SessionRestore != "resume" || !catalog.Image || catalog.Audio || len(catalog.Models) != 2 || catalog.Models[0].DisplayName != "Quick" || len(catalog.Models[0].ReasoningOptions) != 0 || catalog.Models[0].CanPlan || catalog.Models[1].CanExecute {
 		t.Fatalf("%+v %v", catalog, err)
 	}
+	selected, err := e.ACPCatalog(ctx, acp.QoderCNProvider, "pro")
+	if err != nil || selected.CurrentModelID != "pro" || len(selected.Models) != 2 || len(selected.Models[1].ReasoningOptions) != 2 {
+		t.Fatalf("CN model probe: %+v %v", selected, err)
+	}
 	raw, err := os.ReadFile(log)
-	if err != nil || strings.Contains(string(raw), "session/prompt") || !strings.Contains(string(raw), "session/delete") {
+	if err != nil || strings.Contains(string(raw), "session/prompt") || strings.Contains(string(raw), "session/set_config_option") || !strings.Contains(string(raw), "session/delete") {
 		t.Fatalf("catalog lifecycle: %s %v", raw, err)
+	}
+	customProbe := acp.Agent{Provider: "local_agent:acp_test", Programs: []string{binary}, Args: []string{"acp"}}
+	selected, err = e.probeAgent(ctx, customProbe, "pro")
+	if err != nil || selected.CurrentModelID != "pro" || len(selected.Models) != 2 || len(selected.Models[1].ReasoningOptions) != 3 || len(selected.Models[0].ReasoningOptions) != 0 {
+		t.Fatalf("standard ACP model probe: %+v %v", selected, err)
 	}
 	const sid = "peer"
 	if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: acp.QoderProvider, Model: "pro", ApprovalMode: store.ApprovalFull}); err != nil {

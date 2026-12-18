@@ -371,6 +371,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		if m := catalog.Models[0].CostMultiplier; m == nil || *m != 0.18 || catalog.Models[1].CostMultiplier != nil {
 			t.Fatalf("Qoder model multipliers: %+v", catalog.Models)
 		}
+		var selected acp.Catalog
+		requestFrom(t, "desktop", http.MethodGet, "/desktop/acp-catalog?provider=local_agent%3Aqoder&model=pro", nil, http.StatusOK, &selected)
+		if selected.CurrentModelID != "pro" || len(selected.Models) != 2 || len(selected.Models[0].ReasoningOptions) != 0 ||
+			selected.Models[1].DefaultReasoning != "high" || len(selected.Models[1].ReasoningOptions) != 2 || selected.Models[1].ReasoningOptions[1].Value != "none" {
+			t.Fatalf("model-specific ACP catalog: %+v", selected)
+		}
 		var quota acp.CreditQuota
 		requestFrom(t, "desktop", "GET", "/desktop/acp-quota?provider=local_agent:qoder", nil, 200, &quota)
 		if len(quota.Credits) != 1 || quota.Credits[0].Kind != "plan" || quota.Credits[0].Remaining != 0 ||
@@ -448,7 +454,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		type source struct{ name, provider, model, effort string }
 		api, agy, cli := source{"api", "fixture", "api", ""}, source{"agy", acp.Provider, "flash", "low"}, source{"codex", codexaccount.Provider, "fixture-model", "low"}
 		cn := source{"qoder-cn", acp.QoderCNProvider, "flash", ""}
-		catalog, err := host.ACPCatalog(engine.WithRequestSource(ctx, "desktop"), cn.provider)
+		catalog, err := host.ACPCatalog(engine.WithRequestSource(ctx, "desktop"), cn.provider, "")
 		if err != nil || len(catalog.Models) == 0 {
 			t.Fatalf("Qoder CN catalog: %+v %v", catalog, err)
 		}
