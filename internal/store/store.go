@@ -612,6 +612,7 @@ type ContentPart struct {
 	Text                string              `json:"text,omitempty"`
 	CallID              string              `json:"id,omitempty"`
 	Name                string              `json:"name,omitempty"`
+	ToolKind            string              `json:"toolKind,omitempty"`
 	Args                json.RawMessage     `json:"args,omitempty"`
 	Ok                  bool                `json:"ok,omitempty"`
 	Content             string              `json:"content,omitempty"`
@@ -650,6 +651,7 @@ func (p ContentPart) MarshalJSON() ([]byte, error) {
 		Text            string              `json:"text,omitempty"`
 		CallID          string              `json:"id,omitempty"`
 		Name            string              `json:"name,omitempty"`
+		ToolKind        string              `json:"toolKind,omitempty"`
 		Args            json.RawMessage     `json:"args,omitempty"`
 		Ok              *bool               `json:"ok,omitempty"`
 		Content         string              `json:"content,omitempty"`
@@ -685,6 +687,7 @@ func (p ContentPart) MarshalJSON() ([]byte, error) {
 		CallID:          p.CallID,
 		Name:            p.Name,
 		Args:            p.Args,
+		ToolKind:        p.ToolKind,
 		Content:         p.Content,
 		AttachmentKey:   p.AttachmentKey,
 		URL:             p.URL,
@@ -1502,6 +1505,9 @@ func NormalizeContentParts(parts []ContentPart) []ContentPart {
 		}
 		if part.Type != ContentPartProjectRef {
 			part.StartLine, part.StartColumn, part.EndLine, part.EndColumn = 0, 0, 0, 0
+		}
+		if part.Type != ContentPartToolUse {
+			part.ToolKind = ""
 		}
 		if part.Type != ContentPartFormResult {
 			part.Title, part.Schema, part.Result = "", nil, nil
@@ -2585,7 +2591,7 @@ type Store interface {
 	AppendTurnOutput(ctx context.Context, in AppendTurnOutputInput) (*AppendTurnOutputResult, error)
 	// UpdateTurnToolCall replaces the name and input of an active turn's tool
 	// without moving the original tool-use message in the conversation.
-	UpdateTurnToolCall(ctx context.Context, turnID, callID, name string, args json.RawMessage) error
+	UpdateTurnToolCall(ctx context.Context, turnID string, update ContentPart) error
 	// AppendTurnSteer 在指定 turn 仍 running 时追加用户引导。
 	// input.steered 在 ApplyTurnSteers 的安全采样边界落库。
 	AppendTurnSteer(ctx context.Context, in AppendTurnSteerInput) (*AppendTurnSteerResult, error)

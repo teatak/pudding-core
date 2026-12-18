@@ -1614,7 +1614,7 @@ func (s *Store) AppendTurnOutput(ctx context.Context, in store.AppendTurnOutputI
 	return out, err
 }
 
-func (s *Store) UpdateTurnToolCall(ctx context.Context, turnID, callID, name string, args json.RawMessage) error {
+func (s *Store) UpdateTurnToolCall(ctx context.Context, turnID string, update store.ContentPart) error {
 	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		turn, err := getTurnTx(ctx, tx, turnID)
 		if err != nil {
@@ -1626,15 +1626,16 @@ func (s *Store) UpdateTurnToolCall(ctx context.Context, turnID, callID, name str
 		// AssistantOutputSegments persists each tool use as its own message.
 		var id, raw string
 		if err := tx.QueryRowContext(ctx, `SELECT id,parts FROM messages WHERE turn_id=? AND kind=? AND json_extract(parts,'$[0].id')=?`,
-			turnID, store.MessageKindToolUse, callID).Scan(&id, &raw); err != nil {
+			turnID, store.MessageKindToolUse, update.CallID).Scan(&id, &raw); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return store.ErrNotFound
 			}
 			return err
 		}
 		parts := decodeParts(raw)
-		parts[0].Name = name
-		parts[0].Args = append(json.RawMessage(nil), args...)
+		parts[0].Name = update.Name
+		parts[0].ToolKind = update.ToolKind
+		parts[0].Args = append(json.RawMessage(nil), update.Args...)
 		_, err = tx.ExecContext(ctx, `UPDATE messages SET text=?, parts=? WHERE id=?`, store.MessageTextFromParts(parts), encodeParts(parts), id)
 		return err
 	})

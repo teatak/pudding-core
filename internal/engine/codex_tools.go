@@ -61,8 +61,7 @@ func (t *codexToolTurn) update(item codexruntime.Item, raw json.RawMessage, comp
 		e.hub.Publish(event.Event{SessionID: t.sessionID, TurnID: t.turnID, Kind: event.TurnTool, CallID: call.CallID, Name: name, Phase: "running", ArgsText: string(args)})
 	} else if !bytes.Equal(call.Args, args) {
 		call.Args = args
-		t.parts.ReplaceToolCall(call.CallID, call.Name, args)
-		if err := e.store.UpdateTurnToolCall(context.Background(), t.turnID, call.CallID, call.Name, args); err != nil {
+		if err := e.replaceNativeToolCall(t.turnID, t.parts, call); err != nil {
 			return err
 		}
 		e.hub.Publish(event.Event{SessionID: t.sessionID, TurnID: t.turnID, Kind: event.TurnTool, CallID: call.CallID, Name: name, Phase: "running", ArgsText: string(args)})

@@ -730,6 +730,7 @@ export const contentPart = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("tool_use"),
     id: z.string().optional(),
+    toolKind: z.string().optional(),
     name: z.string().optional(),
     args: z.unknown().optional(),
   }),

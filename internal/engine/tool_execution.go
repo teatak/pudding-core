@@ -76,7 +76,7 @@ func (e *Engine) completeToolCall(sessionID, turnID string, allowed []provider.T
 	}
 	e.hub.Publish(event.Event{
 		SessionID: sessionID, Kind: event.TurnTool, TurnID: turnID,
-		CallID: result.CallID, Name: result.Name, Phase: phase, Ok: &result.Ok,
+		CallID: result.CallID, Name: result.Name, ToolKind: call.ToolKind, Phase: phase, Ok: &result.Ok,
 		Content: result.Content, SummaryKind: result.SummaryKind, SummaryCount: result.SummaryCount,
 		Approval:    result.Approval,
 		Attachments: eventAttachmentsFromStore(result.Attachments),

@@ -336,6 +336,7 @@ type OutputLimitError struct{ Message string }
 func (e *OutputLimitError) Error() string { return e.Message }
 
 type ToolCallChunk struct {
+	ToolKind  string
 	Index     int
 	CallID    string
 	Name      string

@@ -46,6 +46,7 @@ export const turnDeltaEvent = z.object({
 
 export const turnToolEvent = z.object({
   kind: z.literal("turn.tool"),
+  toolKind: z.string().optional(),
   sessionID: z.string(),
   turnID: z.string(),
   callID: z.string(),

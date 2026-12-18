@@ -624,6 +624,7 @@ func main() {
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tool-cancel", "status": "in_progress", "rawInput": map[string]any{"path": "draft.md", "obsolete": true}})
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tool-cancel", "status": "in_progress", "rawInput": map[string]any{"path": "final.md"}})
 				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tool-cancel", "status": "in_progress", "rawInput": nil})
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tool-cancel", "kind": "read"})
 				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "CANCEL_READY"}})
 				continue
 			}

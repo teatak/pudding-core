@@ -2168,7 +2168,7 @@ func TestLocalAgentToolCallUpdateRawInput(t *testing.T) {
 	if len(toolUses) != 1 || len(toolResults) != 1 {
 		t.Fatalf("expected 1 tool_use and 1 tool_result, got tool_use=%d tool_result=%d", len(toolUses), len(toolResults))
 	}
-	if toolUses[0].CallID != "acp:tool-1" || toolUses[0].Name != "antigravity.read_file" {
+	if toolUses[0].CallID != "acp:tool-1" || toolUses[0].Name != "antigravity.read_file" || toolUses[0].ToolKind != "read" {
 		t.Fatalf("unexpected canonical tool_use identity: %+v", toolUses[0])
 	}
 	savedArgs := decodeArgsMap(t, toolUses[0].Args, "canonical tool_use.Args")
@@ -2180,6 +2180,9 @@ func TestLocalAgentToolCallUpdateRawInput(t *testing.T) {
 	var argsSnapshots []string
 	okCount := 0
 	for _, ev := range toolEvents {
+		if ev.ToolKind != "read" {
+			t.Errorf("lost tool kind in SSE: %+v", ev)
+		}
 		if ev.CallID != "acp:tool-1" {
 			t.Errorf("unexpected extra tool CallID in SSE: %q", ev.CallID)
 		}
@@ -2265,7 +2268,7 @@ func TestLocalAgentToolCallUpdateRawInput(t *testing.T) {
 		if len(cancelUses) != 1 || len(cancelResults) != 1 {
 			t.Fatalf("cancelled turn expected 1 tool_use and 1 tool_result, got tool_use=%d tool_result=%d", len(cancelUses), len(cancelResults))
 		}
-		if cancelUses[0].CallID != "acp:tool-cancel" || cancelResults[0].CallID != "acp:tool-cancel" || cancelResults[0].Ok || cancelResults[0].SummaryKind != tool.SummaryCancelled {
+		if cancelUses[0].ToolKind != "read" || cancelUses[0].CallID != "acp:tool-cancel" || cancelResults[0].CallID != "acp:tool-cancel" || cancelResults[0].Ok || cancelResults[0].SummaryKind != tool.SummaryCancelled {
 			t.Fatalf("unexpected cancelled tool records: use=%+v result=%+v", cancelUses[0], cancelResults[0])
 		}
 		if prompt == "tool-update-cancel" {
@@ -2293,8 +2296,8 @@ func TestLocalAgentToolCallUpdateRawInput(t *testing.T) {
 				cancelLastArgs = ev.ArgsText
 			}
 			if ev.Phase == "error" && ev.Ok != nil && !*ev.Ok {
-				if ev.SummaryKind != tool.SummaryCancelled {
-					t.Fatalf("SSE lost cancellation: %+v", ev)
+				if ev.SummaryKind != tool.SummaryCancelled || ev.ToolKind != "read" {
+					t.Fatalf("SSE lost cancellation or late kind: %+v", ev)
 				}
 				cancelErrCount++
 			}

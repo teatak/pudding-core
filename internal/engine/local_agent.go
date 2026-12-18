@@ -1224,19 +1224,18 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	// or identify a previously unlabelled call as a form via elicitation/create.
 	recordACPTool := func(toolID string, call tool.Call) error {
 		if _, exists := calls[toolID]; exists {
-			if err := e.store.UpdateTurnToolCall(context.Background(), turnID, call.CallID, call.Name, call.Args); err != nil {
+			if err := e.replaceNativeToolCall(turnID, parts, call); err != nil {
 				return err
 			}
-			parts.ReplaceToolCall(call.CallID, call.Name, call.Args)
 		} else {
-			parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: call.CallID, Name: call.Name, ArgsDelta: string(call.Args)})
+			parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: call.CallID, Name: call.Name, ToolKind: call.ToolKind, ArgsDelta: string(call.Args)})
 			if err := e.commitTurnParts(turnID, parts, true); err != nil {
 				return err
 			}
 			callOrder = append(callOrder, toolID)
 		}
 		calls[toolID] = call
-		e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnTool, CallID: call.CallID, Name: call.Name, Phase: "running", ArgsText: string(call.Args)})
+		e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.TurnTool, CallID: call.CallID, Name: call.Name, ToolKind: call.ToolKind, Phase: "running", ArgsText: string(call.Args)})
 		return nil
 	}
 	completeACPTool := func(call tool.Call, result tool.Result) error {
@@ -1345,11 +1344,21 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 					if flow != nil && name != "ask_question" {
 						callID = fmt.Sprintf("acp:%t:%d:%s", parts.execution != nil, len(flow.plans), update.ToolCallID)
 					}
-					call = tool.Call{CallID: callID, Name: strings.TrimPrefix(agent.Provider, "local_agent:") + "." + name, Args: args}
+					call = tool.Call{CallID: callID, Name: strings.TrimPrefix(agent.Provider, "local_agent:") + "." + name, ToolKind: update.Kind, Args: args}
 					outputErr = recordACPTool(update.ToolCallID, call)
 				} else if !finished[call.CallID] {
+					// Updates are partial. A status-only update keeps the previous
+					// category, while a later category can arrive without arguments.
+					changed := false
+					if update.Kind != "" && update.Kind != call.ToolKind {
+						call.ToolKind = update.Kind
+						changed = true
+					}
 					if args, ok := acpToolRawInput(update.RawInput); ok && !bytes.Equal(call.Args, args) {
 						call.Args = args
+						changed = true
+					}
+					if changed {
 						outputErr = recordACPTool(update.ToolCallID, call)
 					}
 				}

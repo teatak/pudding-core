@@ -3505,9 +3505,10 @@ func (a *turnPartAccumulator) AppendTool(chunk provider.ToolCallChunk) (string, 
 			callID = a.syntheticToolCallID(chunk.Index)
 		}
 		a.parts = append(a.parts, store.ContentPart{
-			Type:   store.ContentPartToolUse,
-			CallID: callID,
-			Name:   chunk.Name,
+			Type:     store.ContentPartToolUse,
+			CallID:   callID,
+			Name:     chunk.Name,
+			ToolKind: chunk.ToolKind,
 		})
 		partIndex = len(a.parts) - 1
 		a.toolPartByKey[key] = partIndex
@@ -3537,13 +3538,19 @@ func (a *turnPartAccumulator) AppendTool(chunk provider.ToolCallChunk) (string, 
 	return part.CallID, part.Name, chunk.ArgsDelta
 }
 
-// ReplaceToolCall applies a full snapshot for an already registered call.
-func (a *turnPartAccumulator) ReplaceToolCall(callID, name string, args json.RawMessage) {
-	key := "id:" + callID
-	a.parts[a.toolPartByKey[key]].Name = name
+// replaceNativeToolCall applies the same full snapshot to history and the active turn.
+func (e *Engine) replaceNativeToolCall(turnID string, a *turnPartAccumulator, call tool.Call) error {
+	key := "id:" + call.CallID
+	part := &a.parts[a.toolPartByKey[key]]
+	update := store.ContentPart{Type: store.ContentPartToolUse, CallID: call.CallID, Name: call.Name, ToolKind: call.ToolKind, Args: call.Args}
+	if err := e.store.UpdateTurnToolCall(context.Background(), turnID, update); err != nil {
+		return err
+	}
+	part.Name, part.ToolKind = update.Name, update.ToolKind
 	builder := a.toolArgs[key]
 	builder.Reset()
-	builder.Write(args)
+	builder.Write(update.Args)
+	return nil
 }
 
 func (a *turnPartAccumulator) toolKey(chunk provider.ToolCallChunk) string {

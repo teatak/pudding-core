@@ -24,6 +24,7 @@ type Call struct {
 	TurnID              string
 	CallID              string
 	Name                string
+	ToolKind            string // Agent-reported presentation only. Never used to authorize or dispatch a call.
 	Args                json.RawMessage
 	Mode                store.AgentMode
 	ProjectDirs         []string

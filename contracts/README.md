@@ -46,6 +46,11 @@ For `ask` and `deny`, the optional `approval.requested.payload.modelReview.reaso
 gives a brief explanation from the reviewer. The same text remains available as
 `approval.review.reason` on the tool event and saved result after the user decides.
 
+For ACP tool calls, `turn.tool` events and the stored `tool_use` part carry
+an optional `toolKind` for display. It is the latest category supplied by the
+agent, independent of the original name, arguments and permission decision.
+Clients must tolerate absent and unfamiliar categories.
+
 In ordinary generic ACP chats, `auto` allows verified reads of regular files
 inside authorized roots once. Such approvals carry `source: "rule"` and
 `reason: "safe_read"`. Generic ACP chats require an explicit reviewer on
