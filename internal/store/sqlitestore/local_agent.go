@@ -132,3 +132,15 @@ func (s *Store) RecordLocalAgentContext(ctx context.Context, sessionID, turnID s
 		return insertEventTx(ctx, tx, &event.Event{Kind: event.TurnLocalAgentContext, SessionID: sessionID, TurnID: turnID, Payload: payload})
 	})
 }
+
+// HasAgentUsage includes archived conversations, secondary roles and sessions
+// whose active model has since changed. No conversation data is rewritten.
+func (s *Store) HasAgentUsage(ctx context.Context, provider string) (bool, error) {
+	defer s.readLock()()
+	var used bool
+	err := s.readDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM local_agent_sessions WHERE provider=?1)
+ OR EXISTS(SELECT 1 FROM sessions WHERE provider=?1 OR json_extract(execution_model,'$.provider')=?1 OR json_extract(approval_model,'$.provider')=?1)
+ OR EXISTS(SELECT 1 FROM turns WHERE provider=?1)
+ OR EXISTS(SELECT 1 FROM queued_inputs WHERE provider=?1)`, provider).Scan(&used)
+	return used, err
+}

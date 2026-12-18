@@ -47,3 +47,42 @@ func TestSessionCatalogUsesAdvertisedPresets(t *testing.T) {
 		}
 	}
 }
+
+func TestStandardAgentCatalog(t *testing.T) {
+	var result SessionResult
+	err := json.Unmarshal([]byte(`{"configOptions":[
+ {"type":"boolean","id":"fast","currentValue":true},
+ {"type":"select","id":"engine","category":"model","currentValue":"x","options":[{"group":"g","options":[{"name":"X","value":"x"},{"name":"Y","value":"y"}]}]},
+ {"type":"select","id":"effort","category":"thought_level","currentValue":"low","options":[{"name":"Low","value":"low"}]}]}`), &result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := Capabilities{LoadSession: true}
+	caps.Prompt.Image = true
+	caps.Prompt.EmbeddedContext = true
+	catalog, err := result.Catalog(caps)
+	if err != nil || catalog.CurrentModelID != "x" || catalog.SessionRestore != "load" || !catalog.Image || !catalog.EmbeddedContext || catalog.Audio || len(catalog.Models) != 2 || catalog.Models[0].DefaultReasoning != "low" || len(catalog.Models[1].ReasoningOptions) != 0 {
+		t.Fatalf("selectors: %+v, %v", catalog, err)
+	}
+	caps.Session.Resume = &struct{}{}
+	var legacy SessionResult
+	if err := json.Unmarshal([]byte(`{"models":{"currentModelId":"second","availableModels":[{"modelId":"first"},{"modelId":"second"}]}}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err = legacy.Catalog(caps)
+	if err != nil || catalog.SessionRestore != "resume" || catalog.CurrentModelID != "second" || len(catalog.Models) != 2 || catalog.Models[0].ID != "first" {
+		t.Fatalf("legacy ACP selection or restore changed: %+v, %v", catalog, err)
+	}
+	result = SessionResult{}
+	catalog, err = result.Catalog(Capabilities{})
+	if err != nil || catalog.SessionRestore != "history" || catalog.CurrentModelID != "" || len(catalog.Models) != 1 || catalog.Models[0].ID != DefaultModel {
+		t.Fatalf("default: %+v, %v", catalog, err)
+	}
+	var c Client
+	if err := c.ConfigureSelection(t.Context(), &result, DefaultModel, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ConfigureSelection(t.Context(), &result, "removed", ""); err == nil {
+		t.Fatal("silently changed model")
+	}
+}

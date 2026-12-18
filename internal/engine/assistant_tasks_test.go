@@ -265,6 +265,7 @@ func TestAssistantDispatchKeepsTargetExecutor(t *testing.T) {
 		t.Fatalf("local executor without an admitted parent turn: %v", err)
 	}
 	if acp.SupportsReadOnlyProjects() {
+		configureTestAgy(t, db)
 		target.Provider, target.Model = acp.Provider, "gemini-4-neon"
 	}
 	if err := db.CreateSession(ctx, target); err != nil {

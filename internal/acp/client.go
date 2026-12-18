@@ -20,7 +20,43 @@ import (
 	"github.com/teatak/pudding-core/internal/agentprocess"
 )
 
-const Provider = "local_agent:antigravity"
+const (
+	Provider        = "local_agent:antigravity"
+	QoderProvider   = "local_agent:qoder"
+	QoderCNProvider = "local_agent:qoder-cn"
+)
+
+// Agent is resolved from local configuration, never from a conversation.
+type Agent struct {
+	Provider, Name string
+	Programs, Args []string
+	Env            map[string]string
+}
+
+var (
+	Antigravity = Agent{Provider: Provider, Name: "Antigravity", Programs: []string{"agy"}, Args: []string{"acp"}}
+	Qoder       = Agent{Provider: QoderProvider, Name: "Qoder", Programs: []string{"qodercli", "qoder"}, Args: []string{"--acp"}}
+	QoderCN     = Agent{Provider: QoderCNProvider, Name: "Qoder CN", Programs: []string{"qoderclicn"}, Args: []string{"--acp"}}
+)
+
+func (a Agent) Candidates() []string {
+	if a.Provider == Provider && a.Programs[0] == "agy" {
+		return Candidates()
+	}
+	home, _ := os.UserHomeDir()
+	var paths []string
+	for _, name := range a.Programs {
+		if home != "" && !filepath.IsAbs(name) {
+			if path, err := exec.LookPath(filepath.Join(home, ".local", "bin", name)); err == nil {
+				paths = append(paths, path)
+			}
+		}
+		if path, err := exec.LookPath(name); err == nil {
+			paths = append(paths, path)
+		}
+	}
+	return uniqueExecutables(paths)
+}
 
 // HostedProcessEnv lets Pudding's external MCP launcher recognize a managed agy.
 // It only suppresses the extra connection and carries no host credential.
@@ -55,6 +91,10 @@ func candidateExecutables(goos, home, localAppData, pathExecutable string) []str
 	if home != "" {
 		paths = append(paths, filepath.Join(home, ".gemini", "bin", name))
 	}
+	return uniqueExecutables(paths)
+}
+
+func uniqueExecutables(paths []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, p := range paths {
@@ -95,8 +135,22 @@ type Capabilities struct {
 	Session struct {
 		Resume *struct{} `json:"resume"`
 		Close  *struct{} `json:"close"`
+		Delete *struct{} `json:"delete"`
 	} `json:"sessionCapabilities"`
 }
+
+// An agent can resume without replay, replay via load, or require the
+// caller to supply history in a fresh session.
+func (c Capabilities) restoreMethod() string {
+	if c.Session.Resume != nil {
+		return "session/resume"
+	}
+	if c.LoadSession {
+		return "session/load"
+	}
+	return ""
+}
+
 type Initialization struct {
 	ProtocolVersion int          `json:"protocolVersion"`
 	Capabilities    Capabilities `json:"agentCapabilities"`
@@ -121,6 +175,7 @@ type SessionResult struct {
 	SessionID     string         `json:"sessionId"`
 	ConfigOptions []ConfigOption `json:"configOptions"`
 	Models        struct {
+		CurrentModelID  string `json:"currentModelId"`
 		AvailableModels []struct {
 			ID   string `json:"modelId"`
 			Name string `json:"name"`
@@ -185,6 +240,7 @@ type Handlers struct {
 }
 
 type Client struct {
+	Agent           Agent
 	Path            string
 	FormElicitation bool
 	Init            Initialization
@@ -207,17 +263,26 @@ type promptHandlers struct {
 }
 
 type ClientOptions struct {
-	Flags               []string
-	FormElicitation     bool
-	ReadOnlyProjects    []string
-	AutoCompactOverride string
+	Flags            []string
+	FormElicitation  bool
+	ReadOnlyProjects []string
 }
 
-func (o ClientOptions) applyEnvironment(cmd *exec.Cmd) {
-	cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
-	if o.AutoCompactOverride != "" {
-		// os/exec keeps the last value of each key when starting the child.
-		cmd.Env = append(cmd.Env, "AGY_CLI_AUTO_COMPACT_OVERRIDE="+o.AutoCompactOverride)
+// Only the child receives the overrides. os/exec keeps the last value of a key.
+func (a Agent) applyEnvironment(cmd *exec.Cmd) {
+	if len(a.Env) == 0 {
+		return
+	}
+	cmd.Env = cmd.Environ()
+	for k, v := range a.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+}
+
+func (a Agent) applyACPEnvironment(cmd *exec.Cmd) {
+	a.applyEnvironment(cmd)
+	if a.Provider == Provider {
+		cmd.Env = append(cmd.Environ(), HostedProcessEnv+"=1")
 	}
 }
 
@@ -266,14 +331,14 @@ type FormResponse struct {
 	Content map[string]json.RawMessage `json:"content,omitzero"`
 }
 
-func Open(ctx, lifetime context.Context, paths []string, cwd string, options ClientOptions) (*Client, error) {
+func (a Agent) Open(ctx, lifetime context.Context, paths []string, cwd string, options ClientOptions) (*Client, error) {
 	var failures []error
 	if len(paths) == 0 {
-		return nil, errors.New("Antigravity CLI not found; install agy or add its directory to PATH")
+		return nil, fmt.Errorf("%s CLI not found; install %s or add its directory to PATH", a.Name, a.Programs[0])
 	}
 	for _, p := range paths {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		c, err := start(attempt, lifetime, p, cwd, options)
+		c, err := a.start(attempt, lifetime, p, cwd, options)
 		cancel()
 		if err == nil {
 			return c, nil
@@ -285,8 +350,11 @@ func Open(ctx, lifetime context.Context, paths []string, cwd string, options Cli
 	}
 	return nil, errors.Join(failures...)
 }
-func start(ctx, lifetime context.Context, executable, cwd string, options ClientOptions) (*Client, error) {
-	args := append([]string{"acp"}, options.Flags...)
+func (a Agent) start(ctx, lifetime context.Context, executable, cwd string, options ClientOptions) (*Client, error) {
+	args := append([]string(nil), a.Args...)
+	if a.Provider == Provider {
+		args = append(args, options.Flags...)
+	}
 	cmd := exec.Command(executable, args...)
 	if len(options.ReadOnlyProjects) > 0 {
 		var err error
@@ -296,7 +364,7 @@ func start(ctx, lifetime context.Context, executable, cwd string, options Client
 		}
 	}
 	cmd.Dir = cwd
-	options.applyEnvironment(cmd)
+	a.applyACPEnvironment(cmd)
 	agentprocess.Configure(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -307,9 +375,12 @@ func start(ctx, lifetime context.Context, executable, cwd string, options Client
 		stdin.Close()
 		return nil, err
 	}
-	// stdout is exclusively JSON-RPC. Agent diagnostics go to the daemon log.
-	cmd.Stderr = os.Stderr
-	c := &Client{Path: executable, FormElicitation: options.FormElicitation, stdin: stdin, pending: map[string]chan message{}, done: make(chan struct{})}
+	// Qoder dumps failed JSON-RPC requests on stderr. These can include
+	// prompts and MCP credentials. Surface structured RPC errors instead.
+	if a.Provider == Provider {
+		cmd.Stderr = os.Stderr
+	}
+	c := &Client{Agent: a, Path: executable, FormElicitation: options.FormElicitation, stdin: stdin, pending: map[string]chan message{}, done: make(chan struct{})}
 	if err = cmd.Start(); err != nil {
 		stdin.Close()
 		return nil, err
@@ -545,7 +616,7 @@ type EnvVar struct {
 }
 
 // ErrSessionNotRestorable means the client cannot restore a saved context.
-var ErrSessionNotRestorable = errors.New("Antigravity cannot resume this session")
+var ErrSessionNotRestorable = errors.New("ACP agent cannot resume this session")
 
 // IsSessionNotRestorable deliberately excludes generic RPC/transport errors.
 func IsSessionNotRestorable(err error) bool {
@@ -576,18 +647,15 @@ func (c *Client) Session(ctx context.Context, cwd, id string, servers ...MCPServ
 	params := map[string]any{"cwd": cwd, "mcpServers": servers}
 	if id != "" {
 		params["sessionId"] = id
-		if c.Init.Capabilities.Session.Resume != nil {
-			method = "session/resume"
-		} else if c.Init.Capabilities.LoadSession {
-			method = "session/load"
-		} else {
+		method = c.Init.Capabilities.restoreMethod()
+		if method == "" {
 			return SessionResult{}, ErrSessionNotRestorable
 		}
 	}
 	var out SessionResult
 	err := c.Call(ctx, method, params, &out)
 	var rpc *RPCError
-	if method == "session/resume" && c.Init.Capabilities.LoadSession && ctx.Err() == nil &&
+	if c.Agent.Provider == Provider && method == "session/resume" && c.Init.Capabilities.LoadSession && ctx.Err() == nil &&
 		errors.As(err, &rpc) && rpc.Code == -32603 &&
 		rpc.Message == "Failed to read session "+id+"; retry, or load it with session/load" {
 		// A failed resume can still be loadable. Follow agy's explicit recovery
@@ -736,7 +804,7 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 			if u := reply.result.Usage; u != nil {
 				// AGY can report cache and reasoning as subsets of the input
 				// and output totals. Split each RPC before combining steers.
-				if u.Total > 0 && u.Total == u.Input+u.Output {
+				if c.Agent.Provider == Provider && u.Total > 0 && u.Total == u.Input+u.Output {
 					u.Input = max(0, u.Input-u.CachedRead-u.CachedWrite)
 					u.Output = max(0, u.Output-u.Thought)
 				}

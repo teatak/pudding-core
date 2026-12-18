@@ -60,7 +60,14 @@ func isTaskAgentSource(source string) bool {
 	return source == scheduledTaskSource || source == assistantResultSource
 }
 
+func standardACPProvider(id string) bool {
+	return acp.IsProvider(id) && id != acp.Provider && id != codexaccount.Provider
+}
+
 func agentSourceAllowed(source, providerName string) bool {
+	if standardACPProvider(providerName) {
+		return source == "desktop"
+	}
 	return isInteractiveAgentSource(source) || providerName == acp.Provider && isTaskAgentSource(source)
 }
 
@@ -74,6 +81,10 @@ func IsSupportedLocalAgent(provider string) bool {
 	return supported
 }
 
+func SupportsRemoteLocalAgent(provider string) bool {
+	return IsSupportedLocalAgent(provider) && agentSourceAllowed(remoteConversationSource, provider)
+}
+
 var ErrLocalAgent = errors.New("local agent unavailable")
 var ErrLocalAgentDesktop = errors.New("local Agent conversations require an interactive desktop request")
 
@@ -84,22 +95,139 @@ func (e *Engine) LocalAgentCatalog(ctx context.Context) (acp.Catalog, error) {
 	return e.antigravityCatalog(ctx)
 }
 
-func (e *Engine) localAgentCandidates() []string {
-	if e.localAgentPaths != nil {
-		return e.localAgentPaths
+// Only Codex has a separate account service. All ACP launches require an
+// enabled local profile, including queued turns and secondary uses of AGY.
+func (e *Engine) agentAdapter(id string) (agentAdapter, error) {
+	if id == codexaccount.Provider {
+		return agentAdapters[id], nil
 	}
-	return acp.Candidates()
+	profiles, err := e.config.ListAgents()
+	if err != nil {
+		return agentAdapter{}, err
+	}
+	for _, p := range profiles {
+		if p.ID != id {
+			continue
+		}
+		if !p.Enabled {
+			return agentAdapter{}, fmt.Errorf("%w: disabled agent", ErrLocalAgent)
+		}
+		agent := p.Agent()
+		if id == acp.Provider {
+			adapter := agentAdapters[id]
+			adapter.acpAgent = &agent
+			adapter.brand = agent.Name
+			return adapter, nil
+		}
+		return standardACPAdapter(&agent), nil
+	}
+	if id == acp.Provider && e.localAgentPaths != nil {
+		return agentAdapters[id], nil
+	}
+	return agentAdapter{}, fmt.Errorf("%w: agent is not configured", ErrLocalAgent)
 }
 
-func (e *Engine) agyAutoCompactOverride(ctx context.Context) (string, error) {
-	settings, err := e.config.Settings(ctx)
+// Resolve the executable and environment from the same saved profile.
+type agyLaunch struct {
+	acp.Agent
+	paths []string
+}
+
+func (e *Engine) agyLaunch() (agyLaunch, error) {
+	adapter, err := e.agentAdapter(acp.Provider)
 	if err != nil {
-		return "", err
+		return agyLaunch{}, err
 	}
-	return settings[config.SettingAgyAutoCompactOverride], nil
+	return agyLaunch{*adapter.acpAgent, e.acpPaths(adapter.acpAgent)}, nil
+}
+
+func (e *Engine) acpPaths(agent *acp.Agent) []string {
+	if agent.Provider == acp.Provider && e.localAgentPaths != nil {
+		return e.localAgentPaths
+	}
+	return agent.Candidates()
+}
+
+// Discovery uses a disposable workspace without chat tools or prompts.
+func (e *Engine) ACPCatalog(ctx context.Context, providerID string) (acp.Catalog, error) {
+	if !IsDesktopRequest(ctx) {
+		return acp.Catalog{}, ErrLocalAgentDesktop
+	}
+	adapter, err := e.agentAdapter(providerID)
+	if err != nil {
+		return acp.Catalog{}, err
+	}
+	if adapter.acpAgent == nil {
+		return acp.Catalog{}, ErrLocalAgent
+	}
+	if providerID == acp.Provider {
+		return e.antigravityCatalog(ctx)
+	}
+	return e.probeAgent(ctx, *adapter.acpAgent)
+}
+
+func (e *Engine) TestAgent(ctx context.Context, profile config.AgentProfile) (acp.Catalog, error) {
+	if !IsDesktopRequest(ctx) {
+		return acp.Catalog{}, ErrLocalAgentDesktop
+	}
+	profile.ID = ""
+	if err := profile.Normalize(); err != nil {
+		return acp.Catalog{}, err
+	}
+	agent := profile.Agent()
+	if agent.Provider == acp.Provider {
+		return e.discoverAgy(ctx, agyLaunch{agent, agent.Candidates()})
+	}
+	return e.probeAgent(ctx, agent)
+}
+
+func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, error) {
+	paths := agent.Candidates()
+	if len(paths) == 0 {
+		return acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}, nil
+	}
+	cwd, err := os.MkdirTemp("", "pudding-acp-catalog-")
+	if err != nil {
+		return acp.Catalog{}, err
+	}
+	defer os.RemoveAll(cwd)
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	c, err := agent.Open(ctx, e.auxCtx, paths, cwd, acp.ClientOptions{})
+	if err != nil {
+		return acp.Catalog{}, err
+	}
+	defer c.Close()
+	session, err := c.Session(ctx, cwd, "")
+	if err != nil {
+		return acp.Catalog{}, err
+	}
+	// Only the session just allocated for this probe may be removed.
+	cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer done()
+	if err := c.CloseSession(cleanup, session.SessionID); err != nil {
+		return acp.Catalog{}, err
+	}
+	if c.Init.Capabilities.Session.Delete != nil {
+		if err := c.Call(cleanup, "session/delete", map[string]string{"sessionId": session.SessionID}, nil); err != nil {
+			return acp.Catalog{}, err
+		}
+	}
+	return session.Catalog(c.Init.Capabilities)
 }
 
 func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
+	launch, err := e.agyLaunch()
+	if errors.Is(err, ErrLocalAgent) {
+		return acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}, nil
+	}
+	if err != nil {
+		return acp.Catalog{}, err
+	}
+	return e.discoverAgy(ctx, launch)
+}
+
+func (e *Engine) discoverAgy(ctx context.Context, launch agyLaunch) (acp.Catalog, error) {
 	root := filepath.Join(e.attachmentHome, "local-agents")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return acp.Catalog{}, err
@@ -111,12 +239,11 @@ func (e *Engine) antigravityCatalog(ctx context.Context) (acp.Catalog, error) {
 	defer os.RemoveAll(cwd)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	paths := e.localAgentCandidates()
 	out := acp.Catalog{Status: "not_installed", Models: []acp.CatalogModel{}}
-	if len(paths) == 0 {
+	if len(launch.paths) == 0 {
 		return out, nil
 	}
-	err = e.withTemporaryAgySession(ctx, paths, cwd, nil, func(c *acp.Client, session acp.SessionResult) error {
+	err = e.withTemporaryAgySession(ctx, launch, cwd, nil, func(c *acp.Client, session acp.SessionResult) error {
 		var readErr error
 		out, readErr = acp.SessionCatalog(session, c.Init.Capabilities)
 		if readErr == nil && e.localHostEndpoint != "" && acp.SupportsReadOnlyProjects() {
@@ -157,22 +284,25 @@ func (e *Engine) cachedACPCapabilities() *provider.ModelCapabilities {
 	return &caps
 }
 
+type acpRuntimeKey struct{ session, provider string }
+
 type localAgentRuntime struct {
+	selection            acp.SessionResult
 	mu                   sync.Mutex // preparation and the active prompt share a single ACP session
 	client               *acp.Client
 	state                *store.LocalAgentState
 	hostSecret           string
 	fullAccess           bool // process startup flags, scoped to this conversation
-	autoCompactOverride  string
 	readOnlyProjects     []string
 	sendWorkingDirectory bool // first prompt after restoring an existing agy conversation
 }
 
-func (e *Engine) localRuntime(id string) *localAgentRuntime {
+func (e *Engine) localRuntime(session, providerID string) *localAgentRuntime {
+	id := acpRuntimeKey{session, providerID}
 	e.localMu.Lock()
 	defer e.localMu.Unlock()
 	if e.localAgents == nil {
-		e.localAgents = map[string]*localAgentRuntime{}
+		e.localAgents = map[acpRuntimeKey]*localAgentRuntime{}
 	}
 	if e.localAgents[id] == nil {
 		e.localAgents[id] = &localAgentRuntime{}
@@ -184,7 +314,7 @@ func (e *Engine) closeLocalAgents(id string) {
 	e.localMu.Lock()
 	var targets []*localAgentRuntime
 	for key, r := range e.localAgents {
-		if id == "" || id == key {
+		if id == "" || id == key.session {
 			targets = append(targets, r)
 			delete(e.localAgents, key)
 		}
@@ -385,7 +515,12 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		return err
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || resolved.providerName != acp.Provider || !agentSourceAllowed(cfg.Source, acp.Provider) {
+	adapter, err := e.agentAdapter(resolved.providerName)
+	if err != nil {
+		return err
+	}
+	agent := adapter.acpAgent
+	if cfg == nil || agent == nil || !agentSourceAllowed(cfg.Source, agent.Provider) {
 		return ErrLocalAgentDesktop
 	}
 	// Read the effective policy when the turn runs, including queued inputs and
@@ -397,7 +532,11 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	flow := currentOrchestration(ctx)
 	hosted := flow != nil
 	executor := activeExecution(ctx) != nil
-	fullAccess := sess.ApprovalMode == store.ApprovalFull && !hosted
+	agy := agent.Provider == acp.Provider
+	if hosted && !agy {
+		return errors.New("ACP agent does not support handoff")
+	}
+	fullAccess := agy && sess.ApprovalMode == store.ApprovalFull && !hosted
 	var readOnlyProjects []string
 	if hosted {
 		project, err := e.store.GetProject(ctx, sess.ProjectID)
@@ -410,11 +549,11 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		readOnlyProjects = project.RootDirs
 	}
 	if !executor && r.state == nil {
-		state, err := e.store.GetLocalAgentState(ctx, id, acp.Provider, "")
+		state, err := e.store.GetLocalAgentState(ctx, id, agent.Provider, cfg.AccountID)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		if state != nil && state.LastTurnID != "" && state.PendingQuestionID == "" {
+		if agy && state != nil && state.LastTurnID != "" && state.PendingQuestionID == "" {
 			last, err := e.store.GetConversationTurn(ctx, id, state.LastTurnID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -424,18 +563,15 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		r.state = state
 	}
 	formElicitation := false
-	if !executor && e.tools != nil && plugin.RuntimeIDFromContext(ctx) != "" {
+	if agy && !executor && e.tools != nil && plugin.RuntimeIDFromContext(ctx) != "" {
 		defs, err := e.tools.Definitions(ctx, id)
 		if err != nil {
 			return fmt.Errorf("check Antigravity input panel availability: %w", err)
 		}
 		formElicitation = tool.HasDefinition(defs, tool.RequestUserInput)
 	}
-	override, err := e.agyAutoCompactOverride(ctx)
-	if err != nil {
-		return err
-	}
-	if r.client != nil && (!r.client.Alive() || r.fullAccess != fullAccess || r.autoCompactOverride != override ||
+	if r.client != nil && (!r.client.Alive() || r.client.Agent.Name != agent.Name ||
+		!slices.Equal(r.client.Agent.Programs, agent.Programs) || !slices.Equal(r.client.Agent.Args, agent.Args) || r.fullAccess != fullAccess || !maps.Equal(r.client.Agent.Env, agent.Env) ||
 		!slices.Equal(r.readOnlyProjects, readOnlyProjects) || r.state.CWD != cfg.CWD ||
 		(r.state.PendingQuestionID == "" && r.client.FormElicitation != formElicitation)) {
 		e.revokeLocalHost(r.hostSecret)
@@ -449,9 +585,8 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		} else if hosted {
 			flags = []string{"--include-default-customizations=false", "--sandbox"}
 		}
-		c, err := acp.Open(ctx, e.auxCtx, e.localAgentCandidates(), cfg.CWD, acp.ClientOptions{
+		c, err := agent.Open(ctx, e.auxCtx, e.acpPaths(agent), cfg.CWD, acp.ClientOptions{
 			Flags: flags, FormElicitation: formElicitation, ReadOnlyProjects: readOnlyProjects,
-			AutoCompactOverride: override,
 		})
 		if err != nil {
 			return err
@@ -461,7 +596,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		if r.state != nil {
 			agentID = r.state.AgentSessionID
 		}
-		secret, servers, err := e.newLocalHost(id)
+		secret, servers, err := e.newLocalHost(id, agy)
 		if err != nil {
 			c.Close()
 			return err
@@ -483,11 +618,11 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 				return ctx.Err()
 			}
 			if agentID != "" {
-				return fmt.Errorf("restore Antigravity session: %w", err)
+				return fmt.Errorf("restore %s session: %w", agent.Name, err)
 			}
-			return fmt.Errorf("create Antigravity session: %w", err)
+			return fmt.Errorf("create %s session: %w", agent.Name, err)
 		}
-		state := store.LocalAgentState{Provider: acp.Provider, SessionID: id, AgentSessionID: session.SessionID, Executable: c.Path, CWD: cfg.CWD, Image: c.Init.Capabilities.Prompt.Image, Audio: c.Init.Capabilities.Prompt.Audio, EmbeddedContext: c.Init.Capabilities.Prompt.EmbeddedContext}
+		state := store.LocalAgentState{Provider: agent.Provider, AccountID: cfg.AccountID, SessionID: id, AgentSessionID: session.SessionID, Executable: c.Path, CWD: cfg.CWD, Image: c.Init.Capabilities.Prompt.Image, Audio: c.Init.Capabilities.Prompt.Audio, EmbeddedContext: c.Init.Capabilities.Prompt.EmbeddedContext}
 		if r.state != nil && agentID != "" {
 			state.LastTurnID = r.state.LastTurnID
 			if session.SessionID == agentID {
@@ -519,9 +654,9 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		}
 		r.client = c
 		r.fullAccess = fullAccess
-		r.autoCompactOverride = override
 		r.readOnlyProjects = readOnlyProjects
-		r.sendWorkingDirectory = agentID != ""
+		r.selection = session
+		r.sendWorkingDirectory = agy && agentID != ""
 		r.hostSecret = secret
 		r.state = &state
 		if !executor && agentID == "" && reason != "" {
@@ -530,8 +665,25 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 			}
 		}
 	}
+	if agy {
+		err = configureAgy(ctx, r, resolved, flow, sess.ApprovalMode)
+	} else {
+		err = r.client.ConfigureSelection(ctx, &r.selection, resolved.model, cfg.ReasoningEffort)
+	}
+	if err != nil {
+		e.revokeLocalHost(r.hostSecret)
+		r.client.Close()
+		r.client = nil
+	}
+	return err
+}
+
+func configureAgy(ctx context.Context, r *localAgentRuntime, resolved *resolvedModel, flow *orchestration, approvalMode store.ApprovalMode) error {
+	cfg := resolved.config.LocalAgent
+	hosted := flow != nil
+	var err error
 	mode := "default"
-	if !hosted && sess.ApprovalMode == store.ApprovalAuto {
+	if !hosted && approvalMode == store.ApprovalAuto {
 		mode = "auto"
 	}
 	// A missing selection means the ACP session's current level. Capture it
@@ -557,11 +709,6 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	}
 	if err == nil && hosted {
 		err = confirmAgyModel(options, resolved.model)
-	}
-	if err != nil {
-		e.revokeLocalHost(r.hostSecret)
-		r.client.Close()
-		r.client = nil
 	}
 	return err
 }
@@ -961,8 +1108,14 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	promptCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	projectDigest, userDigest := e.localHostRulesSnapshot(r.hostSecret)
+	agent := r.client.Agent
+	agy := agent.Provider == acp.Provider
+	hostCtx := promptCtx
+	if agy {
+		hostCtx = acp.WithArtifactSession(promptCtx, r.state.AgentSessionID)
+	}
 	hostTurn := &LocalHostTurn{
-		SessionID: id, TurnID: turnID, Context: acp.WithArtifactSession(promptCtx, r.state.AgentSessionID), mu: &outputMu, active: active, parts: parts,
+		SessionID: id, TurnID: turnID, Context: hostCtx, mu: &outputMu, active: active, parts: parts,
 		guideDigests: maps.Clone(r.state.GuideDigests), projectRulesDigest: projectDigest, userInstructionsDigest: userDigest,
 	}
 	if r.hostSecret != "" && !answeringQuestion {
@@ -1001,7 +1154,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			promptSent = true
 			active.mu.Lock()
 			defer active.mu.Unlock()
-			if promptCtx.Err() == nil {
+			if promptCtx.Err() == nil && agy {
 				active.acceptingSteers = true
 				if parts.execution != nil {
 					active.checkLocalSteer = nil
@@ -1079,7 +1232,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 					if flow != nil && name != "ask_question" {
 						callID = fmt.Sprintf("acp:%t:%d:%s", parts.execution != nil, len(flow.plans), update.ToolCallID)
 					}
-					call = tool.Call{CallID: callID, Name: "antigravity." + name, Args: args}
+					call = tool.Call{CallID: callID, Name: strings.TrimPrefix(agent.Provider, "local_agent:") + "." + name, Args: args}
 					calls[update.ToolCallID] = call
 					callOrder = append(callOrder, update.ToolCallID)
 					parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: call.CallID, Name: call.Name, ArgsDelta: string(call.Args)})
@@ -1122,6 +1275,9 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 
 			}
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
+			if !agy {
+				return e.requestAgentPermission(permissionCtx, id, turnID, agent.Name, "acp:"+p.ToolCall.ToolCallID, p, nil)
+			}
 			return e.requestLocalPermission(permissionCtx, id, turnID, r.hostSecret, p)
 		}, Elicit: func(formCtx context.Context, form acp.FormRequest) (acp.FormResponse, error) {
 			if parts.execution != nil {
@@ -1160,7 +1316,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			if flow != nil && flow.plan != "" && outputErr == nil {
 				outputErr = fmt.Errorf("Antigravity left %s unfinished during handoff", call.Name)
 			}
-			toolResult := tool.Result{Content: agyUnfinishedTool}
+			toolResult := tool.Result{Content: agent.Name + " ended before this tool returned"}
 			switch {
 			case ctx.Err() != nil || result.StopReason == "cancelled":
 				toolResult.Content = "cancelled"
@@ -1212,7 +1368,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		return failed(err)
 	}
 	if result.StopReason != "end_turn" {
-		return failed(fmt.Errorf("Antigravity stopped: %s", result.StopReason))
+		return failed(fmt.Errorf("%s stopped: %s", agent.Name, result.StopReason))
 	}
 	if flow != nil && flow.plan != "" && (!r.client.Alive() || r.state.PendingQuestionID != "") {
 		return failed(errors.New("Antigravity did not finish planning cleanly"))

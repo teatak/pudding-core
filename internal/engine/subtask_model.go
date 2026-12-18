@@ -69,7 +69,11 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 			}
 		}
 		if local, err := e.childLocalContext(ctx, parentID, acp.Provider); err == nil {
-			if len(e.localAgentCandidates()) > 0 {
+			launch, pathErr := e.agyLaunch()
+			if pathErr != nil && !errors.Is(pathErr, ErrLocalAgent) {
+				return nil, pathErr
+			}
+			if len(launch.paths) > 0 {
 				ids = append(ids, acp.Provider)
 			}
 			if interactiveAgentRequest(local) && e.codexAccounts != nil {

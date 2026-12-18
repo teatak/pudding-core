@@ -49,7 +49,7 @@ type LocalHostTurn struct {
 
 // Resolve live instructions before the model runs, so refreshing them does not
 // require a catalog round trip. Tool discovery and schemas remain on demand.
-func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, antigravity bool) (string, error) {
+func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, preferHostTools bool) (string, error) {
 	sess, err := e.store.GetSession(ctx, turn.SessionID)
 	if err != nil {
 		return "", err
@@ -84,7 +84,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, antig
 		toolGuidance = `On this first user turn, immediately call run_tool with {"tool":"builtin_set_turn_topic","arguments":{"title":"<short title>"}} (2-12 Chinese characters or 2-6 words in the user's language; no discover_tools needed) before or alongside your first step; do not defer it to the end of a multi-step task. Otherwise do not call tools for greetings or requests that need no tools.`
 	}
 	codeToolGuidance := ""
-	if antigravity && sess.ActiveMode == store.ModeCode {
+	if preferHostTools && sess.ActiveMode == store.ModeCode {
 		codeToolGuidance = " In Code mode, find filenames with builtin_file_list, search content with builtin_file_search, and read matches with builtin_file_slice. Use builtin_code_* for LSP queries. Prefer builtin_file_patch (path+old_text/new_text or atomic same-root files[]) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo. Fetch schemas once in a discover_tools(queries:[...]) batch and reuse them via run_tool."
 	}
 	if sess.ActiveMode == store.ModeCode && runtime.GOOS == "darwin" {
@@ -220,7 +220,7 @@ func (e *Engine) commitLocalHostRules(secret string, turn *LocalHostTurn) {
 }
 
 func (e *Engine) SetLocalHostEndpoint(endpoint string) { e.localHostEndpoint = endpoint }
-func (e *Engine) newLocalHost(id string) (string, []acp.MCPServer, error) {
+func (e *Engine) newLocalHost(id string, antigravity bool) (string, []acp.MCPServer, error) {
 	if e.localHostEndpoint == "" {
 		return "", nil, nil
 	}
@@ -228,7 +228,7 @@ func (e *Engine) newLocalHost(id string) (string, []acp.MCPServer, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	secret := e.registerLocalHost(id, true)
+	secret := e.registerLocalHost(id, antigravity)
 	return secret, []acp.MCPServer{{Name: agenthost.Name, Command: executable, Args: []string{"mcp", "--host"}, Env: []acp.EnvVar{{Name: "PUDDING_MCP_HOST_URL", Value: e.localHostEndpoint}, {Name: "PUDDING_MCP_HOST_TOKEN", Value: secret}}}}, nil
 }
 func (e *Engine) registerLocalHost(id string, antigravity bool) string {

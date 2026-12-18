@@ -17,12 +17,13 @@ var conversationUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]
 
 // CleanConversation passes only full IDs: agy also accepts ambiguous-to-us
 // prefixes and an invocation without IDs can select unrelated conversations.
-func CleanConversation(ctx context.Context, paths []string, id string) error {
+func (a Agent) CleanConversation(ctx context.Context, paths []string, id string) error {
 	if !conversationUUID.MatchString(id) {
 		return errors.New("expected a full Antigravity conversation UUID")
 	}
 	for _, path := range paths {
 		cmd := exec.CommandContext(ctx, path, "conversations", "clean", "--yes", "--", id)
+		a.applyEnvironment(cmd)
 		agentprocess.Configure(cmd)
 		cmd.Cancel = func() error { return agentprocess.Terminate(cmd) }
 		output, err := cmd.Output()

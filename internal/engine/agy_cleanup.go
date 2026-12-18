@@ -2,30 +2,28 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
 	"github.com/teatak/pudding-core/internal/acp"
 )
 
-func (e *Engine) withTemporaryAgySession(ctx context.Context, paths []string, cwd string, pool *agyTextPool, use func(*acp.Client, acp.SessionResult) error) error {
+func (e *Engine) withTemporaryAgySession(ctx context.Context, launch agyLaunch, cwd string, pool *agyTextPool, use func(*acp.Client, acp.SessionResult) error) error {
 	if err := e.auxCtx.Err(); err != nil {
 		return err
 	}
-	override, err := e.agyAutoCompactOverride(ctx)
-	if err != nil {
-		return err
-	}
+	var err error
 	var c *acp.Client
 	if pool != nil {
-		w, err := pool.acquire(ctx, e.auxCtx, paths, override)
+		w, err := pool.acquire(ctx, e.auxCtx, launch)
 		if err != nil {
 			return err
 		}
 		c = w.client
 		defer pool.release(e.auxCtx, w)
 	} else {
-		c, err = acp.Open(ctx, e.auxCtx, paths, cwd, acp.ClientOptions{AutoCompactOverride: override})
+		c, err = launch.Open(ctx, e.auxCtx, launch.paths, cwd, acp.ClientOptions{})
 		if err != nil {
 			return err
 		}
@@ -96,10 +94,16 @@ func (e *Engine) cleanAgyConversations(ctx context.Context, now time.Time) {
 	if len(ids) == 0 {
 		return
 	}
-	paths := e.localAgentCandidates()
+	launch, err := e.agyLaunch()
+	if err != nil {
+		if !errors.Is(err, ErrLocalAgent) {
+			slog.Warn("read Antigravity config", "err", err)
+		}
+		return
+	}
 	for _, id := range ids {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := acp.CleanConversation(attempt, paths, id)
+		err := launch.CleanConversation(attempt, launch.paths, id)
 		cancel()
 		if ctx.Err() != nil {
 			return

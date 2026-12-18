@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +29,6 @@ const (
 	SettingToolResultCoolingKeepTurns   = "tool_result_cooling_keep_turns"
 	SettingCompactTailInputTurns        = "compact_tail_input_turns"
 	SettingCompactAutoThresholdPercent  = "compact_auto_threshold_percent"
-	SettingAgyAutoCompactOverride       = "agy_auto_compact_override"
 	SettingShowCompactSummary           = "show_compact_summary"
 	SettingShowReasoning                = "show_reasoning"
 	SettingShowRawToolInfo              = "show_raw_tool_info"
@@ -47,7 +45,6 @@ const (
 	DefaultToolResultCoolingKeepTurns  = 2
 	DefaultCompactTailInputTurns       = 2
 	DefaultCompactAutoThresholdPercent = 80
-	DefaultAgyAutoCompactOverride      = "80%"
 	DefaultEditorFontFamily            = "ui-monospace, SFMono-Regular, Menlo, Monaco, Cascadia Code, Consolas, monospace"
 	DefaultEditorFontSize              = 12
 	DefaultEditorLineHeight            = 20
@@ -305,11 +302,11 @@ type developerSettingsYAML struct {
 }
 
 type compactSettingsYAML struct {
-	ToolResultCoolingEnabled   *bool   `yaml:"tool_result_cooling_enabled,omitempty"`
-	ToolResultCoolingKeepTurns *int    `yaml:"tool_result_cooling_keep_turns,omitempty"`
-	TailInputTurns             int     `yaml:"tail_input_turns,omitempty"`
-	AutoThresholdPercent       *int    `yaml:"auto_threshold_percent,omitempty"`
-	AgyAutoCompactOverride     *string `yaml:"agy_auto_compact_override,omitempty"`
+	ToolResultCoolingEnabled     *bool   `yaml:"tool_result_cooling_enabled,omitempty"`
+	ToolResultCoolingKeepTurns   *int    `yaml:"tool_result_cooling_keep_turns,omitempty"`
+	TailInputTurns               int     `yaml:"tail_input_turns,omitempty"`
+	AutoThresholdPercent         *int    `yaml:"auto_threshold_percent,omitempty"`
+	LegacyAgyAutoCompactOverride *string `yaml:"agy_auto_compact_override,omitempty"`
 }
 
 type displaySettingsYAML struct {
@@ -402,7 +399,6 @@ func (s settingsYAML) asMap() map[string]string {
 		SettingToolResultCoolingKeepTurns:   strconv.Itoa(s.toolResultCoolingKeepTurns()),
 		SettingCompactTailInputTurns:        strconv.Itoa(s.compactTailInputTurns()),
 		SettingCompactAutoThresholdPercent:  strconv.Itoa(s.compactAutoThresholdPercent()),
-		SettingAgyAutoCompactOverride:       s.agyAutoCompactOverride(),
 		SettingShowCompactSummary:           formatBoolSetting(s.showCompactSummary()),
 		SettingShowReasoning:                formatBoolSetting(s.showReasoning()),
 		SettingShowRawToolInfo:              formatBoolSetting(s.showRawToolInfo()),
@@ -452,12 +448,6 @@ func (s *settingsYAML) set(key, raw string) error {
 			return err
 		}
 		s.Compact.AutoThresholdPercent = &n
-	case SettingAgyAutoCompactOverride:
-		value := strings.ToUpper(strings.TrimSpace(raw))
-		if !validAgyAutoCompactOverride(value) {
-			return fmt.Errorf("%w: expected an empty value, 1-100%% or 1-1048576 tokens (e.g. 800K)", ErrInvalidSetting)
-		}
-		s.Compact.AgyAutoCompactOverride = &value
 	case SettingShowCompactSummary:
 		v, err := parseBoolSetting(raw)
 		if err != nil {
@@ -533,14 +523,6 @@ func (s settingsYAML) compactAutoThresholdPercent() int {
 	return DefaultCompactAutoThresholdPercent
 }
 
-func (s settingsYAML) agyAutoCompactOverride() string {
-	// An explicit empty value leaves agy's own environment untouched.
-	if s.Compact.AgyAutoCompactOverride != nil {
-		return *s.Compact.AgyAutoCompactOverride
-	}
-	return DefaultAgyAutoCompactOverride
-}
-
 func (s settingsYAML) showCompactSummary() bool {
 	if s.Display.CompactSummary != nil {
 		return *s.Display.CompactSummary
@@ -588,29 +570,6 @@ func (s settingsYAML) editorLineHeight() int {
 		return *s.Editor.LineHeight
 	}
 	return DefaultEditorLineHeight
-}
-
-var agyCompactValue = regexp.MustCompile(`^([0-9]{1,7})(?:[.]([0-9]{1,6}))?([%KM]?)$`)
-
-func validAgyAutoCompactOverride(value string) bool {
-	if value == "" {
-		return true
-	}
-	parts := agyCompactValue.FindStringSubmatch(value)
-	if parts == nil {
-		return false
-	}
-	// agy uses decimal K/M units. Only allow fractions that give whole tokens.
-	scale := map[string]int{"K": 3, "M": 6}[parts[3]]
-	if len(parts[2]) > scale {
-		return false
-	}
-	n, err := strconv.Atoi(parts[1] + parts[2] + strings.Repeat("0", scale-len(parts[2])))
-	limit := 1 << 20
-	if parts[3] == "%" {
-		limit = 100
-	}
-	return err == nil && n > 0 && n <= limit
 }
 
 func parseIntSetting(raw string, min, max int) (int, error) {

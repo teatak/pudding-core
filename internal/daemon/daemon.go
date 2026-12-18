@@ -130,6 +130,10 @@ func Start(opts Options) (*Daemon, error) {
 		_ = st.Close()
 		return nil, err
 	}
+	if err := cfg.PrepareAgents(context.Background(), st.HasAgentUsage); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("initialize agent profiles: %w", err)
+	}
 	audioCfg, err := cfg.Audio(context.Background())
 	if err != nil {
 		slog.Warn("daemon: audio config unavailable, using defaults", "err", err)

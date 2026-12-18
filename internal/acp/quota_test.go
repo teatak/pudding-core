@@ -75,7 +75,7 @@ cat <<'JSON'
 			if err := os.WriteFile(path, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
-			quota, err := ReadQuota(context.Background(), []string{path})
+			quota, err := Antigravity.ReadQuota(context.Background(), []string{path})
 			if entry.allowed {
 				if err != nil || len(quota.Groups) != 2 {
 					t.Fatalf("quota = %+v, err = %v", quota, err)

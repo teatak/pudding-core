@@ -21,6 +21,7 @@ import (
 
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/credentialstore"
 	"github.com/teatak/pudding-core/internal/credentialstore/credentialtest"
 	"github.com/teatak/pudding-core/internal/engine"
@@ -50,6 +51,12 @@ func TestLocalAgentRemoteBoundary(t *testing.T) {
 	}
 	for _, test := range []struct{ method, path, body string }{
 		{"GET", "/desktop/local-agent-catalog", ""},
+		{"GET", "/desktop/agents", ""},
+		{"POST", "/desktop/agents", "{}"},
+		{"POST", "/desktop/agent-test", "{}"},
+		{"PATCH", "/desktop/agents/local_agent:antigravity", "{}"},
+		{"DELETE", "/desktop/agents/local_agent:antigravity", ""},
+		{"GET", "/desktop/acp-catalog?provider=local_agent:qoder", ""},
 		{"GET", "/desktop/local-agent-quota?refresh=1", ""},
 		{"GET", "/desktop/codex/account", ""},
 		{"GET", "/desktop/codex/models", ""},
@@ -213,7 +220,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	// Isolate the parent CLI profile before any launcher can read its paths.
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(home, ".codex"))
-	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}} {
+	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}, {"qodercli", "acp"}} {
 		name := cli.name
 		if runtime.GOOS == "windows" {
 			name += ".exe"
@@ -324,6 +331,52 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		return string(data)
 	}
+	var initial struct {
+		Agents []config.AgentProfile `json:"agents"`
+	}
+	requestFrom(t, "desktop", "GET", "/desktop/agents", nil, 200, &initial)
+	if len(initial.Agents) != 0 {
+		t.Fatal("fresh install must not discover agents from PATH")
+	}
+	requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
+	agy := config.AgentProfile{DisplayName: "Antigravity", Command: "agy", Args: []string{"acp"}, Enabled: true}
+	requestFrom(t, "desktop", "POST", "/desktop/agents", agy, 200, nil)
+	t.Run("Qoder catalog and desktop conversation boundary", func(t *testing.T) {
+		var saved config.AgentProfile
+		qoder := config.AgentProfile{DisplayName: "Qoder", Command: "qodercli", Args: []string{"--acp"}, Enabled: true}
+		var probe acp.Catalog
+		requestFrom(t, "desktop", "POST", "/desktop/agent-test", qoder, 200, &probe)
+		if probe.Status != "ready" || probe.SessionRestore != "resume" || probe.CurrentModelID != "flash" || !probe.EmbeddedContext {
+			t.Fatalf("connection test: %+v", probe)
+		}
+		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
+		requestFrom(t, "desktop", "POST", "/desktop/agents", qoder, 200, &saved)
+		if saved.ID != acp.QoderProvider {
+			t.Fatalf("lost profile identity: %+v", saved)
+		}
+		requestFrom(t, "desktop", "POST", "/desktop/agents", qoder, 409, nil)
+		saved.Enabled = false
+		requestFrom(t, "desktop", "PATCH", "/desktop/agents/"+saved.ID, saved, 200, nil)
+		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
+		saved.Enabled = true
+		saved.DisplayName = "Qoder Work"
+		requestFrom(t, "desktop", "PATCH", "/desktop/agents/"+saved.ID, saved, 200, nil)
+		var catalog acp.Catalog
+		requestFrom(t, "desktop", http.MethodGet, "/desktop/acp-catalog?provider=local_agent%3Aqoder", nil, http.StatusOK, &catalog)
+		if catalog.Status != "ready" || catalog.SessionRestore != probe.SessionRestore || catalog.CurrentModelID != probe.CurrentModelID || len(catalog.Models) != 2 || catalog.Models[0].ID != "flash" {
+			t.Fatalf("Qoder catalog: %+v", catalog)
+		}
+		choice := map[string]string{"provider": acp.QoderProvider, "model": catalog.Models[0].ID}
+		requestFrom(t, "remote", http.MethodPost, "/sessions", choice, http.StatusBadRequest, nil)
+		var session store.Session
+		requestFrom(t, "desktop", http.MethodPost, "/sessions", choice, http.StatusCreated, &session)
+		requestFrom(t, "remote", http.MethodPatch, "/sessions/"+session.ID, choice, http.StatusBadRequest, nil)
+		requestFrom(t, "desktop", "DELETE", "/desktop/agents/"+saved.ID, nil, 204, nil)
+		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
+		if _, err := ms.GetSession(ctx, session.ID); err != nil {
+			t.Fatalf("deleting the configuration deleted history: %v", err)
+		}
+	})
 	t.Run("independent commit drafts use only the selected model and staged changes", func(t *testing.T) {
 		root := t.TempDir()
 		runProjectGit(t, root, "init", "--quiet")
@@ -366,6 +419,9 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		t.Setenv("PUDDING_TEST_ACP_RPC_LOG", filepath.Join(home, "planner.log"))
 		db, events := storetest.New(t), event.NewHub()
+		if _, err := db.SaveAgent("", agy); err != nil {
+			t.Fatal(err)
+		}
 		runner := tool.NewBuiltinRunner(tool.WithHomeDir(home))
 		if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "fixture", DisplayName: "fixture", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "api"}, {ID: "api-planner"}}}); err != nil {
 			t.Fatal(err)
@@ -1093,6 +1149,9 @@ func TestLocalAgentHostMCP(t *testing.T) {
 	t.Setenv("HOME", home)
 	ms := storetest.New(t)
 	hub := event.NewHub()
+	if _, err := ms.SaveAgent("", config.AgentProfile{DisplayName: "Antigravity", Command: "agy", Args: []string{"acp"}, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 	skills := skill.NewService(home)
 	plugins := plugin.NewService(home, ms)
 	builtins := tool.NewBuiltinRunner(tool.WithHomeDir(home), tool.WithSkills(skills), tool.WithPluginEndpoints(plugins))

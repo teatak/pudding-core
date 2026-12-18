@@ -80,12 +80,15 @@ func hasAgyChoice(options []acp.ConfigOption, id, value string) bool {
 }
 
 func (e *Engine) agyIsolatedText(ctx context.Context, cwd, model, prompt string, review *localReviewRequest) (string, error) {
-	paths := e.localAgentCandidates()
-	if len(paths) == 0 {
+	launch, err := e.agyLaunch()
+	if err != nil {
+		return "", err
+	}
+	if len(launch.paths) == 0 {
 		return "", ErrNoModel
 	}
 	var message string
-	err := e.withTemporaryAgySession(ctx, paths, cwd, &e.agyText, func(c *acp.Client, session acp.SessionResult) error {
+	err = e.withTemporaryAgySession(ctx, launch, cwd, &e.agyText, func(c *acp.Client, session acp.SessionResult) error {
 		if !hasAgyChoice(session.ConfigOptions, "model", model) {
 			return ErrNoModel
 		}

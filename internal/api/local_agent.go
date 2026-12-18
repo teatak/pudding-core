@@ -8,12 +8,112 @@ import (
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/engine"
 )
 
 func (s *Server) localAgentCatalog(c *cart.Context) error {
 	catalog, err := s.engine.LocalAgentCatalog(c.Request.Context())
 	if err != nil {
+		return localAgentFailure(c, err)
+	}
+	c.JSON(http.StatusOK, catalog)
+	return nil
+}
+
+func (s *Server) acpCatalog(c *cart.Context) error {
+	catalog, err := s.engine.ACPCatalog(c.Request.Context(), c.Request.URL.Query().Get("provider"))
+	return writeAgentCatalog(c, catalog, err)
+}
+
+func (s *Server) testAgent(c *cart.Context) error {
+	if !engine.IsDesktopRequest(c.Request.Context()) {
+		return localAgentFailure(c, engine.ErrLocalAgentDesktop)
+	}
+	var profile config.AgentProfile
+	if err := decode(c, &profile); err != nil {
+		return badRequest(c, "invalid agent")
+	}
+	catalog, err := s.engine.TestAgent(c.Request.Context(), profile)
+	if invalidAgentInput(c, err) {
+		return nil
+	}
+	return writeAgentCatalog(c, catalog, err)
+}
+
+func (s *Server) agentProfiles(c *cart.Context) error {
+	if !engine.IsDesktopRequest(c.Request.Context()) {
+		return localAgentFailure(c, engine.ErrLocalAgentDesktop)
+	}
+	c.Response.Header().Set("Cache-Control", "no-store")
+	if c.Request.Method == http.MethodGet {
+		profiles, err := s.config.ListAgents()
+		if err != nil {
+			return s.fail(c, err)
+		}
+		c.JSON(http.StatusOK, map[string]any{"agents": profiles})
+		return nil
+	}
+	manager, ok := s.config.(interface {
+		SaveAgent(string, config.AgentProfile) (config.AgentProfile, error)
+		DeleteAgent(string) error
+	})
+	if !ok {
+		return badRequest(c, "settings are read-only")
+	}
+	id, _ := c.Param("id")
+	if c.Request.Method == http.MethodDelete {
+		if err := manager.DeleteAgent(id); err != nil {
+			return s.fail(c, err)
+		}
+		c.String(http.StatusNoContent, "")
+		return nil
+	}
+	var profile config.AgentProfile
+	if err := decode(c, &profile); err != nil {
+		return badRequest(c, "invalid agent")
+	}
+	saved, err := manager.SaveAgent(id, profile)
+	if errors.Is(err, config.ErrAgentConflict) {
+		c.JSON(http.StatusConflict, map[string]string{"error": "agent_conflict"})
+		return nil
+	}
+	if invalidAgentInput(c, err) {
+		return nil
+	}
+	if errors.Is(err, config.ErrInvalidSetting) {
+		return badRequest(c, err.Error())
+	}
+	if err != nil {
+		return s.fail(c, err)
+	}
+	// A connection test can queue a temporary conversation before AGY is configured.
+	if saved.ID == acp.Provider && saved.Enabled {
+		s.engine.NotifyAgyCleanup()
+	}
+	c.JSON(http.StatusOK, saved)
+	return nil
+}
+
+func invalidAgentInput(c *cart.Context, err error) bool {
+	switch {
+	case errors.Is(err, config.ErrAgentEnv):
+		c.JSON(http.StatusBadRequest, map[string]string{"error": "agent_invalid_env"})
+	case errors.Is(err, config.ErrAgentThreshold):
+		c.JSON(http.StatusBadRequest, map[string]string{"error": "agent_invalid_threshold"})
+	default:
+		return false
+	}
+	return true
+}
+
+func writeAgentCatalog(c *cart.Context, catalog acp.Catalog, err error) error {
+	if err != nil {
+		var rpc *acp.RPCError
+		if errors.As(err, &rpc) && rpc.Code == -32000 {
+			c.JSON(http.StatusBadRequest, map[string]string{"error": "local_agent_auth_required", "detail": rpc.Message})
+			return nil
+		}
 		return localAgentFailure(c, err)
 	}
 	c.JSON(http.StatusOK, catalog)

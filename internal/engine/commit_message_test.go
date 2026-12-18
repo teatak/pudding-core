@@ -320,7 +320,7 @@ func TestAgyTextPool(t *testing.T) {
 	}
 	// A concurrent request must not borrow the active ACP client.
 	first := idle()
-	err = e.withTemporaryAgySession(ctx, e.localAgentPaths, t.TempDir(), &e.agyText, func(busy *acp.Client, _ acp.SessionResult) error {
+	err = e.withTemporaryAgySession(ctx, agyLaunch{acp.Antigravity, e.localAgentPaths}, t.TempDir(), &e.agyText, func(busy *acp.Client, _ acp.SessionResult) error {
 		_, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "concurrent", "en")
 		if err != nil {
 			return err
@@ -337,14 +337,14 @@ func TestAgyTextPool(t *testing.T) {
 		t.Fatal("more than one idle process retained")
 	}
 	before := idle()
-	if err := st.SetSettings(ctx, map[string]string{config.SettingAgyAutoCompactOverride: "800K"}); err != nil {
+	if _, err := st.SaveAgent("", config.AgentProfile{DisplayName: "AGY", Command: "agy", Args: []string{"acp"}, Enabled: true, Env: map[string]string{config.AgyCompactEnv: "800K"}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "new settings", "en"); err != nil || before.client.Alive() {
 		t.Fatalf("did not retire stale process: %v", err)
 	}
 	// A peer without session/close cannot be reused, even after success.
-	err = e.withTemporaryAgySession(ctx, e.localAgentPaths, t.TempDir(), &e.agyText, func(c *acp.Client, _ acp.SessionResult) error {
+	err = e.withTemporaryAgySession(ctx, agyLaunch{acp.Antigravity, e.localAgentPaths}, t.TempDir(), &e.agyText, func(c *acp.Client, _ acp.SessionResult) error {
 		c.Init.Capabilities.Session.Close = nil
 		return nil
 	})
@@ -405,7 +405,7 @@ func TestTemporaryAgyConversationCleanup(t *testing.T) {
 	}
 	cancelCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	err := e.withTemporaryAgySession(cancelCtx, e.localAgentPaths, t.TempDir(), nil, func(_ *acp.Client, session acp.SessionResult) error {
+	err := e.withTemporaryAgySession(cancelCtx, agyLaunch{acp.Antigravity, e.localAgentPaths}, t.TempDir(), nil, func(_ *acp.Client, session acp.SessionResult) error {
 		pending, err := st.ListAgyCleanup(ctx, time.Now())
 		if err != nil || slices.Contains(pending, session.SessionID) {
 			t.Fatalf("in-use session eligible for cleanup: %v, %v", pending, err)
@@ -438,10 +438,10 @@ func TestTemporaryAgyConversationCleanup(t *testing.T) {
 		t.Fatalf("deleted IDs: %s, %v", log, err)
 	}
 	t.Setenv("PUDDING_TEST_AGY_CLEAN_RESULT", "missing")
-	if err := acp.CleanConversation(ctx, e.localAgentPaths, ids[0]); err != nil {
+	if err := acp.Antigravity.CleanConversation(ctx, e.localAgentPaths, ids[0]); err != nil {
 		t.Fatalf("previously deleted ID: %v", err)
 	}
-	if err := acp.CleanConversation(ctx, e.localAgentPaths, ids[0][:8]); err == nil {
+	if err := acp.Antigravity.CleanConversation(ctx, e.localAgentPaths, ids[0][:8]); err == nil {
 		t.Fatal("accepted an ID prefix")
 	}
 }

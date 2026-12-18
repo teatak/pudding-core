@@ -36,7 +36,7 @@ type QuotaWindow struct {
 
 // ReadQuota uses the CLI's own sign-in and runs the native slash command in an
 // empty directory. Validate the executable before passing /usage to print mode.
-func ReadQuota(ctx context.Context, paths []string) (QuotaSnapshot, error) {
+func (a Agent) ReadQuota(ctx context.Context, paths []string) (QuotaSnapshot, error) {
 	if len(paths) == 0 {
 		return QuotaSnapshot{}, ErrQuotaCLIUnavailable
 	}
@@ -48,7 +48,7 @@ func ReadQuota(ctx context.Context, paths []string) (QuotaSnapshot, error) {
 	}
 	defer os.RemoveAll(dir)
 	for _, path := range paths {
-		version, err := runQuotaCLI(ctx, path, dir, "--version")
+		version, err := a.runQuotaCLI(ctx, path, dir, "--version")
 		if err != nil {
 			if ctx.Err() != nil {
 				return QuotaSnapshot{}, ctx.Err()
@@ -59,7 +59,7 @@ func ReadQuota(ctx context.Context, paths []string) (QuotaSnapshot, error) {
 			return QuotaSnapshot{}, ErrQuotaCLITooOld
 		}
 		// A saved disableSlashCommands setting would send /usage as a model prompt.
-		output, err := runQuotaCLI(ctx, path, dir, "-p", "/usage", "--output-format", "json", "--settings", `{"disableSlashCommands":false}`)
+		output, err := a.runQuotaCLI(ctx, path, dir, "-p", "/usage", "--output-format", "json", "--settings", `{"disableSlashCommands":false}`)
 		if err != nil {
 			return QuotaSnapshot{}, fmt.Errorf("Antigravity /usage failed: %w", err)
 		}
@@ -87,9 +87,10 @@ func supportsQuota(version string) bool {
 	return true
 }
 
-func runQuotaCLI(ctx context.Context, path, dir string, args ...string) ([]byte, error) {
+func (a Agent) runQuotaCLI(ctx context.Context, path, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
+	a.applyEnvironment(cmd)
 	agentprocess.Configure(cmd)
 	cmd.Cancel = func() error { return agentprocess.Terminate(cmd) }
 	cmd.WaitDelay = time.Second

@@ -30,6 +30,8 @@ type hostedTurn struct {
 }
 
 type agentAdapter struct {
+	acpAgent        *acp.Agent
+	desktopChatOnly bool
 	brand, protocol string
 	conversation    func(*Engine, string) hostedRuntime
 	executor        func() hostedRuntime
@@ -41,8 +43,9 @@ type agentAdapter struct {
 // know which transport handles the other side of the handoff.
 var agentAdapters = map[string]agentAdapter{
 	acp.Provider: {
-		brand: "Antigravity", protocol: "acp",
-		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id) },
+		acpAgent: &acp.Antigravity,
+		brand:    "Antigravity", protocol: "acp",
+		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, acp.Provider) },
 		executor:     func() hostedRuntime { return &localAgentRuntime{} },
 		checkRole: func(model string) error {
 			if !acp.SupportsReadOnlyProjects() || !regularAgyModel(model, "") {
@@ -57,6 +60,18 @@ var agentAdapters = map[string]agentAdapter{
 		executor:     func() hostedRuntime { return &codexSessionRuntime{} },
 		account:      (*Engine).codexAccountID,
 	},
+}
+
+// New ACP agents support desktop conversations. Handoff requires a verified
+// read-only execution boundary and cannot be inferred from the protocol.
+func standardACPAdapter(agent *acp.Agent) agentAdapter {
+	return agentAdapter{
+		acpAgent: agent, brand: agent.Name, protocol: "acp", desktopChatOnly: true,
+		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, agent.Provider) },
+		checkRole: func(string) error {
+			return fmt.Errorf("%w: %s does not support handoff", ErrProviderConfig, agent.Name)
+		},
+	}
 }
 
 func currentOrchestration(ctx context.Context) *orchestration {
@@ -82,8 +97,11 @@ func confirmAgyModel(options []acp.ConfigOption, model string) error {
 }
 
 func (e *Engine) checkHostedRole(ctx context.Context, s *store.Session, name, model string) error {
-	adapter, ok := agentAdapters[name]
-	if !ok || e.localHostEndpoint == "" || s.ProjectID == "" {
+	adapter, err := e.agentAdapter(name)
+	if err != nil {
+		return err
+	}
+	if e.localHostEndpoint == "" || s.ProjectID == "" {
 		return fmt.Errorf("%w: local orchestration requires a supported agent and a project with Pudding tools", ErrProviderConfig)
 	}
 	if !interactiveAgentRequest(ctx) {
@@ -144,9 +162,9 @@ func (e *Engine) submitLocalPlan(o *orchestration, turn *LocalHostTurn, args jso
 // A hosted planner cannot block its MCP request on another model. Wait until
 // the native prompt and host tools have finished, then resume with the receipt.
 func (e *Engine) runHostedTurn(ctx context.Context, t hostedTurn) (store.TurnStatus, string, store.AgentMode) {
-	adapter, ok := agentAdapters[t.model.providerName]
-	if !ok {
-		return store.TurnFailed, ErrLocalAgent.Error(), t.model.mode
+	adapter, err := e.agentAdapter(t.model.providerName)
+	if err != nil {
+		return store.TurnFailed, err.Error(), t.model.mode
 	}
 	agent := adapter.conversation(e, t.sessionID)
 	flow := currentOrchestration(ctx)
@@ -192,7 +210,7 @@ func (e *Engine) executeHostedPlan(ctx context.Context, o *orchestration, sid, t
 	m := o.model
 	if o.executor == nil {
 		adapter, ok := agentAdapters[m.Provider]
-		if !ok {
+		if !ok || adapter.executor == nil {
 			return executionReport{}, ErrLocalAgent
 		}
 		o.executor = adapter.executor()

@@ -52,8 +52,18 @@ func main() {
 	}
 	defer log.Close()
 	sessionID, model, effort, hostName := "", "", "", ""
+	qoder := len(os.Args) > 1 && os.Args[1] == "--acp"
+	if qoder && (len(os.Args) != 2 || os.Getenv("PUDDING_HOSTED_AGY") != "") {
+		os.Exit(24)
+	}
 	mode := "default"
 	configOptions := func() []any {
+		if qoder {
+			return []any{
+				map[string]any{"id": "fast", "type": "boolean", "currentValue": true},
+				map[string]any{"id": "variant", "category": "model", "type": "select", "currentValue": model, "options": []map[string]string{{"value": "flash", "name": "Quick"}, {"value": "pro", "name": "Pro"}}},
+			}
+		}
 		levels := []map[string]string{{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}}
 		if model == "pro" {
 			levels = append(levels, map[string]string{"value": "max", "name": "Maximum"})
@@ -106,6 +116,9 @@ func main() {
 		case "initialize":
 			formSupported = len(p.ClientCapabilities.Elicitation.Form) != 0
 			cap := map[string]any{"loadSession": true, "promptCapabilities": map[string]bool{"image": true, "embeddedContext": true}, "sessionCapabilities": map[string]any{"resume": map[string]any{}, "close": map[string]any{}}}
+			if qoder {
+				cap["sessionCapabilities"].(map[string]any)["delete"] = map[string]any{}
+			}
 			if _, err := os.Stat("load-only"); err == nil {
 				delete(cap["sessionCapabilities"].(map[string]any), "resume")
 			}
@@ -158,7 +171,10 @@ func main() {
 			if p.ConfigID == "mode" {
 				mode = p.Value
 			}
-			if p.ConfigID == "model" {
+			if qoder && p.ConfigID != "variant" {
+				os.Exit(25)
+			}
+			if p.ConfigID == "model" || p.ConfigID == "variant" {
 				model = p.Value
 			}
 			if p.ConfigID == "thought_level" {
@@ -378,7 +394,7 @@ func main() {
 				}
 				continue
 			}
-			if strings.Contains(text, "permission-test") || strings.HasSuffix(text, "host-permission-tools") || strings.HasSuffix(text, "host-permission-call") || strings.HasSuffix(text, "host-permission-lazy-tools") || strings.HasSuffix(text, "host-permission-lazy-call") {
+			if strings.HasSuffix(text, "permission-test") || strings.HasSuffix(text, "host-permission-tools") || strings.HasSuffix(text, "host-permission-call") || strings.HasSuffix(text, "host-permission-lazy-tools") || strings.HasSuffix(text, "host-permission-lazy-call") {
 				pending = m.ID
 				name := "pudding_fake_native"
 				title := "mcp_" + hostName + "_run_tool"
@@ -461,6 +477,11 @@ func main() {
 				reply(pending, map[string]string{"stopReason": "cancelled"})
 				pending = nil
 			}
+		case "session/delete":
+			if !qoder || p.SessionID != sessionID || hostName != "" {
+				os.Exit(27)
+			}
+			reply(m.ID, map[string]any{})
 		case "session/close":
 			reply(m.ID, map[string]any{})
 		}

@@ -18,7 +18,11 @@ func TestAutoCompactEnvironment(t *testing.T) {
 		if tc.inherited != "" {
 			cmd.Env = append(cmd.Env, prefix+tc.inherited)
 		}
-		ClientOptions{AutoCompactOverride: tc.override}.applyEnvironment(cmd)
+		agent := Antigravity
+		if tc.override != "" {
+			agent.Env = map[string]string{"AGY_CLI_AUTO_COMPACT_OVERRIDE": tc.override}
+		}
+		agent.applyACPEnvironment(cmd)
 		env := cmd.Environ()
 		if !slices.Contains(env, "KEEP=1") || !slices.Contains(env, HostedProcessEnv+"=1") {
 			t.Fatalf("missing process environment: %v", env)
@@ -32,6 +36,18 @@ func TestAutoCompactEnvironment(t *testing.T) {
 		if (tc.want == "" && len(values) != 0) || (tc.want != "" && !slices.Equal(values, []string{tc.want})) {
 			t.Fatalf("%+v: got %v", tc, values)
 		}
+	}
+}
+
+func TestAgentEnvironmentIsLocal(t *testing.T) {
+	t.Setenv("SAMPLE_ENV", "parent")
+	a := QoderCN
+	a.Env = map[string]string{"SAMPLE_ENV": "child=a b", "OTHER_ENV": ""}
+	cmd := &exec.Cmd{Env: []string{"SAMPLE_ENV=parent"}}
+	a.applyACPEnvironment(cmd)
+	env := cmd.Environ()
+	if !slices.Contains(env, "SAMPLE_ENV=child=a b") || !slices.Contains(env, "OTHER_ENV=") || slices.Contains(env, HostedProcessEnv+"=1") || os.Getenv("SAMPLE_ENV") != "parent" {
+		t.Fatal(env)
 	}
 }
 

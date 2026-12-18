@@ -62,6 +62,7 @@ type Resolver interface {
 }
 
 type ConfigSource interface {
+	ListAgents() ([]config.AgentProfile, error)
 	Settings(ctx context.Context) (map[string]string, error)
 	ListProviderProfiles(ctx context.Context) ([]*store.ProviderProfile, error)
 	GetProviderProfile(ctx context.Context, name string) (*store.ProviderProfile, error)
@@ -78,6 +79,8 @@ type pluginEndpointResolver interface {
 
 type emptyConfig struct{}
 
+func (emptyConfig) ListAgents() ([]config.AgentProfile, error) { return nil, nil }
+
 func (emptyConfig) Settings(context.Context) (map[string]string, error) {
 	return map[string]string{}, nil
 }
@@ -93,7 +96,7 @@ func (emptyConfig) GetProviderProfile(context.Context, string) (*store.ProviderP
 type Engine struct {
 	codexAccounts       *codexaccount.Service
 	localMu             sync.Mutex
-	localAgents         map[string]*localAgentRuntime
+	localAgents         map[acpRuntimeKey]*localAgentRuntime
 	codexRuntimes       map[string]*codexSessionRuntime
 	localAgentPaths     []string
 	acpCapabilities     *provider.ModelCapabilities // guarded by localMu
@@ -766,11 +769,10 @@ func (e *Engine) SessionUsage(ctx context.Context, sessionID string) (*SessionUs
 func recordedSessionUsage(stat *store.SessionUsageStat) *SessionUsageInfo {
 	// The latest usage can come from a different provider than the selected model.
 	scope := "request"
-	switch stat.LastProvider {
-	case acp.Provider:
-		scope = "turn"
-	case "":
+	if stat.LastProvider == "" {
 		scope = ""
+	} else if acp.IsProvider(stat.LastProvider) && stat.LastProvider != codexaccount.Provider {
+		scope = "turn"
 	}
 	return &SessionUsageInfo{
 		LastTurnUsage:                   stat.LastTurnUsage,
@@ -887,11 +889,14 @@ func (e *Engine) resolveModel(ctx context.Context, sess *store.Session) (*resolv
 
 func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, child bool) (result *resolvedModel, resolveErr error) {
 	if acp.IsProvider(sess.Provider) {
-		if !IsSupportedLocalAgent(sess.Provider) || sess.Model == "" {
+		adapter, err := e.agentAdapter(sess.Provider)
+		if err != nil {
+			return nil, err
+		}
+		if sess.Model == "" {
 			return nil, fmt.Errorf("%w: unsupported local agent/model", ErrLocalAgent)
 		}
 		cfg := provider.ModelConfig{}
-		adapter := agentAdapters[sess.Provider]
 		var account string
 		if adapter.account != nil {
 			id, err := adapter.account(e, false)
@@ -1644,7 +1649,12 @@ func (e *Engine) TryDrainQueued(sessionID string) {
 	}
 	cfg := snapshot.ModelConfig
 	if acp.IsProvider(res.Input.Provider) {
-		resolved := &resolvedModel{providerName: res.Input.Provider, model: res.Input.Model, mode: res.Input.Mode, protocol: agentAdapters[res.Input.Provider].protocol, config: cfg, configJSON: res.Input.ModelConfig, execution: snapshot.Execution}
+		adapter, err := e.agentAdapter(res.Input.Provider)
+		if err != nil {
+			fail(err.Error())
+			return
+		}
+		resolved := &resolvedModel{providerName: res.Input.Provider, model: res.Input.Model, mode: res.Input.Mode, protocol: adapter.protocol, config: cfg, configJSON: res.Input.ModelConfig, execution: snapshot.Execution}
 		go e.runTurn(turnCtx, sessionID, res.Turn.ID, resolved, nil, active)
 		return
 	}

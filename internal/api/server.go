@@ -380,6 +380,10 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/tools/web").GET(s.getWebTools).PATCH(s.patchWebTools).PUT(s.patchWebTools)
 	app.Route("/desktop/about").GET(s.desktopAbout)
 	app.Route("/desktop/local-agent-catalog").GET(s.localAgentCatalog)
+	app.Route("/desktop/agents").GET(s.agentProfiles).POST(s.agentProfiles)
+	app.Route("/desktop/agents/:id").PATCH(s.agentProfiles).DELETE(s.agentProfiles)
+	app.Route("/desktop/agent-test").POST(s.testAgent)
+	app.Route("/desktop/acp-catalog").GET(s.acpCatalog)
 	app.Route("/desktop/local-agent-quota").GET(s.localAgentQuota)
 	app.Route("/desktop/codex/account").GET(s.codexStatus)
 	app.Route("/desktop/codex/models").GET(s.codexModels)
@@ -520,8 +524,8 @@ func (s *Server) createSession(c *cart.Context) error {
 		return nil
 	}
 	req.Provider = strings.TrimSpace(req.Provider)
-	if isRemoteLocalAgent(c.Request.Context(), req.Provider) && !engine.IsSupportedLocalAgent(req.Provider) ||
-		req.ExecutionModel != nil && isRemoteLocalAgent(c.Request.Context(), req.ExecutionModel.Provider) && !engine.IsSupportedLocalAgent(strings.TrimSpace(req.ExecutionModel.Provider)) {
+	if isRemoteLocalAgent(c.Request.Context(), req.Provider) && !engine.SupportsRemoteLocalAgent(req.Provider) ||
+		req.ExecutionModel != nil && isRemoteLocalAgent(c.Request.Context(), req.ExecutionModel.Provider) && !engine.SupportsRemoteLocalAgent(strings.TrimSpace(req.ExecutionModel.Provider)) {
 		return badRequest(c, "unsupported local agent")
 	}
 	req.Model = strings.TrimSpace(req.Model)
@@ -804,7 +808,7 @@ func (s *Server) patchSession(c *cart.Context) error {
 		return nil
 	}
 	if m := upd.ExecutionModel; m != nil && isRemoteLocalAgent(c.Request.Context(), m.Provider) {
-		if !engine.IsSupportedLocalAgent(strings.TrimSpace(m.Provider)) {
+		if !engine.SupportsRemoteLocalAgent(strings.TrimSpace(m.Provider)) {
 			return badRequest(c, "unsupported local agent")
 		}
 		if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(c.Request.Context()), id); err != nil {
@@ -817,7 +821,7 @@ func (s *Server) patchSession(c *cart.Context) error {
 			return badRequest(c, "provider is required")
 		}
 		if ctx := c.Request.Context(); isRemoteLocalAgent(ctx, provider) {
-			if !engine.IsSupportedLocalAgent(provider) {
+			if !engine.SupportsRemoteLocalAgent(provider) {
 				return badRequest(c, "unsupported local agent")
 			}
 			if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(ctx), id); err != nil {
@@ -1257,6 +1261,9 @@ func (s *Server) patchQueuedInput(c *cart.Context) error {
 			return s.fail(c, err)
 		}
 		if queued != nil && acp.IsProvider(queued.Provider) {
+			if !engine.SupportsRemoteLocalAgent(queued.Provider) {
+				return badRequest(c, "unsupported local agent")
+			}
 			if err := s.engine.CheckLocalAgentConversation(engine.AllowRemoteConversation(ctx), id); err != nil {
 				return s.fail(c, err)
 			}

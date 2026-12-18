@@ -660,6 +660,7 @@ func TestRecordUsageCalibratesFromMatchingSessionRequest(t *testing.T) {
 func TestSessionUsageAfterProviderSwitch(t *testing.T) {
 	ctx := context.Background()
 	eng, db, _, sid := newTestEngine(t)
+	configureTestAgy(t, db)
 	for _, tc := range []struct {
 		lastProvider, selectedProvider, model, contextSource, lastScope string
 	}{
@@ -6803,6 +6804,7 @@ func TestAudioInputSupportedUsesCachedACPCapabilityForNewSession(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	configureTestAgy(t, ms)
 	eng.setCachedACPCapabilities(true, true)
 	supported, err := eng.AudioInputSupported(ctx, "sess_agy_new")
 	if err != nil {

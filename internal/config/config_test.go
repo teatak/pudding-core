@@ -26,7 +26,7 @@ func TestManagerPersistsSettingsAndProfiles(t *testing.T) {
 	}
 	if settings[SettingCompactTailInputTurns] != "2" ||
 		settings[SettingCompactAutoThresholdPercent] != "80" ||
-		settings[SettingAgyAutoCompactOverride] != "80%" ||
+		settings["agy_auto_compact_override"] != "" ||
 		settings[SettingShowCompactSummary] != "true" ||
 		settings[SettingShowReasoning] != "true" ||
 		settings[SettingShowRawToolInfo] != "true" ||
@@ -297,31 +297,85 @@ func TestManagerRejectsUnknownSettings(t *testing.T) {
 	}
 }
 
+func TestManagerMigratesExistingAgyProfile(t *testing.T) {
+	m := newTestManager(t.TempDir())
+	if err := m.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	settings := defaultSettingsYAML()
+	legacy := "75%"
+	settings.Compact.LegacyAgyAutoCompactOverride = &legacy
+	if err := m.writeSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	profile := AgentProfile{
+		ID: "local_agent:antigravity", DisplayName: "My AGY", Enabled: false,
+		Command: filepath.Join(t.TempDir(), "agy"), Args: []string{"acp"},
+		Env: map[string]string{"EXISTING": "keep"},
+	}
+	if err := writeYAML(m.path(agentsFile), agentsYAML{Version: 1, Agents: []AgentProfile{profile}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.PrepareAgents(context.Background(), func(context.Context, string) (bool, error) {
+		t.Fatal("existing profiles must take precedence over usage history")
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	profile.Env[AgyCompactEnv] = legacy
+	if agents, err := m.ListAgents(); err != nil || !reflect.DeepEqual(agents, []AgentProfile{profile}) {
+		t.Fatalf("unexpected migrated profiles: %+v, %v", agents, err)
+	}
+	if saved, err := m.readSettings(); err != nil || saved.Compact.LegacyAgyAutoCompactOverride != nil {
+		t.Fatalf("legacy setting not retired: %+v, %v", saved.Compact, err)
+	}
+}
+
 func TestManagerAgyAutoCompactOverride(t *testing.T) {
 	m := newTestManager(t.TempDir())
 	if err := m.Prepare(); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	profile := AgentProfile{DisplayName: "AGY", Command: "agy", Args: []string{"acp"}, Enabled: true}
 	set := func(value string) error {
-		return m.SetSettings(ctx, map[string]string{SettingAgyAutoCompactOverride: value})
+		profile.Env = map[string]string{AgyCompactEnv: value, "SAMPLE": "foo=bar"}
+		saved, err := m.SaveAgent(profile.ID, profile)
+		if err == nil {
+			profile = saved
+		}
+		return err
 	}
 	check := func(want string) {
 		t.Helper()
+		agents, err := m.ListAgents()
+		if err != nil || len(agents) != 1 || agents[0].Env[AgyCompactEnv] != want || agents[0].Env["SAMPLE"] != "foo=bar" {
+			t.Fatalf("want AGY %q, got %+v %v", want, agents, err)
+		}
+		if _, set := agents[0].Env[AgyCompactEnv]; set != (want != "") {
+			t.Fatal("blank override must inherit")
+		}
 		got, err := m.Settings(ctx)
-		if err != nil || got[SettingAgyAutoCompactOverride] != want || got[SettingCompactAutoThresholdPercent] != "80" {
-			t.Fatalf("want AGY %q and unchanged API threshold, got %v, %v", want, got, err)
+		if err != nil || got[SettingCompactAutoThresholdPercent] != "80" {
+			t.Fatalf("API threshold changed: %v, %v", got, err)
 		}
 	}
 	for _, value := range []string{"1%", "100%", " 800k ", "800000", "0.5M", "1048576", ""} {
 		if err := set(value); err != nil {
-			t.Fatalf("SetSettings(%q): %v", value, err)
+			t.Fatalf("SaveAgent(%q): %v", value, err)
 		}
 		check(strings.ToUpper(strings.TrimSpace(value)))
 	}
 	for _, value := range []string{"0", "-1", "0%", "101%", "1.5%", "1.5", "800 K", "0K", "1048577", "2M", "1e5", "NaN"} {
 		if err := set(value); !errors.Is(err, ErrInvalidSetting) {
-			t.Fatalf("SetSettings(%q) = %v, want ErrInvalidSetting", value, err)
+			t.Fatalf("SaveAgent(%q) = %v, want ErrInvalidSetting", value, err)
+		}
+	}
+	check("")
+	for _, env := range []map[string]string{{"BAD=KEY": "1"}, {"1INVALID": "2"}, {"LINE": "bad\nvalue"}, {"PUDDING_HOSTED_AGY": "0"}} {
+		profile.Env = env
+		if _, err := m.SaveAgent(profile.ID, profile); !errors.Is(err, ErrAgentEnv) {
+			t.Fatalf("invalid env: %v", err)
 		}
 	}
 	check("")
@@ -364,7 +418,6 @@ func TestManagerResetSettingsOnlyRewritesSettingsYAML(t *testing.T) {
 	if err := m.SetSettings(ctx, map[string]string{
 		SettingCompactTailInputTurns:       "9",
 		SettingCompactAutoThresholdPercent: "65",
-		SettingAgyAutoCompactOverride:      "",
 		SettingShowCompactSummary:          "false",
 		SettingShowReasoning:               "false",
 		SettingShowRawToolInfo:             "false",
@@ -388,13 +441,19 @@ func TestManagerResetSettingsOnlyRewritesSettingsYAML(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := m.SaveAgent("", AgentProfile{DisplayName: "AGY", Command: "agy", Args: []string{"acp"}, Env: map[string]string{AgyCompactEnv: "700K"}}); err != nil {
+		t.Fatal(err)
+	}
 	reset, err := m.ResetSettings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if agents, err := m.ListAgents(); err != nil || len(agents) != 1 || agents[0].Env[AgyCompactEnv] != "700K" {
+		t.Fatal("general reset changed agent settings", agents, err)
+	}
 	if reset[SettingCompactTailInputTurns] != "2" ||
 		reset[SettingCompactAutoThresholdPercent] != "80" ||
-		reset[SettingAgyAutoCompactOverride] != "80%" ||
+		reset["agy_auto_compact_override"] != "" ||
 		reset[SettingShowCompactSummary] != "true" ||
 		reset[SettingShowReasoning] != "true" ||
 		reset[SettingShowRawToolInfo] != "true" ||

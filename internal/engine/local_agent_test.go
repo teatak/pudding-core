@@ -293,7 +293,7 @@ func TestStopClosesLocalAgentsTogether(t *testing.T) {
 		waitTurnDelta(t, events, res.TurnID)
 		turns[session.ID] = res.TurnID
 	}
-	acpOne, acpTwo := e.localRuntime("acp-one").client, e.localRuntime("acp-two").client
+	acpOne, acpTwo := e.localRuntime("acp-one", acp.Provider).client, e.localRuntime("acp-two", acp.Provider).client
 	codex := e.codexRuntime("codex").client
 	start := time.Now()
 	e.Stop()
@@ -316,6 +316,310 @@ func TestStopClosesLocalAgentsTogether(t *testing.T) {
 		if err != nil || turn.Status != store.TurnCancelled {
 			t.Fatalf("%s turn: %+v, %v", sid, turn, err)
 		}
+	}
+}
+
+func useQoderFixture(t *testing.T, db *storetest.Store, binary string) {
+	for _, a := range []acp.Agent{acp.Qoder, acp.QoderCN} {
+		if _, err := db.SaveAgent("", config.AgentProfile{DisplayName: a.Name, Command: a.Programs[0], Args: a.Args, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Helper()
+	home := t.TempDir()
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(binary, filepath.Join(bin, "qodercli"+filepath.Ext(binary))); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PATH", bin)
+	t.Setenv(acp.HostedProcessEnv, "")
+}
+
+func configureTestAgy(t *testing.T, db *storetest.Store) {
+	t.Helper()
+	if _, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Antigravity", Command: "agy", Args: []string{"acp"}, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalAgentMigration(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	for _, scenario := range []string{"new", "codex", "threshold", "inherit", "archived", "approval", "execution", "native"} {
+		t.Run(scenario, func(t *testing.T) {
+			db := storetest.New(t)
+			session := &store.Session{ID: "legacy", Provider: "api", Model: "old"}
+			switch scenario {
+			case "threshold", "inherit":
+				home := t.TempDir()
+				db.Manager = config.NewManager(home)
+				if err := db.Prepare(); err != nil {
+					t.Fatal(err)
+				}
+				legacy := "75%"
+				if scenario == "inherit" {
+					legacy = ""
+				}
+				raw := fmt.Sprintf("version: 1\ncompact:\n  auto_threshold_percent: 65\n  agy_auto_compact_override: %q\n", legacy)
+				if err := os.WriteFile(filepath.Join(home, "config", "settings.yaml"), []byte(raw), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "archived":
+				session.Provider = acp.Provider
+			case "codex":
+				session.Provider = codexaccount.Provider
+			case "execution":
+				session.ExecutionModel = &store.ExecutionModel{Provider: acp.Provider, Model: "worker"}
+			case "approval":
+				session.ApprovalModel = &store.ApprovalModel{Enabled: true, Provider: acp.Provider, Model: "review"}
+			}
+			if err := db.CreateSession(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "archived" {
+				if _, err := db.ArchiveSession(ctx, session.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "native" {
+				if err := db.PutLocalAgentState(ctx, &store.LocalAgentState{SessionID: session.ID, Provider: acp.Provider, AgentSessionID: "native-id"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prepare := func() []config.AgentProfile {
+				t.Helper()
+				if err := db.PrepareAgents(ctx, db.HasAgentUsage); err != nil {
+					t.Fatal(err)
+				}
+				profiles, err := db.ListAgents()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return profiles
+			}
+			profiles := prepare()
+			if scenario == "new" || scenario == "codex" {
+				if len(profiles) != 0 {
+					t.Fatalf("unexpected ACP profile: %+v", profiles)
+				}
+				original, err := db.GetSession(ctx, session.ID)
+				if err != nil || original.Provider != session.Provider || original.Model != session.Model {
+					t.Fatalf("original selection changed: %+v %v", original, err)
+				}
+				return
+			}
+			if len(profiles) != 1 || profiles[0].ID != acp.Provider || !profiles[0].Enabled || profiles[0].Command != "agy" {
+				t.Fatalf("unexpected migration: %+v", profiles)
+			}
+			wantOverride := "80%"
+			if scenario == "threshold" || scenario == "inherit" {
+				wantOverride = "75%"
+				if scenario == "inherit" {
+					wantOverride = ""
+				}
+				settings, err := db.Settings(ctx)
+				if err != nil || settings[config.SettingCompactAutoThresholdPercent] != "65" {
+					t.Fatal("API threshold changed", settings, err)
+				}
+			}
+			if v, ok := profiles[0].Env[config.AgyCompactEnv]; v != wantOverride || ok != (wantOverride != "") {
+				t.Fatalf("threshold: want %q, got %+v", wantOverride, profiles[0])
+			}
+			profiles[0].Enabled = false
+			if _, err := db.SaveAgent(acp.Provider, profiles[0]); err != nil {
+				t.Fatal(err)
+			}
+			if next := prepare(); len(next) != 1 || next[0].Enabled {
+				t.Fatal("disabled profile was re-enabled")
+			}
+			if err := db.DeleteAgent(acp.Provider); err != nil {
+				t.Fatal(err)
+			}
+			if len(prepare()) != 0 {
+				t.Fatal("deleted profile was recreated")
+			}
+			all, err := db.ListSessions(ctx, store.SessionListOptions{Scope: store.SessionListAll})
+			if err != nil || len(all) != 1 || all[0].ID != session.ID {
+				t.Fatalf("missing session: %+v %v", all, err)
+			}
+			after := all[0]
+			if after.Provider != session.Provider || after.Model != session.Model || (scenario == "archived" && after.ArchivedAt == nil) ||
+				!reflect.DeepEqual(after.ExecutionModel, session.ExecutionModel) || !reflect.DeepEqual(after.ApprovalModel, session.ApprovalModel) {
+				t.Fatalf("session changed: %+v %v", after, err)
+			}
+			if scenario == "native" {
+				state, err := db.GetLocalAgentState(ctx, session.ID, acp.Provider, "")
+				if err != nil || state.AgentSessionID != "native-id" {
+					t.Fatalf("lost native state: %+v %v", state, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalAgentQoder(t *testing.T) {
+	binary := buildLocalAgentFixture(t)
+	ctx := WithRequestSource(context.Background(), "desktop")
+	db := storetest.New(t)
+	useQoderFixture(t, db, binary)
+	e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(t.TempDir()))
+	e.localAgentPaths = []string{binary}
+	t.Cleanup(func() { e.Stop(); e.Wait() })
+	log := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("PUDDING_TEST_ACP_RPC_LOG", log)
+	if _, err := e.ACPCatalog(AllowRemoteConversation(context.Background()), acp.QoderProvider); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("remote catalog: %v", err)
+	}
+	if _, err := e.ACPCatalog(ctx, "local_agent:unknown"); !errors.Is(err, ErrLocalAgent) {
+		t.Fatalf("unregistered agent: %v", err)
+	}
+	// Having the international CLI must not silently enable a CN account.
+	missing, err := e.ACPCatalog(ctx, acp.QoderCNProvider)
+	if err != nil || missing.Status != "not_installed" {
+		t.Fatalf("unexpected CN fallback: %+v %v", missing, err)
+	}
+	if err := os.Link(binary, filepath.Join(os.Getenv("PATH"), "qoderclicn"+filepath.Ext(binary))); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := e.ACPCatalog(ctx, acp.QoderProvider)
+	if err != nil || catalog.CurrentModelID != "flash" || catalog.SessionRestore != "resume" || !catalog.Image || catalog.Audio || len(catalog.Models) != 2 || catalog.Models[0].DisplayName != "Quick" || len(catalog.Models[0].ReasoningOptions) != 0 || catalog.Models[0].CanPlan || catalog.Models[1].CanExecute {
+		t.Fatalf("%+v %v", catalog, err)
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil || strings.Contains(string(raw), "session/prompt") || !strings.Contains(string(raw), "session/delete") {
+		t.Fatalf("catalog lifecycle: %s %v", raw, err)
+	}
+	const sid = "peer"
+	if err := db.CreateSession(ctx, &store.Session{ID: sid, Provider: acp.QoderProvider, Model: "pro", ApprovalMode: store.ApprovalFull}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Submit(AllowRemoteConversation(context.Background()), SubmitInput{SessionID: sid, ClientMessageID: "remote", Text: "no"}); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("remote submit: %v", err)
+	}
+	e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
+	if err := e.checkHostedRole(ctx, &store.Session{ProjectID: "project"}, acp.QoderProvider, "pro"); err == nil {
+		t.Fatal("unexpected handoff")
+	}
+	send := func(providerID, model, text string) string {
+		t.Helper()
+		if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{Provider: &providerID, Model: &model}); err != nil {
+			t.Fatal(err)
+		}
+		out, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: text, Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = e.WaitSession(waitCtx, sid)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn, err := db.GetConversationTurn(ctx, sid, out.TurnID)
+		if err != nil || turn.Status != store.TurnCompleted {
+			t.Fatalf("turn: %+v %v", turn, err)
+		}
+		var output string
+		for _, m := range turn.Messages {
+			if m.Role == store.RoleAssistant {
+				output += store.TextFromParts(m.Parts)
+			}
+		}
+		if !strings.Contains(output, model+"/high:") || !strings.Contains(output, text) {
+			t.Fatalf("wrong selection %s: %s", providerID, output)
+		}
+		state, err := db.GetLocalAgentState(ctx, sid, providerID, "")
+		if err != nil || state.LastTurnID != out.TurnID || state.AgentSessionID == "" || !state.Image || state.ContextUsed != 123 {
+			t.Fatalf("state: %+v %v", state, err)
+		}
+		want := map[string]string{acp.QoderProvider: "qodercli", acp.QoderCNProvider: "qoderclicn"}[providerID]
+		if want != "" && filepath.Base(state.Executable) != want+filepath.Ext(binary) {
+			t.Fatalf("unexpected executable for %s: %s", providerID, state.Executable)
+		}
+		return state.AgentSessionID
+	}
+	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Custom CLI", Command: binary, Args: []string{"--acp"}, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	customSession := send(custom.ID, "flash", "custom")
+	custom.DisplayName = "Renamed"
+	if _, err := db.SaveAgent(custom.ID, custom); err != nil {
+		t.Fatal(err)
+	}
+	if customSession != send(custom.ID, "pro", "custom again") {
+		t.Fatal("lost custom session on rename")
+	}
+	custom.Enabled = false
+	if _, err := db.SaveAgent(custom.ID, custom); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: "disabled", Text: "disabled"}); !errors.Is(err, ErrLocalAgent) {
+		t.Fatalf("disabled profile: %v", err)
+	}
+	first := send(acp.QoderProvider, "pro", "first")
+	agy := send(acp.Provider, "flash", "second")
+	cn := send(acp.QoderCNProvider, "flash", "cn")
+	if first == agy || first == cn || first != send(acp.QoderProvider, "flash", "third") {
+		t.Fatal("agent contexts were mixed")
+	}
+	e.closeLocalAgents(sid)
+	if first != send(acp.QoderProvider, "pro", "fourth") || cn != send(acp.QoderCNProvider, "pro", "cn-resume") {
+		t.Fatal("lost Qoder context")
+	}
+
+	// Even in full Pudding access mode, a native ACP prompt waits for an
+	// explicit option. Stopping while it waits must clear the approval.
+	for _, choice := range []string{"allow-this", "deny-this", "stop"} {
+		out, err := e.Submit(ctx, SubmitInput{SessionID: sid, ClientMessageID: choice, Text: "permission-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		approval := waitAssistantTaskApproval(t, e, sid)
+		if approval.TurnID != out.TurnID || approval.Kind != ApprovalKindAgentPermission || approval.Title != "Qoder CN" {
+			t.Fatalf("unexpected ACP permission: %+v", approval)
+		}
+		if choice == "stop" {
+			err = e.Cancel(sid)
+		} else {
+			_, err = e.ResolveLocalPermission(ctx, sid, approval.ID, choice)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = e.WaitSession(waitCtx, sid)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, err := db.GetConversationTurn(ctx, sid, out.TurnID)
+		if err != nil || len(e.PendingApprovals(sid)) != 0 {
+			t.Fatalf("pending ACP approval after %s: %v", choice, err)
+		}
+		if choice == "stop" {
+			if saved.Status != store.TurnCancelled {
+				t.Fatalf("stop: %s", saved.Status)
+			}
+			continue
+		}
+		var response string
+		for _, m := range saved.Messages {
+			if m.Role == store.RoleAssistant {
+				response += store.TextFromParts(m.Parts)
+			}
+		}
+		if saved.Status != store.TurnCompleted || !strings.Contains(response, `"optionId":"`+choice+`"`) {
+			t.Fatalf("permission %s: %s %s", choice, saved.Status, response)
+		}
+	}
+	e.closeLocalAgents(sid)
+	if cn != send(acp.QoderCNProvider, "flash", "after-stop") {
+		t.Fatal("lost conversation after stopping")
 	}
 }
 
@@ -866,9 +1170,13 @@ func TestNativeAgentCommandReview(t *testing.T) {
 		{"codex with agy reviewer", codexaccount.Provider, "fixture-model", "codex:fixture-item", "accept", "allow", &store.ApprovalModel{Enabled: true, Provider: acp.Provider, Model: "flash"}},
 		{"codex asks user", codexaccount.Provider, "fixture-model", "codex:fixture-item", "accept", "ask", &store.ApprovalModel{Enabled: true}},
 		{"agy allows once", acp.Provider, "flash", "acp:fixture-call", "allow-this", "allow", &store.ApprovalModel{Enabled: true}},
+		{"qoder asks user", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "", nil},
 		{"agy without review", acp.Provider, "flash", "acp:fixture-call", "allow-this", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.provider == acp.QoderProvider {
+				useQoderFixture(t, db, e.localAgentPaths[0])
+			}
 			ctx, cancel := context.WithTimeout(WithRequestSource(context.Background(), "desktop"), 15*time.Second)
 			defer cancel()
 			sid := store.NewID("s")
@@ -949,6 +1257,10 @@ func TestLocalAgentApprovalModes(t *testing.T) {
 	t.Setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "400K")
 	ctx := WithRequestSource(context.Background(), "desktop")
 	db := storetest.New(t)
+	profile, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Antigravity", Command: "agy", Args: []string{"acp"}, Enabled: true, Env: map[string]string{config.AgyCompactEnv: "80%"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	e := New(db, event.NewHub(), registry.Static(mock.New()), db, WithAttachmentHome(t.TempDir()))
 	e.localAgentPaths = []string{buildLocalAgentFixture(t)}
 	t.Cleanup(func() { e.Stop(); e.Wait() })
@@ -1016,7 +1328,8 @@ func TestLocalAgentApprovalModes(t *testing.T) {
 	for _, tc := range []struct{ id, value, want string }{
 		{"custom", "800K", "800K"}, {"clear", "", "400K"},
 	} {
-		if err := db.SetSettings(ctx, map[string]string{config.SettingAgyAutoCompactOverride: tc.value}); err != nil {
+		profile.Env = map[string]string{config.AgyCompactEnv: tc.value}
+		if _, err := db.SaveAgent(profile.ID, profile); err != nil {
 			t.Fatal(err)
 		}
 		next := report(store.ApprovalAuto, tc.id)

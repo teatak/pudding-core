@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -19,10 +20,9 @@ type agyTextPool struct {
 }
 
 type agyTextProcess struct {
-	client   *acp.Client
-	dir      string
-	override string
-	timer    *time.Timer
+	client *acp.Client
+	dir    string
+	timer  *time.Timer
 }
 
 func (w *agyTextProcess) close() {
@@ -48,9 +48,9 @@ func (p *agyTextPool) stop() {
 	}
 }
 
-func (p *agyTextPool) acquire(ctx, lifetime context.Context, paths []string, override string) (*agyTextProcess, error) {
+func (p *agyTextPool) acquire(ctx, lifetime context.Context, launch agyLaunch) (*agyTextProcess, error) {
 	if w := p.take(); w != nil {
-		if w.client.Alive() && w.override == override && slices.Contains(paths, w.client.Path) {
+		if w.client.Alive() && maps.Equal(w.client.Agent.Env, launch.Env) && slices.Contains(launch.paths, w.client.Path) {
 			return w, nil
 		}
 		w.close()
@@ -60,15 +60,14 @@ func (p *agyTextPool) acquire(ctx, lifetime context.Context, paths []string, ove
 	if err != nil {
 		return nil, err
 	}
-	c, err := acp.Open(ctx, lifetime, paths, dir, acp.ClientOptions{
-		Flags:               []string{"--sandbox", "--include-default-customizations=false"},
-		AutoCompactOverride: override,
+	c, err := launch.Open(ctx, lifetime, launch.paths, dir, acp.ClientOptions{
+		Flags: []string{"--sandbox", "--include-default-customizations=false"},
 	})
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	return &agyTextProcess{client: c, dir: dir, override: override}, nil
+	return &agyTextProcess{client: c, dir: dir}, nil
 }
 
 func (p *agyTextPool) release(lifetime context.Context, w *agyTextProcess) {
