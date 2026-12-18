@@ -155,7 +155,8 @@ type message struct {
 }
 
 type Capabilities struct {
-	LoadSession bool `json:"loadSession"`
+	LoadSession bool                       `json:"loadSession"`
+	Meta        map[string]json.RawMessage `json:"_meta"`
 	Prompt      struct {
 		Image           bool `json:"image"`
 		Audio           bool `json:"audio"`
@@ -181,8 +182,9 @@ func (c Capabilities) restoreMethod() string {
 }
 
 type Initialization struct {
-	ProtocolVersion int          `json:"protocolVersion"`
-	Capabilities    Capabilities `json:"agentCapabilities"`
+	ProtocolVersion int                        `json:"protocolVersion"`
+	Capabilities    Capabilities               `json:"agentCapabilities"`
+	Meta            map[string]json.RawMessage `json:"_meta"`
 	AgentInfo       struct {
 		Name    string `json:"name"`
 		Version string `json:"version"`
@@ -192,6 +194,36 @@ type Initialization struct {
 		Name string `json:"name"`
 	} `json:"authMethods"`
 }
+
+type steeringMode string
+
+const (
+	steeringNative steeringMode = "native"
+	steeringPrompt steeringMode = "prompt"
+)
+
+// The steering extension is advertised at the top level. Prompt queueing
+// lives inside a peer's capability namespace, whose name is not a contract.
+func (init Initialization) steeringMode() steeringMode {
+	var steering struct{ Supported bool }
+	if json.Unmarshal(init.Meta["steering"], &steering) == nil && steering.Supported {
+		return steeringNative
+	}
+	for _, raw := range init.Capabilities.Meta {
+		var options struct{ PromptQueueing bool }
+		if json.Unmarshal(raw, &options) == nil && options.PromptQueueing {
+			return steeringPrompt
+		}
+	}
+	return ""
+}
+
+// Antigravity accepted overlapping prompts before peers advertised this
+// capability. Keep that contract; all other peers opt in at initialize.
+func (c *Client) CanSteer() bool {
+	return c.Agent.Provider == Provider || c.Init.steeringMode() != ""
+}
+
 type ConfigOption struct {
 	ID           string   `json:"id"`
 	Name         string   `json:"name"`
@@ -259,11 +291,12 @@ type PromptResult struct {
 	} `json:"usage"`
 }
 type Handlers struct {
-	Update     func(Update)
-	Permission func(context.Context, Permission) Outcome
-	Elicit     func(context.Context, FormRequest) (FormResponse, error)
-	Ready      func()
-	Steering   <-chan struct{}
+	Update      func(Update)
+	Permission  func(context.Context, Permission) Outcome
+	Elicit      func(context.Context, FormRequest) (FormResponse, error)
+	Ready       func()
+	Steering    <-chan struct{}
+	SteerFailed func(error)
 	// NextPrompt consumes accepted steers. When seal is true it atomically
 	// closes admission if none remain, before this prompt group completes.
 	NextPrompt func(seal bool) ([]Content, error)
@@ -731,6 +764,29 @@ func (c *Client) CheckSteer() error {
 	return nil
 }
 
+// A steering acknowledgment never completes the original prompt or contributes
+// usage. Only promptRequired explicitly leaves delivery to the client.
+func (c *Client) steer(ctx context.Context, id string, blocks []Content) (needsPrompt bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var reply struct{ Outcome string }
+	err = c.Call(ctx, "_session/steering", map[string]any{
+		"sessionId": id, "prompt": blocks,
+		"_meta": map[string]any{"steering": map[string]string{"idleBehavior": "promptRequired"}},
+	}, &reply)
+	if err != nil {
+		return false, err
+	}
+	switch reply.Outcome {
+	case "injected", "startedNewTurn":
+		return false, nil
+	case "promptRequired":
+		return true, nil
+	default:
+		return false, fmt.Errorf("unexpected ACP steering outcome %q", reply.Outcome)
+	}
+}
+
 func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Handlers) (PromptResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PromptResult{}, err
@@ -746,10 +802,12 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 	callCtx, stop := context.WithCancel(context.Background())
 	defer stop()
 	type response struct {
-		result   PromptResult
-		err      error
-		sequence int
+		result       PromptResult
+		err          error
+		sequence     int
+		supplemental bool
 	}
+	mode := c.Init.steeringMode()
 	done := make(chan response, 1)
 	pending, sequence, lastSequence := 0, 0, 0
 	launch := func(prompt []Content) error {
@@ -759,13 +817,14 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 		if err != nil {
 			return err
 		}
+		supplemental := pending > 0 && mode == steeringPrompt
 		pending++
 		sequence++
 		n := sequence
 		go func() {
 			var result PromptResult
 			err := c.waitCall(callCtx, call, &result)
-			done <- response{result, err, n}
+			done <- response{result, err, n, supplemental}
 		}()
 		return nil
 	}
@@ -780,6 +839,14 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 	var promptErr error
 	cancelled := ctx.Done()
 	steering := h.Steering
+	var deferred []Content
+	// The engine keeps accepted guidance in the transcript. A refusal or an
+	// ambiguous acknowledgment must not cancel the task or replay the input.
+	steerFailed := func(err error) {
+		if ctx.Err() == nil && h.SteerFailed != nil {
+			h.SteerFailed(err)
+		}
+	}
 	var timeout <-chan time.Time
 	var timer *time.Timer
 	defer func() {
@@ -800,26 +867,35 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 	}
 	for {
 		if pending == 0 {
-			if promptErr == nil && ctx.Err() == nil && h.NextPrompt != nil {
-				next, err := h.NextPrompt(true)
-				if err != nil {
-					return result, err
-				}
-				if len(next) > 0 {
-					if err := launch(next); err != nil {
-						return result, err
-					}
-					continue
-				}
-			}
 			if ctx.Err() != nil {
 				return result, ctx.Err()
 			}
-			return result, promptErr
+			if promptErr != nil || h.NextPrompt == nil || (mode != "" && result.StopReason != "end_turn") {
+				return result, promptErr
+			}
+			// A promptRequired response explicitly left this message unsent.
+			// Only a clean end permits a new prompt to own its lifecycle.
+			next := deferred
+			deferred = nil
+			if len(next) == 0 {
+				var err error
+				next, err = h.NextPrompt(true)
+				if err != nil || len(next) == 0 {
+					return result, err
+				}
+			}
+			if err := launch(next); err != nil {
+				return result, err
+			}
+			continue
 		}
 		select {
 		case reply := <-done:
 			pending--
+			if reply.supplemental && reply.err != nil {
+				steerFailed(reply.err)
+				continue
+			}
 			if reply.sequence > lastSequence {
 				result.StopReason, lastSequence = reply.result.StopReason, reply.sequence
 			}
@@ -847,10 +923,24 @@ func (c *Client) Prompt(ctx context.Context, id string, blocks []Content, h Hand
 			}
 		case <-steering:
 			next, err := h.NextPrompt(false)
+			if err == nil && len(next) > 0 {
+				switch {
+				case len(deferred) > 0:
+					deferred = append(deferred, next...)
+				case mode == steeringNative:
+					var needsPrompt bool
+					needsPrompt, err = c.steer(ctx, id, next)
+					if needsPrompt {
+						deferred = next
+					}
+				default:
+					err = launch(next)
+				}
+			}
 			if err != nil {
-				cancelAll(err)
-			} else if len(next) > 0 {
-				if err := launch(next); err != nil {
+				if mode != "" {
+					steerFailed(err)
+				} else {
 					cancelAll(err)
 				}
 			}

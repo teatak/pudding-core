@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/registry"
@@ -264,7 +265,7 @@ func TestUserInputWaitingACPHostDoesNotNeedPromptSteering(t *testing.T) {
 		t.Fatal(err)
 	}
 	active := newActiveTurn("turn", cancel)
-	active.localAgent = true
+	active.agentProvider = "local_agent:acp_test"
 	active.stopAcceptingSteers()
 	e.running[sid] = active
 	turn := &LocalHostTurn{SessionID: sid, TurnID: "turn", Context: ctx, active: active, mu: &sync.Mutex{}, parts: &turnPartAccumulator{}}
@@ -290,6 +291,15 @@ func TestUserInputWaitingACPHostDoesNotNeedPromptSteering(t *testing.T) {
 	if _, err := e.Steer(ctx, SteerInput{SessionID: sid, TurnID: "turn", ClientMessageID: "ordinary", Text: "ordinary"}); !errors.Is(err, ErrTurnNotActive) {
 		t.Fatalf("form must not open ordinary steering: %v", err)
 	}
+	// A peer that supports steering must still wait for the host form.
+	active.mu.Lock()
+	active.acceptingSteers = true
+	active.checkLocalSteer = func() error { return nil }
+	active.mu.Unlock()
+	if _, err := e.Steer(ctx, SteerInput{SessionID: sid, TurnID: "turn", ClientMessageID: "guide", Text: "ordinary"}); !errors.Is(err, acp.ErrSteerBlocked) {
+		t.Fatalf("ordinary steering bypassed a waiting host form: %v", err)
+	}
+	active.stopAcceptingSteers()
 	answer := inputAnswer()
 	answer.Parts = []store.ContentPart{{Type: store.ContentPartFormResult, Title: "Test", Schema: json.RawMessage(`{"type":"form"}`), Result: json.RawMessage(`{"word":"确认"}`)}}
 	if _, err := e.ActOnUserInput(context.Background(), sid, requestID, answer); !errors.Is(err, ErrLocalAgentDesktop) {

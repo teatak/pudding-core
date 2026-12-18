@@ -72,6 +72,7 @@ func main() {
 	}
 	defer log.Close()
 	sessionID, model, effort, hostName := "", "", "", ""
+	steering := os.Getenv("PUDDING_TEST_ACP_STEERING")
 	qoder := len(os.Args) > 1 && os.Args[1] == "--acp"
 	qoderHosted := slices.Equal(os.Args[1:], []string{"--acp", "--strict-mcp-config", "--tools", ""})
 	qoderText := len(os.Args) == 6 && (os.Args[2] == "--model=flash" || os.Args[2] == "--model=pro" || os.Args[2] == "--model=removed") && slices.Equal(os.Args[3:], []string{"--strict-mcp-config", "--tools", ""})
@@ -137,6 +138,7 @@ func main() {
 			ConfigID   string `json:"configId"`
 			Value      string
 			Prompt     []struct{ Type, Text string }
+			Meta       struct{ Steering struct{ IdleBehavior string } } `json:"_meta"`
 			MCPServers []struct {
 				Name string
 				Env  []struct{ Name, Value string }
@@ -153,7 +155,14 @@ func main() {
 			if _, err := os.Stat("load-only"); err == nil {
 				delete(cap["sessionCapabilities"].(map[string]any), "resume")
 			}
-			reply(m.ID, map[string]any{"protocolVersion": 1, "agentCapabilities": cap})
+			init := map[string]any{"protocolVersion": 1, "agentCapabilities": cap}
+			if steering == "prompt" || steering == "native" {
+				cap["_meta"] = map[string]any{"fixture": map[string]bool{"promptQueueing": true}}
+			}
+			if steering == "native" {
+				init["_meta"] = map[string]any{"steering": map[string]bool{"supported": true}}
+			}
+			reply(m.ID, init)
 		case "session/new", "session/resume", "session/load":
 			hostName = ""
 			if len(p.MCPServers) > 0 {
@@ -239,10 +248,41 @@ func main() {
 				reply(pending, map[string]string{"stopReason": "end_turn"})
 				pending = nil
 			}
-		case "session/prompt":
+		case "session/prompt", "_session/steering":
 			text := ""
 			for _, part := range p.Prompt {
 				text += part.Text
+			}
+			if m.Method == "_session/steering" {
+				if steering != "native" || pending == nil || p.SessionID != sessionID || p.Meta.Steering.IdleBehavior != "promptRequired" {
+					os.Exit(36)
+				}
+				switch text {
+				case "steer-refuse":
+					reply(m.ID, map[string]string{"outcome": "failed"})
+					continue
+				case "steer-idle":
+					reply(m.ID, map[string]string{"outcome": "promptRequired"})
+				default:
+					reply(m.ID, map[string]string{"outcome": "injected"})
+					notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ACCEPTED_" + text}})
+					if text == "steer-hold" {
+						continue
+					}
+				}
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "steering-command", "status": "completed"})
+				reply(pending, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 7, "outputTokens": 3}})
+				pending = nil
+				continue
+			}
+			if text == "steer-idle" && pending == nil {
+				notify(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "ACCEPTED_" + text}})
+				reply(m.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 5, "outputTokens": 2}})
+				continue
+			}
+			if text == "steer-refuse" {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32600, "message": "busy"}})
+				continue
 			}
 			if strings.HasPrefix(text, "Review a single proposed operation") {
 				expectedEffort := "low"
@@ -485,6 +525,9 @@ func main() {
 				continue
 			}
 			if pending != nil && strings.HasPrefix(text, "steer-") {
+				if steering == "native" {
+					os.Exit(37)
+				}
 				// agy completes the previous RPC as soon as a running prompt is
 				// steered, before the existing command and new response finish.
 				reply(pending, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 10, "outputTokens": 2}})

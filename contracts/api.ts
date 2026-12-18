@@ -545,6 +545,7 @@ export const providerProtocol = z.enum(["openai-compatible", "openai-responses",
 export const localAgentModel = z.object({
   id: z.string(), displayName: z.string(),
   canPlan: z.boolean().optional(), canExecute: z.boolean().optional(),
+  canSteer: z.boolean().optional(),
   reasoningOptions: z.array(z.object({ value: z.string(), name: z.string() })),
   defaultReasoning: z.string(),
 });

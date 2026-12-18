@@ -23,6 +23,7 @@ const (
 	InputQueued               Kind = "input.queued"
 	InputUpdated              Kind = "input.updated"
 	InputSteered              Kind = "input.steered"
+	InputSteerFailed          Kind = "input.steer_failed"
 	AudioBindings             Kind = "audio.bindings"
 	AudioInputLevel           Kind = "audio.input_level"
 	ApprovalRequested         Kind = "approval.requested"
@@ -51,6 +52,7 @@ const (
 //	input.queued   seq, clientMessageID, text?, status
 //	input.updated  seq, clientMessageID, text?, status
 //	input.steered  seq, turnID, clientMessageID, userMessageID, text?, parts?
+//	input.steer_failed  turnID (transient; the original user message remains)
 //	audio.bindings inputOwner, inputMode, inputLevel
 //	audio.input_level inputLevel
 //	approval.requested turnID, callID, approvalID, approvalKind, title, reason, risk, payload

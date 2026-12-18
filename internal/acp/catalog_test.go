@@ -6,6 +6,27 @@ import (
 	"testing"
 )
 
+func TestACPSteeringCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		want  steeringMode
+	}{
+		{`{}`, ""},
+		{`{"_meta":{"steering":{"supported":false}},"agentCapabilities":{"_meta":{"vendor":{"promptQueueing":false}}}}`, ""},
+		{`{"agentCapabilities":{"_meta":{"vendor":{"promptQueueing":"true"}}}}`, ""},
+		{`{"agentCapabilities":{"_meta":{"unknown":3,"another-agent":{"promptQueueing":true}}}}`, steeringPrompt},
+		{`{"_meta":{"steering":{"supported":true}},"agentCapabilities":{"_meta":{"other":{"promptQueueing":true}}}}`, steeringNative},
+	} {
+		var init Initialization
+		if err := json.Unmarshal([]byte(tc.reply), &init); err != nil {
+			t.Fatal(err)
+		}
+		if got := init.steeringMode(); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.reply, got, tc.want)
+		}
+	}
+}
+
 func TestSessionCatalogUsesAdvertisedPresets(t *testing.T) {
 	// In agy 1.5.21 the expanded presets share ID prefixes with standalone
 	// Orchestrator choices. Only the current model has a thought_level selector.

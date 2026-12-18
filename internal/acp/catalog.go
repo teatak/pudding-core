@@ -21,6 +21,7 @@ type CatalogModel struct {
 	CostMultiplier   *float64 `json:"costMultiplier,omitempty"`
 	CanPlan          bool     `json:"canPlan,omitempty"`
 	CanExecute       bool     `json:"canExecute,omitempty"`
+	CanSteer         bool     `json:"canSteer"`
 	ID               string   `json:"id"`
 	DisplayName      string   `json:"displayName"`
 	ReasoningOptions []Choice `json:"reasoningOptions"`

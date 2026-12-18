@@ -148,7 +148,7 @@ type Engine struct {
 
 type activeTurn struct {
 	toolApprovals map[string]*event.ToolApproval // guarded by Engine.mu, consumed on tool completion
-	localAgent    bool
+	agentProvider string
 	external      *externalTurn
 	turnID        string
 	cancel        context.CancelFunc
@@ -1315,6 +1315,58 @@ func (e *Engine) Steer(ctx context.Context, in SteerInput) (*SteerResult, error)
 	return e.steer(ctx, in, false)
 }
 
+// lockSteerTarget returns the turn with active.mu held through persistence.
+// Snapshot host interactions under e.mu before taking the turn lock. Native
+// interactions are checked by the active ACP client.
+func (e *Engine) lockSteerTarget(ctx context.Context, sessionID, turnID string, waitingAnswer bool) (*activeTurn, error) {
+	e.mu.Lock()
+	active := e.running[sessionID]
+	blocked := active != nil && standardACPProvider(active.agentProvider) && !waitingAnswer && e.waitingForInteractionLocked(sessionID, turnID)
+	e.mu.Unlock()
+	if active == nil || active.turnID != turnID {
+		return nil, ErrTurnNotActive
+	}
+	if active.agentProvider != "" && !IsDesktopRequest(ctx) {
+		if err := e.CheckLocalAgentConversation(ctx, sessionID); err != nil {
+			return nil, err
+		}
+	}
+	active.mu.Lock()
+	// A waiting host tool already has a return channel for its answer.
+	if !active.acceptingSteers && !(waitingAnswer && active.agentProvider != "") {
+		active.mu.Unlock()
+		return nil, ErrTurnNotActive
+	}
+	if active.checkLocalSteer != nil {
+		if blocked {
+			active.mu.Unlock()
+			return nil, acp.ErrSteerBlocked
+		}
+		if err := active.checkLocalSteer(); err != nil {
+			active.mu.Unlock()
+			return nil, err
+		}
+	}
+	return active, nil
+}
+
+func (e *Engine) waitingForInteractionLocked(sessionID, turnID string) bool {
+	for _, approval := range e.approvals {
+		if approval.req.SessionID == sessionID && approval.req.TurnID == turnID {
+			return true
+		}
+	}
+	for _, request := range e.inputRequests {
+		if request.SessionID == sessionID && request.TurnID == turnID {
+			settleUserInputWait(request, time.Now())
+			if request.Status == "waiting" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) steer(ctx context.Context, in SteerInput, waitingAnswer bool) (*SteerResult, error) {
 	in.SessionID = strings.TrimSpace(in.SessionID)
 	in.TurnID = strings.TrimSpace(in.TurnID)
@@ -1323,30 +1375,9 @@ func (e *Engine) steer(ctx context.Context, in SteerInput, waitingAnswer bool) (
 	if in.SessionID == "" || in.TurnID == "" || in.ClientMessageID == "" || len(in.Parts) == 0 {
 		return nil, ErrEmptyInput
 	}
-	e.mu.Lock()
-	active := e.running[in.SessionID]
-	e.mu.Unlock()
-	if active == nil || active.turnID != in.TurnID {
-		return nil, ErrTurnNotActive
-	}
-	if active.localAgent && !IsDesktopRequest(ctx) {
-		if err := e.CheckLocalAgentConversation(ctx, in.SessionID); err != nil {
-			return nil, err
-		}
-	}
-
-	active.mu.Lock()
-	// A waiting host tool already has a return channel. executeSessionTool
-	// consumes its answer after committing the result, without a second prompt.
-	if !active.acceptingSteers && !(waitingAnswer && active.localAgent) {
-		active.mu.Unlock()
-		return nil, ErrTurnNotActive
-	}
-	if active.checkLocalSteer != nil {
-		if err := active.checkLocalSteer(); err != nil {
-			active.mu.Unlock()
-			return nil, err
-		}
+	active, err := e.lockSteerTarget(ctx, in.SessionID, in.TurnID, waitingAnswer)
+	if err != nil {
+		return nil, err
 	}
 	res, err := e.store.AppendTurnSteer(ctx, store.AppendTurnSteerInput{
 		SessionID:       in.SessionID,
@@ -1389,28 +1420,9 @@ func (e *Engine) SteerQueuedInput(ctx context.Context, sessionID, turnID, client
 	if sessionID == "" || turnID == "" || clientMessageID == "" {
 		return nil, ErrEmptyInput
 	}
-	e.mu.Lock()
-	active := e.running[sessionID]
-	e.mu.Unlock()
-	if active == nil || active.turnID != turnID {
-		return nil, ErrTurnNotActive
-	}
-	if active.localAgent && !IsDesktopRequest(ctx) {
-		if err := e.CheckLocalAgentConversation(ctx, sessionID); err != nil {
-			return nil, err
-		}
-	}
-
-	active.mu.Lock()
-	if !active.acceptingSteers {
-		active.mu.Unlock()
-		return nil, ErrTurnNotActive
-	}
-	if active.checkLocalSteer != nil {
-		if err := active.checkLocalSteer(); err != nil {
-			active.mu.Unlock()
-			return nil, err
-		}
+	active, err := e.lockSteerTarget(ctx, sessionID, turnID, false)
+	if err != nil {
+		return nil, err
 	}
 	res, err := e.store.SteerQueuedInput(ctx, store.SteerQueuedInputInput{
 		SessionID:       sessionID,
@@ -1452,7 +1464,7 @@ func (e *Engine) registerModelTurnLocked(sessionID, turnID, providerName, runtim
 	ctx, cancel := context.WithCancel(plugin.WithRuntimeID(context.Background(), runtimeID))
 	active := newActiveTurn(turnID, cancel)
 	if acp.IsProvider(providerName) {
-		active.localAgent = true
+		active.agentProvider = providerName
 		active.stopAcceptingSteers()
 	}
 	e.running[sessionID] = active

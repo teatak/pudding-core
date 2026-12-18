@@ -239,6 +239,10 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent, modelID string
 		if err != nil {
 			return err
 		}
+		canSteer := c.CanSteer()
+		for i := range catalog.Models {
+			catalog.Models[i].CanSteer = canSteer
+		}
 		if e.localHostEndpoint != "" && acp.SupportsReadOnlyProjects() {
 			canHost := agent.Provider != acp.Provider || session.HasChoice(agent.Provider, "mode", "default")
 			for i := range catalog.Models {
@@ -1259,7 +1263,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			promptSent = true
 			active.mu.Lock()
 			defer active.mu.Unlock()
-			if promptCtx.Err() == nil && (agy || parts.execution != nil) {
+			if promptCtx.Err() == nil && (r.client.CanSteer() || parts.execution != nil) {
 				active.acceptingSteers = true
 				if parts.execution != nil {
 					active.checkLocalSteer = nil
@@ -1271,6 +1275,10 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 			close(promptReady)
 		},
 		Steering: active.steerNotify,
+		SteerFailed: func(err error) {
+			slog.Warn("ACP steering failed", "sessionID", id, "turnID", turnID, "err", err)
+			e.hub.Publish(event.Event{SessionID: id, TurnID: turnID, Kind: event.InputSteerFailed})
+		},
 		NextPrompt: func(seal bool) ([]acp.Content, error) {
 			if parts.execution != nil {
 				if seal {

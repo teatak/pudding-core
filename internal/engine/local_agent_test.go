@@ -1954,6 +1954,9 @@ func TestLocalAgentQuestionPanel(t *testing.T) {
 			defer func() { e.Stop(); e.Wait() }()
 			const id = "ask"
 			providerID, prompt, questionName := acp.Provider, "ask-panel", agyAskQuestion
+			if tc.agent == "custom" {
+				t.Setenv("PUDDING_TEST_ACP_STEERING", "prompt")
+			}
 			if tc.agent != "agy" {
 				providerID, questionName = saveTestACP(t, ms, binary), acpAskQuestion
 			}
@@ -1994,7 +1997,7 @@ func TestLocalAgentQuestionPanel(t *testing.T) {
 					t.Fatalf("cannot reopen pending question: %+v %v", req, err)
 				}
 				blocked := acp.ErrSteerBlocked
-				if tc.agent != "agy" {
+				if tc.agent == "session" {
 					blocked = ErrTurnNotActive
 				}
 				if _, err = e.Steer(ctx, SteerInput{SessionID: id, TurnID: out.TurnID, ClientMessageID: "ordinary", Text: "ordinary input"}); !errors.Is(err, blocked) {
@@ -2346,15 +2349,29 @@ func TestLocalAgentSteering(t *testing.T) {
 	if output, err := exec.Command("go", "build", "-o", binary, "./testdata/acp").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v %s", err, output)
 	}
-	for _, scenario := range []string{"finish", "cancel", "permission"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, tc := range []struct{ mode, scenario string }{
+		{"agy", "finish"}, {"agy", "cancel"}, {"agy", "permission"},
+		{"none", "queue"}, {"prompt", "finish"}, {"prompt", "cancel"}, {"prompt", "permission"}, {"prompt", "refuse"},
+		{"native", "finish"}, {"native", "idle"}, {"native", "refuse"},
+	} {
+		t.Run(tc.mode+"/"+tc.scenario, func(t *testing.T) {
+			scenario := tc.scenario
+			t.Setenv("PUDDING_TEST_ACP_STEERING", tc.mode)
 			ctx := WithRequestSource(context.Background(), "desktop")
 			ms := storetest.New(t)
 			hub := event.NewHub()
 			e := New(ms, hub, registry.Static(mock.New()), ms, WithAttachmentHome(t.TempDir()))
 			e.localAgentPaths = []string{binary}
 			defer func() { e.Stop(); e.Wait() }()
-			if err := ms.CreateSession(ctx, &store.Session{ID: "steer", Provider: acp.Provider, Model: "flash"}); err != nil {
+			providerID := acp.Provider
+			if tc.mode != "agy" {
+				providerID = saveTestACP(t, ms, binary)
+				catalog, err := e.ACPCatalog(ctx, providerID, "")
+				if err != nil || len(catalog.Models) == 0 || catalog.Models[0].CanSteer != (tc.mode != "none") {
+					t.Fatalf("steering discovery: %+v %v", catalog, err)
+				}
+			}
+			if err := ms.CreateSession(ctx, &store.Session{ID: "steer", Provider: providerID, Model: "flash"}); err != nil {
 				t.Fatal(err)
 			}
 			events, unsubscribe := hub.Subscribe("steer")
@@ -2399,11 +2416,15 @@ func TestLocalAgentSteering(t *testing.T) {
 			if _, err := e.SteerQueuedInput(remote, "steer", first.TurnID, "queued"); !errors.Is(err, ErrLocalAgentDesktop) {
 				t.Fatalf("remote queue steer: %v", err)
 			}
-			if scenario == "permission" {
-				if _, err := e.SteerQueuedInput(ctx, "steer", first.TurnID, "queued"); !errors.Is(err, acp.ErrSteerBlocked) {
+			if scenario == "permission" || scenario == "queue" {
+				blocked := acp.ErrSteerBlocked
+				if scenario == "queue" {
+					blocked = ErrTurnNotActive
+				}
+				if _, err := e.SteerQueuedInput(ctx, "steer", first.TurnID, "queued"); !errors.Is(err, blocked) {
 					t.Fatalf("pending permission: %v", err)
 				}
-				if _, err := e.Steer(ctx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "direct", Text: "steer-finish"}); !errors.Is(err, acp.ErrSteerBlocked) {
+				if _, err := e.Steer(ctx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "direct", Text: "steer-finish"}); !errors.Is(err, blocked) {
 					t.Fatalf("pending permission direct: %v", err)
 				}
 				inputs, err := ms.ListQueuedInputs(ctx, "steer")
@@ -2449,10 +2470,21 @@ func TestLocalAgentSteering(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				result, err = e.Steer(steerCtx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "last", Text: "steer-finish"})
+				if scenario == "refuse" {
+					if _, err := e.Steer(ctx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "refused", Text: "steer-refuse"}); err != nil {
+						t.Fatal(err)
+					}
+					wait(event.InputSteerFailed, "")
+				}
+				last := "steer-finish"
+				if scenario == "idle" {
+					last = "steer-idle"
+				}
+				result, err = e.Steer(steerCtx, SteerInput{SessionID: "steer", TurnID: first.TurnID, ClientMessageID: "last", Text: last})
 				if err != nil || result.TurnID != first.TurnID {
 					t.Fatalf("direct steer: %+v %v", result, err)
 				}
+				wait(event.TurnDelta, "ACCEPTED_"+last)
 			}
 			e.Wait()
 			turns, err := ms.ListTurnsPage(ctx, "steer", "", 10)
@@ -2489,15 +2521,25 @@ func TestLocalAgentSteering(t *testing.T) {
 				}
 			}
 			wantUsers := 3
+			if scenario == "refuse" {
+				wantUsers = 4
+			}
 			if scenario == "cancel" {
 				wantUsers = 2
 			}
 			if users != wantUsers || toolUses != 1 || toolResults != 1 {
 				t.Fatalf("duplicate/missing records: users=%d tools=%d results=%d", users, toolUses, toolResults)
 			}
-			if scenario == "finish" {
+			if scenario != "cancel" {
 				usage, _ := ms.SessionUsage(ctx, "steer")
-				if usage.LastInputUncachedTokens != 27 || usage.LastOutputContentTokens != 7 || usage.RequestCount != 3 {
+				in, out, count := 27, 7, 3
+				if tc.mode == "native" {
+					in, out, count = 7, 3, 1
+					if scenario == "idle" {
+						in, out, count = 12, 5, 2
+					}
+				}
+				if usage.LastInputUncachedTokens != in || usage.LastOutputContentTokens != out || usage.RequestCount != count {
 					t.Fatalf("lost usage: %+v", usage)
 				}
 			}

@@ -135,6 +135,12 @@ export const inputSteeredEvent = z.object({
   parts: z.array(contentPart).optional(),
 });
 
+export const inputSteerFailedEvent = z.object({
+  kind: z.literal("input.steer_failed"),
+  sessionID: z.string(),
+  turnID: z.string(),
+});
+
 export const audioBindingsEvent = z.object({
   kind: z.literal("audio.bindings"),
   sessionID: z.string(),
@@ -242,6 +248,7 @@ export const sessionEvent = z.discriminatedUnion("kind", [
   inputQueuedEvent,
   inputUpdatedEvent,
   inputSteeredEvent,
+  inputSteerFailedEvent,
   audioBindingsEvent,
   audioInputLevelEvent,
   approvalRequestedEvent,
