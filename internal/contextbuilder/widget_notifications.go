@@ -45,7 +45,8 @@ func projectWidgetNotification(msg *store.Message, enabled bool) *store.Message 
 	return &copy
 }
 
-func widgetActionSource(msg *store.Message) string {
+// WidgetActionSource identifies a scheduler-generated action by its original notice.
+func WidgetActionSource(msg *store.Message) string {
 	if msg.Role != store.RoleUser || len(msg.Metadata) == 0 {
 		return ""
 	}

@@ -344,6 +344,14 @@ func main() {
 				})
 			case strings.HasSuffix(input, "crash") && !continued:
 				complete("failed")
+			case strings.HasPrefix(input, "Handle the widget action request "):
+				// Echo all blocks, so a missing or repeated notice is observable.
+				var prompt strings.Builder
+				for _, part := range msg.Params.Input {
+					prompt.WriteString(part.Text)
+				}
+				text(prompt.String())
+				complete("completed")
 			default:
 				text("fixture reply " + input)
 				complete("completed")

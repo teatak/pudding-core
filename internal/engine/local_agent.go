@@ -608,7 +608,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		return err
 	}
 	agent := adapter.acpAgent
-	if cfg == nil || agent == nil || !agentSourceAllowed(cfg.Source, agent.Provider) {
+	if cfg == nil || agent == nil || (!agentSourceAllowed(cfg.Source, agent.Provider) && !isWidgetAction(ctx, cfg.Source)) {
 		return ErrLocalAgentDesktop
 	}
 	// Read the effective policy when the turn runs, including queued inputs and
@@ -884,7 +884,7 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state 
 // Bridge bounded history not yet acknowledged in this ACP context, including
 // intervening API turns. The agent owns compaction; a failed preparation or
 // prompt must not make an already-sent Pudding message disappear from context.
-func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID string, hostTools bool) ([]acp.Content, error) {
+func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID, noticeTurnID string, hostTools bool) ([]acp.Content, error) {
 	var turns []*store.ConversationTurn
 	limit := 1 // The normal path stops at the immediately preceding prompt.
 	for {
@@ -899,7 +899,9 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 				done = true
 				break
 			}
-			turns = append(turns, turn)
+			if turn.ID != noticeTurnID {
+				turns = append(turns, turn)
+			}
 		}
 		if done || !page.HasMore || len(page.Turns) == 0 || len(turns) >= 12 {
 			break
@@ -961,16 +963,18 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 	return []acp.Content{{Type: "text", Text: history.String()}}, nil
 }
 
-func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newContext bool) ([]store.ContentPart, error) {
+// Return the notice turn included in the current input so the bounded history
+// bridge does not send a second, possibly truncated copy of the same data.
+func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newContext bool) ([]store.ContentPart, string, error) {
 	if _, err := e.store.CollectChildResultsForTurn(ctx, id, turnID); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if _, err := e.store.CollectAssistantTaskResultsForTurn(ctx, id, turnID); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	turn, err := e.store.GetConversationTurn(ctx, id, turnID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	contextMessages := turn.Messages
 	var original []store.ContentPart
@@ -979,7 +983,7 @@ func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newConte
 		// its whole retry chain in order, including any intervening steers.
 		previous, err := e.store.ListTurnsPage(ctx, id, turnID, 1)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		original = store.TextPart("Original request for this retry (inspect saved results before repeating actions):")
 		var previousMessages []*store.Message
@@ -1003,11 +1007,25 @@ func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newConte
 	}
 	segments, err := e.builder.LocalAssistantContext(ctx, id, contextMessages, newContext)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var input []store.ContentPart
 	for _, segment := range segments {
 		input = append(input, store.TextPart(segment.Content)...)
+	}
+	var noticeTurnID string
+	for _, message := range contextMessages {
+		if source := contextbuilder.WidgetActionSource(message); source != "" {
+			// The scheduler records the notice separately. Keep its original
+			// untrusted-data label and the entire payload, even after queueing.
+			notice, err := e.store.GetMessage(ctx, id, source)
+			if err != nil {
+				return nil, "", err
+			}
+			noticeTurnID = notice.TurnID
+			input = append(input, notice.Parts...)
+			break
+		}
 	}
 	for _, message := range turn.Messages {
 		if message.Role == store.RoleUser || message.Role == store.RoleSystem {
@@ -1017,7 +1035,7 @@ func (e *Engine) localTurnInput(ctx context.Context, id, turnID string, newConte
 			}
 		}
 	}
-	return input, nil
+	return input, noticeTurnID, nil
 }
 
 func localRetryInstruction(turn *store.ConversationTurn, message *store.Message) bool {
@@ -1083,7 +1101,8 @@ func (e *Engine) localQuestionAnswer(ctx context.Context, id, turnID string) ([]
 	var answer []store.ContentPart
 	appendUserInput := func(turn *store.ConversationTurn) {
 		for _, message := range turn.Messages {
-			if message.Role == store.RoleUser {
+			// A widget action (including one in a retry) is never the user's answer.
+			if message.Role == store.RoleUser && contextbuilder.WidgetActionSource(message) == "" {
 				answer = append(answer, message.Parts...)
 			}
 		}
@@ -1160,10 +1179,11 @@ func (r *localAgentRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn,
 	}
 	answeringQuestion := r.state.PendingQuestionID != ""
 	var input []store.ContentPart
+	var noticeTurnID string
 	if answeringQuestion {
 		input, err = e.localQuestionAnswer(ctx, id, turnID)
 	} else {
-		input, err = e.localTurnInput(ctx, id, turnID, r.state.LastTurnID == "")
+		input, noticeTurnID, err = e.localTurnInput(ctx, id, turnID, r.state.LastTurnID == "")
 	}
 	if err != nil {
 		return failed(err)
@@ -1172,7 +1192,7 @@ func (r *localAgentRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn,
 	if err != nil {
 		return failed(err)
 	}
-	contextBlocks, err := e.localPendingHistory(ctx, id, turnID, r.state.LastTurnID, true)
+	contextBlocks, err := e.localPendingHistory(ctx, id, turnID, r.state.LastTurnID, noticeTurnID, true)
 	if err != nil {
 		return failed(err)
 	}

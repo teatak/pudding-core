@@ -10,8 +10,10 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/teatak/pudding-core/internal/acp"
 	"github.com/teatak/pudding-core/internal/modeloutput"
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -74,6 +76,7 @@ type WidgetRun struct {
 	Reason    string           `json:"reason,omitempty"`
 	Receipts  []*WidgetReceipt `json:"receipts"`
 	runtimeID string
+	desktop   bool
 	expires   time.Time
 	calls     int
 }
@@ -119,7 +122,7 @@ func (e *Engine) CreateWidgetRun(ctx context.Context, itemID string, in WidgetRu
 	if count >= 16 {
 		return nil, ErrWidgetRun
 	}
-	run := &WidgetRun{ID: store.NewID("run"), ItemID: itemID, Title: item.Name, WidgetRunCreate: in, Status: "running", Receipts: []*WidgetReceipt{}, runtimeID: runtimeID, expires: time.Now().Add(45 * time.Second)}
+	run := &WidgetRun{ID: store.NewID("run"), ItemID: itemID, Title: item.Name, WidgetRunCreate: in, Status: "running", Receipts: []*WidgetReceipt{}, runtimeID: runtimeID, desktop: IsDesktopRequest(ctx), expires: time.Now().Add(45 * time.Second)}
 	page, err := e.store.GetWidgetPageByTarget(ctx, in.TargetID)
 	if err != nil || page.ItemID != itemID || page.RevisionHash != in.RevisionHash {
 		return nil, ErrWidgetRun
@@ -230,7 +233,7 @@ func cloneWidgetRun(run *WidgetRun) *WidgetRun {
 }
 func (e *Engine) widgetRunLocked(ctx context.Context, id string) (*WidgetRun, error) {
 	run := e.widgetRuns.entries[id]
-	if run == nil || run.runtimeID != plugin.RuntimeIDFromContext(ctx) || time.Now().After(run.expires) {
+	if run == nil || run.runtimeID != plugin.RuntimeIDFromContext(ctx) || run.desktop != IsDesktopRequest(ctx) || time.Now().After(run.expires) {
 		return nil, ErrWidgetRun
 	}
 	page, pageErr := e.store.GetWidgetPageByTarget(ctx, run.TargetID)
@@ -526,6 +529,46 @@ func (e *Engine) widgetLoop() {
 		}
 	}
 }
+
+// A widget may wake the assigned conversation, but its text is not an
+// interactive request and cannot grant local-agent access to other turns.
+const widgetActionSource = "widget-action"
+
+func isWidgetAction(ctx context.Context, source string) bool {
+	_, ok := plugin.WidgetRequestFromContext(ctx)
+	return source == widgetActionSource && ok
+}
+
+func (e *Engine) widgetTurnModel(ctx context.Context, run *WidgetRun, session *store.Session) (*resolvedModel, provider.Client, error) {
+	resolved, err := e.resolveModel(ctx, session)
+	if err != nil {
+		return nil, nil, err
+	}
+	resolved.mode = initialMode(session)
+	if acp.IsProvider(resolved.providerName) {
+		if !run.desktop {
+			return nil, nil, ErrLocalAgentDesktop
+		}
+		if err := e.checkLocalAgentOwner(ctx, session.ID); err != nil {
+			return nil, nil, err
+		}
+		// BeginWidgetTurn owns idempotency and waits behind ordinary inputs.
+		// Never submit the notification as another user message.
+		if err := e.configureLocalTurn(ctx, session, resolved, widgetActionSource, ""); err != nil {
+			return nil, nil, err
+		}
+		return resolved, nil, nil
+	}
+	if err := resolved.applyReasoningEffort(activeReasoningEffort("", session, resolved)); err != nil {
+		return nil, nil, err
+	}
+	if err := resolved.normalizeReasoningOptions(); err != nil {
+		return nil, nil, err
+	}
+	client, err := e.resolver.Resolve(ctx, resolved.providerName)
+	return resolved, client, err
+}
+
 func (e *Engine) widgetTick(now time.Time) {
 	e.widgetRuns.Lock()
 	defer e.widgetRuns.Unlock()
@@ -562,6 +605,7 @@ func (e *Engine) widgetTick(now time.Time) {
 						d.Active = false
 					} else if turn.Status != store.TurnRunning {
 						d.Status = string(turn.Status)
+						d.Error = turn.Error
 					}
 					continue
 				}
@@ -577,24 +621,7 @@ func (e *Engine) widgetTick(now time.Time) {
 				if available, err := e.childSlotAvailable(e.auxCtx, p.SessionID); err != nil || !available {
 					continue
 				}
-				resolved, err := e.resolveModel(e.auxCtx, session)
-				if err != nil {
-					d.Status = "failed"
-					d.Error = err.Error()
-					continue
-				}
-				resolved.mode = initialMode(session)
-				if err := resolved.applyReasoningEffort(activeReasoningEffort("", session, resolved)); err != nil {
-					d.Status = "failed"
-					d.Error = err.Error()
-					continue
-				}
-				if err := resolved.normalizeReasoningOptions(); err != nil {
-					d.Status = "failed"
-					d.Error = err.Error()
-					continue
-				}
-				client, err := e.resolver.Resolve(e.auxCtx, resolved.providerName)
+				resolved, client, err := e.widgetTurnModel(e.auxCtx, run, session)
 				if err != nil {
 					d.Status = "failed"
 					d.Error = err.Error()

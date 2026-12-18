@@ -2,13 +2,19 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/plugin"
+	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
 )
@@ -16,12 +22,17 @@ import (
 func notificationEngine(t *testing.T) (*Engine, *storetest.Store, context.Context, *WidgetRun) {
 	t.Helper()
 	e, st, _, sid := newTestEngine(t)
-	e.widgetRuns.once.Do(func() {}) // Drive the same scheduler deterministically.
 	t.Cleanup(func() { e.Stop(); e.Wait() })
 	ctx := plugin.WithRuntimeID(context.Background(), "desktop-test")
 	if err := st.CreateSession(ctx, &store.Session{ID: "second", Title: "Second", Provider: "mock", Model: "mock-model"}); err != nil {
 		t.Fatal(err)
 	}
+	return e, st, ctx, openTestWidgetRun(t, e, st, ctx, []WidgetParticipant{{SessionID: sid}, {SessionID: "second"}, {}})
+}
+
+func openTestWidgetRun(t *testing.T, e *Engine, st *storetest.Store, ctx context.Context, members []WidgetParticipant) *WidgetRun {
+	t.Helper()
+	e.widgetRuns.once.Do(func() {}) // Drive the same scheduler deterministically.
 	item, err := st.CreateStudioItem(ctx, &store.StudioItem{ID: "widget_test", Kind: "widget", Name: "Shared form", ActiveRevision: strings.Repeat("a", 64), BindingVersion: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -45,12 +56,146 @@ func notificationEngine(t *testing.T) (*Engine, *storetest.Store, context.Contex
 	if _, _, err := e.OpenWidgetPage(ctx, item.ID, "library", hash, "target"); err != nil {
 		t.Fatal(err)
 	}
-	run, err := e.CreateWidgetRun(ctx, item.ID, WidgetRunCreate{TargetID: "target", RevisionHash: item.ActiveRevision, BindingVersion: item.BindingVersion, Participants: []WidgetParticipant{{SessionID: sid}, {SessionID: "second"}, {}}})
+	run, err := e.CreateWidgetRun(ctx, item.ID, WidgetRunCreate{TargetID: "target", RevisionHash: item.ActiveRevision, BindingVersion: item.BindingVersion, Participants: members})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return e, st, ctx, run
+	return run
 }
+
+func TestWidgetActionWakesLocalAgents(t *testing.T) {
+	e, db, _ := newCodexFixtureEngine(t)
+	e.resolver = registry.New(db)
+	e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
+	ctx := plugin.WithRuntimeID(WithRequestSource(t.Context(), "desktop"), "widget-test")
+	cli := buildLocalAgentFixture(t)
+	e.localAgentPaths = []string{cli}
+	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Custom ACP", Command: cli, Args: []string{"--acp"}, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unavailable, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Missing CLI", Command: filepath.Join(t.TempDir(), "missing"), Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := []*store.Session{
+		{ID: "codex", Provider: codexaccount.Provider, Model: "fixture-model"},
+		{ID: "agy", Provider: acp.Provider, Model: "flash"},
+		{ID: "custom", Provider: custom.ID, Model: "flash"},
+		{ID: "waiting", Provider: acp.Provider, Model: "flash"},
+		{ID: "missing", Provider: unavailable.ID, Model: "flash"},
+		{ID: "removed", Provider: "local_agent:removed", Model: "flash"},
+	}
+	var members []WidgetParticipant
+	for _, s := range sessions {
+		if err := db.CreateSession(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		members = append(members, WidgetParticipant{SessionID: s.ID})
+	}
+	run := openTestWidgetRun(t, e, db, ctx, members)
+	// Antigravity consumes the next prompt as a literal answer to ask_question.
+	if _, err := e.Submit(ctx, SubmitInput{SessionID: "waiting", ClientMessageID: "ask", Text: "ask-colour"}); err != nil {
+		t.Fatal(err)
+	}
+	e.Wait()
+	// Public game state can exceed the per-message history excerpt. The
+	// requested action and targeting fields follow that state in the notice.
+	data, err := json.Marshal(map[string]string{"board": "board-start" + strings.Repeat(".", 3000) + "board-end"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := WidgetNotification{ID: "invite", Audience: WidgetAudience{Kind: "all"}, Delivery: "request-action", Topic: "invitation", Message: "Join the fixture", Data: data}
+	if _, err := e.NotifyWidgetRun(WithRequestSource(ctx, "remote"), run.ID, n, 1, ""); !errors.Is(err, ErrWidgetRun) {
+		t.Fatalf("another source used the desktop runtime: %v", err)
+	}
+	if _, err := e.NotifyWidgetRun(ctx, run.ID, n, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	e.widgetTick(time.Now())
+	e.Wait()
+	e.widgetTick(time.Now())
+	got, err := e.WidgetRun(ctx, run.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range sessions {
+		d := got.Receipts[0].Deliveries[i]
+		if s.ID == "removed" {
+			if d.Status != "failed" || d.TurnID != "" || !strings.Contains(d.Error, "not configured") {
+				t.Fatalf("missing profile: %+v", d)
+			}
+			continue
+		}
+		turn, err := db.GetConversationTurn(ctx, s.ID, d.TurnID)
+		if err != nil {
+			t.Fatalf("%s: %+v, %v", s.ID, d, err)
+		}
+		if s.ID == "missing" {
+			if d.Status != "failed" || d.Error == "" || d.Error != turn.Error {
+				t.Fatalf("CLI launch error was lost: %+v", d)
+			}
+			continue
+		}
+		if s.ID == "waiting" {
+			if d.Status != "failed" || !strings.Contains(d.Error, "waiting for your answer") {
+				t.Fatalf("widget request sent as a user answer: %+v", d)
+			}
+			continue
+		}
+		if d.Status != "completed" || turn.Provider != s.Provider || turn.Model != s.Model {
+			t.Fatalf("%s: %+v, turn %s/%s", s.ID, d, turn.Provider, turn.Model)
+		}
+		var reply string
+		for _, m := range turn.Messages {
+			if m.Role == store.RoleAssistant {
+				reply += m.Text
+			}
+		}
+		if !strings.Contains(reply, d.MessageID) || !strings.Contains(reply, run.ID) || !strings.Contains(reply, n.ID) {
+			t.Fatalf("%s did not receive the action and its notice reference: %q", s.ID, reply)
+		}
+		for _, field := range []string{"board-start", "board-end", n.Message, d.ParticipantID} {
+			if count := strings.Count(reply, field); count != 1 {
+				t.Errorf("%s got %q %d times, want exactly once", s.ID, field, count)
+			}
+		}
+	}
+	answer, err := e.Submit(ctx, SubmitInput{SessionID: "waiting", ClientMessageID: "answer", Text: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Wait()
+	turn, err := db.GetConversationTurn(ctx, "waiting", answer.TurnID)
+	if err != nil || turn.Status != store.TurnCompleted || !strings.Contains(turn.Messages[len(turn.Messages)-1].Text, "Selected Red") {
+		t.Fatalf("pending question did not receive the user's answer: %+v, %v", turn, err)
+	}
+}
+
+func TestWidgetActionRequiresDesktopForLocalAgents(t *testing.T) {
+	e, db, ctx, run := notificationEngine(t)
+	e.localAgentPaths = []string{}
+	if err := db.CreateSession(ctx, &store.Session{ID: "local", Provider: acp.Provider, Model: "flash"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SetWidgetParticipants(ctx, run.ID, []WidgetParticipant{{SessionID: "local"}}); err != nil {
+		t.Fatal(err)
+	}
+	n := WidgetNotification{ID: "invite", Audience: WidgetAudience{Kind: "all"}, Delivery: "request-action", Message: "Join"}
+	if _, err := e.NotifyWidgetRun(ctx, run.ID, n, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	e.widgetTick(time.Now())
+	got, err := e.WidgetRun(ctx, run.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := got.Receipts[0].Deliveries[0]
+	if d.Status != "failed" || d.TurnID != "" || d.Error != ErrLocalAgentDesktop.Error() {
+		t.Fatalf("runtime ID alone must not authorize local agents: %+v", d)
+	}
+}
+
 func TestWidgetRunElapsedTimeAndManualPause(t *testing.T) {
 	e, _, ctx, run := notificationEngine(t)
 	later := time.Now().Add(2 * time.Hour)

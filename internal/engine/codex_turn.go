@@ -178,7 +178,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		return store.TurnFailed, err.Error(), mode
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || (!isInteractiveAgentSource(cfg.Source) && cfg.Source != assistantResultSource) || e.codexAccounts == nil {
+	if cfg == nil || (!isInteractiveAgentSource(cfg.Source) && cfg.Source != assistantResultSource && !isWidgetAction(ctx, cfg.Source)) || e.codexAccounts == nil {
 		return fail(ErrLocalAgentDesktop)
 	}
 	// Keep the same process and native turn while its account credential rotates.
@@ -478,7 +478,7 @@ func codexUsageInfo(u codexruntime.Tokens) provider.UsageInfo {
 }
 
 func (e *Engine) codexConversationInput(ctx context.Context, id, turnID, lastTurnID string, host bool, reason string) ([]codexruntime.Input, error) {
-	partsIn, err := e.localTurnInput(ctx, id, turnID, lastTurnID == "")
+	partsIn, noticeTurnID, err := e.localTurnInput(ctx, id, turnID, lastTurnID == "")
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +486,7 @@ func (e *Engine) codexConversationInput(ctx context.Context, id, turnID, lastTur
 	if err != nil {
 		return nil, err
 	}
-	history, err := e.localPendingHistory(ctx, id, turnID, lastTurnID, host)
+	history, err := e.localPendingHistory(ctx, id, turnID, lastTurnID, noticeTurnID, host)
 	if err != nil {
 		return nil, err
 	}

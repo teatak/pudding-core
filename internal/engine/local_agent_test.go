@@ -119,7 +119,7 @@ func TestLocalAgentPuddyContext(t *testing.T) {
 					}
 				}
 			}
-			input, err := eng.localTurnInput(ctx, test.id, turnID, true)
+			input, _, err := eng.localTurnInput(ctx, test.id, turnID, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +168,7 @@ func TestLocalAgentPuddyContext(t *testing.T) {
 	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "resume", ClientMessageID: "again", UserMessageID: "q", UserText: "咖啡"}); err != nil {
 		t.Fatal(err)
 	}
-	input, err := eng.localTurnInput(ctx, sid, "resume", false)
+	input, _, err := eng.localTurnInput(ctx, sid, "resume", false)
 	got := store.TextFromParts(input)
 	if err != nil || !strings.Contains(got, "小月") || !strings.Contains(got, "用户喜欢咖啡") {
 		t.Fatalf("resumed Puddy lost its current profile or memory: %v", err)
@@ -214,7 +214,7 @@ func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
 		}
 		previous = attempt
 	}
-	input, err := eng.localTurnInput(ctx, "root", "second retry", false)
+	input, _, err := eng.localTurnInput(ctx, "root", "second retry", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2631,7 +2631,7 @@ func TestLocalAgentPendingHistoryBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	history, err := e.localPendingHistory(ctx, "bounded", "", "", true)
+	history, err := e.localPendingHistory(ctx, "bounded", "", "", "", true)
 	if err != nil || len(history) != 1 {
 		t.Fatalf("history: %v, %v", history, err)
 	}
@@ -2642,11 +2642,11 @@ func TestLocalAgentPendingHistoryBounds(t *testing.T) {
 	if strings.Index(text, "marker-13") > strings.Index(text, "marker-14") {
 		t.Fatal("history is not chronological")
 	}
-	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-13", true)
+	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-13", "", true)
 	if err != nil || len(history) != 1 || strings.Contains(history[0].Text, "marker-13") || !strings.Contains(history[0].Text, "marker-14") {
 		t.Fatal("acknowledgement boundary ignored")
 	}
-	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-14", true)
+	history, err = e.localPendingHistory(ctx, "bounded", "", "turn-14", "", true)
 	if err != nil || len(history) != 0 {
 		t.Fatal("already acknowledged history was replayed")
 	}

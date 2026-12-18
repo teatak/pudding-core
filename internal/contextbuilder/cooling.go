@@ -61,7 +61,7 @@ func CoolingCandidate(messages []*store.Message, currentTurnID string, keepEnded
 	// Keep that source available too; this boundary is persisted, never slid.
 	sources := map[string]bool{}
 	for _, m := range messages[split:] {
-		if source := widgetActionSource(m); source != "" {
+		if source := WidgetActionSource(m); source != "" {
 			sources[source] = true
 		}
 	}
