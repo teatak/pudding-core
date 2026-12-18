@@ -503,14 +503,15 @@ func TestLocalAgentQoder(t *testing.T) {
 	e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
 	project := &store.Session{ProjectID: "project"}
 	for _, id := range []string{acp.QoderProvider, acp.QoderCNProvider} {
-		if _, err := e.hostedAdapter(ctx, project, id, "pro", false); !errors.Is(err, ErrProviderConfig) {
-			t.Fatalf("unexpected ACP planner %s: %v", id, err)
-		}
-		if _, err := e.hostedAdapter(ctx, project, id, "pro", true); (err == nil) != (id == acp.QoderCNProvider && acp.SupportsReadOnlyProjects()) {
-			t.Fatalf("unexpected ACP executor %s: %v", id, err)
-		}
-		if _, err := e.hostedAdapter(AllowRemoteConversation(WithRequestSource(ctx, "remote")), project, id, "pro", true); !errors.Is(err, ErrLocalAgentDesktop) {
-			t.Fatalf("remote ACP executor %s: %v", id, err)
+		eligible := id == acp.QoderCNProvider && acp.SupportsReadOnlyProjects()
+		for _, executing := range []bool{false, true} {
+			_, err := e.hostedAdapter(ctx, project, id, "pro", executing)
+			if eligible && err != nil || !eligible && !errors.Is(err, ErrProviderConfig) {
+				t.Fatalf("ACP handoff %s executing=%t: %v", id, executing, err)
+			}
+			if _, err := e.hostedAdapter(AllowRemoteConversation(WithRequestSource(ctx, "remote")), project, id, "pro", executing); !errors.Is(err, ErrLocalAgentDesktop) {
+				t.Fatalf("remote ACP %s executing=%t: %v", id, executing, err)
+			}
 		}
 	}
 	send := func(providerID, model, text string) string {
@@ -1696,7 +1697,7 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 			}
 		})
 	}
-	t.Run("Qoder CN executor", func(t *testing.T) {
+	t.Run("Qoder CN handoff", func(t *testing.T) {
 		turn := &LocalHostTurn{TurnID: "turn", Context: ctx}
 		e.localHosts["cn"] = &localAgentHost{sessionID: "session", turn: turn}
 		p := permission
@@ -1713,6 +1714,14 @@ func TestLocalAgentHostPermissionScope(t *testing.T) {
 		check(false)
 		e.MarkLocalHostInitialized("cn")
 		check(true)
+		turn.Context = context.WithValue(context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: acp.QoderCNProvider}), orchestrationKey{}, flow)
+		check(true)
+		p.ToolCall.Kind = "execute"
+		check(false)
+		if out := e.requestLocalPermission(turn.Context, "session", "turn", "cn", p); out.Outcome != "cancelled" {
+			t.Fatalf("native planner permission: %+v", out)
+		}
+		p.ToolCall.Kind = "other"
 		turn.Context = ctx
 		check(true) // The same authenticated host is trusted in ordinary ACP chats.
 		p.ToolCall.Kind = "execute"

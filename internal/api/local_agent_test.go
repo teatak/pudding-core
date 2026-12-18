@@ -453,7 +453,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Fatalf("Qoder CN catalog: %+v %v", catalog, err)
 		}
 		for _, model := range catalog.Models {
-			if model.CanPlan || model.CanExecute != acp.SupportsReadOnlyProjects() {
+			if model.CanPlan != acp.SupportsReadOnlyProjects() || model.CanExecute != acp.SupportsReadOnlyProjects() {
 				t.Fatalf("Qoder CN role: %+v", model)
 			}
 		}
@@ -481,9 +481,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		cases = append(cases, scenario{api, cli, "direct-deny"}, scenario{api, cli, "deny"}, scenario{api, cli, "revise"}, scenario{cli, api, "steer"})
 		if runtime.GOOS == "darwin" {
 			for _, lead := range sources {
-				cases = append(cases, scenario{lead, cn, "apply"})
+				cases = append(cases, scenario{lead, cn, "apply"}, scenario{cn, lead, "apply"})
 			}
-			cases = append(cases, scenario{cli, cn, "steer"})
+			cases = append(cases, scenario{cli, cn, "steer"}, scenario{cn, cn, "apply"})
+			for _, action := range []string{"direct", "deny", "cancel", "rework", "revise", "retry"} {
+				cases = append(cases, scenario{cn, cli, action})
+			}
 			for _, action := range []string{"deny", "cancel", "rework", "revise"} {
 				cases = append(cases, scenario{api, cn, action})
 			}
@@ -500,7 +503,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(engine.WithRequestSource(context.Background(), "desktop"), 12*time.Second)
 				defer cancel()
-				if worker == cn {
+				if worker == cn || lead == cn {
 					t.Setenv("PUDDING_TEST_ACP_RPC_LOG", filepath.Join(t.TempDir(), "acp.log"))
 				}
 				dir, sid := t.TempDir(), "pair-"+name
@@ -532,7 +535,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					input += " same"
 				case lead == worker:
 					// Keep the isolated, same-source fixture matrix on distinct models.
-					sess.Model = map[source]string{api: "api-planner", agy: "pro", cli: "fixture-planner"}[lead]
+					sess.Model = map[source]string{api: "api-planner", agy: "pro", cli: "fixture-planner", cn: "pro"}[lead]
 				}
 				if action == "unfinished" {
 					sess.ApprovalMode = store.ApprovalFull
@@ -663,7 +666,10 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 								uses++
 								planID = p.CallID
 							}
-							if p.Type == store.ContentPartToolResult && p.CallID == planID && p.Ok == (applied || action == "revise" && planID == "revision") {
+							if p.Type == store.ContentPartToolResult && p.CallID == planID && p.Ok == (applied || action == "revise" && uses == 2) {
+								if action == "revise" && lead == api && p.Ok && planID != "revision" {
+									t.Fatalf("revised API plan lost its call ID: %s", planID)
+								}
 								if action == "steer" && p.SummaryKind != tool.SummaryHandoffSteered {
 									t.Fatalf("steered handoff has summary kind %q", p.SummaryKind)
 								}
@@ -730,7 +736,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 						codexPlan := store.TurnTokenUsage{InputUncachedTokens: 132, InputCachedTokens: 44, CacheCreationTokens: 22, OutputContentTokens: 11, OutputReasoningTokens: 11}
 						codexWork := store.TurnTokenUsage{InputUncachedTokens: 60, InputCachedTokens: 20, CacheCreationTokens: 10, OutputContentTokens: 5, OutputReasoningTokens: 5}
 						want := []store.TurnRoleUsage{
-							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: sess.Model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan}[lead]},
+							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: sess.Model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan, cn: &cnUsage}[lead]},
 							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cn: &cnUsage, cli: &codexWork}[worker]},
 						}
 						if !slices.EqualFunc(usage.LastTurnRoleUsage, want, func(a, b store.TurnRoleUsage) bool {
@@ -745,7 +751,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				}
 				if action == "apply" && lead == worker && lead != api {
 					usage, err := db.SessionUsage(ctx, sid)
-					want := map[source]int{agy: 34, cli: 320}[lead]
+					want := map[source]int{agy: 34, cli: 320, cn: 50}[lead]
 					if err != nil || usage == nil || usage.CumulativeTotalTokens() != want || usage.LastProvider != lead.provider {
 						t.Fatalf("same-provider usage %+v, %v", usage, err)
 					}
@@ -810,8 +816,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 						t.Fatalf("expected one temporary Qoder CN session cleanup: %v", err)
 					}
 					if action == "apply" || action == "rework" {
-						if stops := strings.Count(string(log), `"session/cancel"`); stops != wantReviews {
-							t.Fatalf("stopped %d executor prompts after %d receipts", stops, wantReviews)
+						wantStops := wantReviews
+						if lead == cn {
+							wantStops++
+						}
+						if stops := strings.Count(string(log), `"session/cancel"`); stops != wantStops {
+							t.Fatalf("stopped %d Qoder CN prompts, want %d", stops, wantStops)
 						}
 					}
 				}

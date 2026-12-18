@@ -219,8 +219,9 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent) (acp.Catalog, 
 		return acp.Catalog{}, err
 	}
 	catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)
-	if err == nil && e.localHostEndpoint != "" && supportsACPExecution(agent.Provider) {
+	if err == nil && e.localHostEndpoint != "" && supportsACPHandoff(agent.Provider) {
 		for i := range catalog.Models {
+			catalog.Models[i].CanPlan = true
 			catalog.Models[i].CanExecute = true
 		}
 	}
@@ -570,7 +571,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	hosted := flow != nil
 	executor := activeExecution(ctx) != nil
 	agy := agent.Provider == acp.Provider
-	if hosted && !agy && (!executor || adapter.executor == nil) {
+	if hosted && !agy && !supportsACPHandoff(agent.Provider) {
 		return errors.New("ACP agent does not support handoff")
 	}
 	fullAccess := agy && sess.ApprovalMode == store.ApprovalFull && !hosted
@@ -1082,16 +1083,20 @@ func (r *localAgentRuntime) prompt(ctx context.Context, e *Engine, t hostedTurn,
 		// A shared execution or review must continue on the live session.
 		if r.client == nil || !r.client.Alive() {
 			cancel()
-			return failed(errors.New("Antigravity planner session is no longer available"))
+			return failed(errors.New("ACP planner session is no longer available"))
 		}
-		effort := ""
-		if flow.shared {
-			effort = resolved.config.LocalAgent.ReasoningEffort
-		}
-		var options []acp.ConfigOption
-		options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", effort, "default")
-		if err == nil {
-			err = confirmAgyModel(options, resolved.model)
+		if r.client.Agent.Provider == acp.Provider {
+			effort := ""
+			if flow.shared {
+				effort = resolved.config.LocalAgent.ReasoningEffort
+			}
+			var options []acp.ConfigOption
+			options, err = r.client.Configure(prepCtx, r.state.AgentSessionID, "", effort, "default")
+			if err == nil {
+				err = confirmAgyModel(options, resolved.model)
+			}
+		} else {
+			err = r.client.ConfigureSelection(prepCtx, &r.selection, resolved.model, resolved.config.LocalAgent.ReasoningEffort)
 		}
 	} else {
 		err = e.prepareLocal(prepCtx, id, turnID, resolved, r)
@@ -1193,7 +1198,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	}
 	e.startLocalHost(r.hostSecret, hostTurn)
 	promptSent := false
-	reviewReturned := false
+	handoffReturned := false
 	promptReady := make(chan struct{})
 	result, err := r.client.Prompt(promptCtx, r.state.AgentSessionID, prompt, acp.Handlers{
 		Ready: func() {
@@ -1316,17 +1321,18 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 					outputErr = completeACPTool(call, toolResult)
 					if outputErr != nil {
 						stop()
-					} else if agent.Provider == acp.QoderCNProvider && parts.execution != nil &&
-						parts.execution.Status != "" && promptCtx.Err() == nil && isQoderSubmitReview(call.Args) {
-						// Wait for Qoder to consume the MCP reply before ending this
-						// prompt. Keep the session available for a revised plan.
-						reviewReturned = true
+					} else if agent.Provider == acp.QoderCNProvider && flow != nil && promptCtx.Err() == nil &&
+						((parts.execution == nil && flow.plan != "" && isQoderHostTool(call.Args, handoffExecutionTool)) ||
+							(parts.execution != nil && parts.execution.Status != "" && isQoderHostTool(call.Args, submitReviewTool))) {
+						// Stop only after Qoder consumes the accepted plan or review.
+						// The same session must remain available for the next phase.
+						handoffReturned = true
 						stop()
 					}
 				}
 			}
 		}, Permission: func(permissionCtx context.Context, p acp.Permission) acp.Outcome {
-			if !agy && parts.execution == nil {
+			if !agy && flow == nil {
 				// A permission prompt may use a different title from its tool row.
 				outputMu.Lock()
 				name := calls[p.ToolCall.ToolCallID].Name
@@ -1367,7 +1373,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	outputMu.Lock()
 	// Only a confirmed internal stop ends execution normally. The receipt
 	// still determines completed, blocked or failed; the parent owns cancellation.
-	if reviewReturned && ctx.Err() == nil && errors.Is(err, context.Canceled) &&
+	if handoffReturned && ctx.Err() == nil && errors.Is(err, context.Canceled) &&
 		(result.StopReason == "cancelled" || result.StopReason == "end_turn") {
 		err = nil
 		result.StopReason = "end_turn"
@@ -1383,7 +1389,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		call := calls[toolID]
 		if !finished[call.CallID] {
 			if flow != nil && flow.plan != "" && outputErr == nil {
-				outputErr = fmt.Errorf("Antigravity left %s unfinished during handoff", call.Name)
+				outputErr = fmt.Errorf("%s left %s unfinished during handoff", agent.Name, call.Name)
 			}
 			toolResult := tool.Result{Content: agent.Name + " ended before this tool returned"}
 			switch {
@@ -1449,14 +1455,14 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	return store.TurnCompleted, "", e.LocalHostMode(hostTurn, session.ActiveMode)
 }
 
-func isQoderSubmitReview(raw json.RawMessage) bool {
+func isQoderHostTool(raw json.RawMessage, name string) bool {
 	var in struct {
 		ToolName  string `json:"toolName"`
 		Arguments struct {
 			Tool string `json:"tool"`
 		} `json:"arguments"`
 	}
-	return json.Unmarshal(raw, &in) == nil && in.ToolName == qoderHostPrefix+agenthost.RunTool && in.Arguments.Tool == submitReviewTool
+	return json.Unmarshal(raw, &in) == nil && in.ToolName == qoderHostPrefix+agenthost.RunTool && in.Arguments.Tool == name
 }
 
 func acpToolRawInput(raw json.RawMessage) (json.RawMessage, bool) {

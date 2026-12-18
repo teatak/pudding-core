@@ -99,9 +99,6 @@ Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). 
 		if activeExecution(ctx) != nil {
 			toolGuidance = ""
 			codeToolGuidance = hostTools + editTools
-			if flow.model.Provider == acp.QoderCNProvider {
-				codeToolGuidance += ` For missing schemas call discover_tools({"queries":["builtin_file_patch"]}) directly with the tool names you need. Only run_tool takes tool and arguments fields.`
-			}
 			roleGuidance = executionInstruction + `
 Use run_tool({"tool":"builtin_submit_review","arguments":{...}}) with the fields above. End this prompt immediately after submission, including a blocked or failed result.`
 		} else {
@@ -115,6 +112,9 @@ Use run_tool({"tool":"builtin_submit_review","arguments":{...}}) with the fields
 				roleGuidance += `
 To hand off call run_tool({"tool":"builtin_handoff_execution","arguments":{"plan":"...Markdown..."}}) directly, never native exit_plan_mode. Once accepted, end this prompt immediately. Pudding returns the receipt here.`
 			}
+		}
+		if qoderHandoff(ctx) {
+			codeToolGuidance += ` When your MCP tools are exposed via mcp_call, wrap every run_tool payload like this: mcp_call({"toolName":"mcp__pudding_host__run_tool","arguments":{"tool":"<name>","arguments":{...}}}). For missing schemas use mcp_call({"toolName":"mcp__pudding_host__discover_tools","arguments":{"queries":["builtin_file_patch"]}}). Only run_tool takes tool and arguments fields.`
 		}
 	}
 	current, err := json.Marshal(contextPayload)

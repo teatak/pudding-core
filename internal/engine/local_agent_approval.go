@@ -24,7 +24,7 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 	}
 	if outcome, ok := e.localHostPermission(sid, tid, hostSecret, permission); ok {
 		source := "agy"
-		if flow := activeExecution(ctx); flow != nil && flow.model.Provider == acp.QoderCNProvider {
+		if qoderHandoff(ctx) {
 			source = "qoder-cn"
 		}
 		e.recordAutoApproval(sid, source, ApprovalKindAgentPermission, "owned_mcp_gateway")
@@ -201,8 +201,8 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 		if !isLocalHostGatewayCall(permission.ToolCall) {
 			return acp.Outcome{}, false
 		}
-	} else if flow := activeExecution(host.turn.Context); flow != nil {
-		if flow.model.Provider != acp.QoderCNProvider || !isQoderHostGatewayCall(permission.ToolCall) {
+	} else if activeExecution(host.turn.Context) != nil || currentOrchestration(host.turn.Context) != nil {
+		if !qoderHandoff(host.turn.Context) || !isQoderHostGatewayCall(permission.ToolCall) {
 			return acp.Outcome{}, false
 		}
 	} else if !standardACPHostGateway(permission.ToolCall) {

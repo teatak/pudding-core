@@ -393,7 +393,7 @@ func (a Agent) start(ctx, lifetime context.Context, executable, cwd string, opti
 	if a.Provider == Provider {
 		args = append(args, options.Flags...)
 	} else if a.Provider == QoderCNProvider && len(options.ReadOnlyProjects) > 0 {
-		// The executor receives Pudding's MCP server from session/new.
+		// Both handoff roles receive only Pudding's MCP server when opening a session.
 		args = append(args, "--strict-mcp-config", "--tools", "")
 	}
 	cmd := exec.Command(executable, args...)
