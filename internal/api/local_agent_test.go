@@ -221,7 +221,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 	// Isolate the parent CLI profile before any launcher can read its paths.
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CODEX_SQLITE_HOME", filepath.Join(home, ".codex"))
-	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}, {"qodercli", "acp"}, {"qoderclicn", "acp"}} {
+	for _, cli := range []struct{ name, fixture string }{{"agy", "acp"}, {"codex", "codex"}, {"qodercli", "acp"}, {"qoderclicn", "acp"}, {"fixture-acp", "acp"}} {
 		name := cli.name
 		if runtime.GOOS == "windows" {
 			name += ".exe"
@@ -388,13 +388,37 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		var session store.Session
 		requestFrom(t, "desktop", http.MethodPost, "/sessions", choice, http.StatusCreated, &session)
 		requestFrom(t, "remote", http.MethodPatch, "/sessions/"+session.ID, choice, http.StatusBadRequest, nil)
+		// A delayed run must not turn an unsupported remote request into a local one.
+		schedule := map[string]any{"name": "check", "prompt": "status", "schedule": map[string]string{"kind": "once", "timezone": "UTC"}, "delaySeconds": 60, "requestID": "new", "newSession": choice}
+		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, http.StatusForbidden, nil)
+		delete(schedule, "newSession")
+		schedule["sessionID"] = session.ID
+		requestFrom(t, "remote", "POST", "/scheduled-tasks", schedule, http.StatusForbidden, nil)
+		var task store.ScheduledTask
+		requestFrom(t, "desktop", "POST", "/scheduled-tasks", schedule, http.StatusCreated, &task)
+		requestFrom(t, "remote", "PATCH", "/scheduled-tasks/"+task.ID, map[string]any{"revision": task.Revision, "prompt": "change"}, http.StatusForbidden, nil)
 		requestFrom(t, "desktop", "DELETE", "/desktop/agents/"+saved.ID, nil, 204, nil)
 		requestFrom(t, "desktop", "GET", "/desktop/acp-catalog?provider=local_agent:qoder", nil, 400, nil)
 		if _, err := ms.GetSession(ctx, session.ID); err != nil {
 			t.Fatalf("deleting the configuration deleted history: %v", err)
 		}
 	})
+	testACP := config.AgentProfile{DisplayName: "Custom ACP", Command: "fixture-acp", Args: []string{"acp"}, Enabled: true}
 	t.Run("independent commit drafts use only the selected model and staged changes", func(t *testing.T) {
+		custom, err := ms.SaveAgent("", testACP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ms.SaveAgent("", config.AgentProfile{DisplayName: "Qoder CN", Command: "qoderclicn", Args: []string{"--acp"}, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, id := range []string{custom.ID, acp.QoderCNProvider} {
+				if err := ms.DeleteAgent(id); err != nil {
+					t.Error(err)
+				}
+			}
+		})
 		root := t.TempDir()
 		runProjectGit(t, root, "init", "--quiet")
 		for _, file := range []string{"included.txt", "unrelated.txt"} {
@@ -410,7 +434,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		body := map[string]string{"rootID": tree.Roots[0].ID, "language": "en"}
 		path += "git/commit/draft"
 		requestFrom(t, "desktop", "POST", path, body, 400, nil)
-		for _, test := range []struct{ provider, model, prefix string }{{codexaccount.Provider, "fixture-model", "fixture reply low "}, {acp.Provider, "pro", "pro/low: "}} {
+		for _, test := range []struct{ provider, model, prefix string }{{codexaccount.Provider, "fixture-model", "fixture reply low "}, {acp.Provider, "pro", "pro/low: "}, {custom.ID, "pro", "pro/high: "}, {acp.QoderCNProvider, "pro", "pro/high: "}} {
 			body["provider"], body["model"] = test.provider, test.model
 			requestFrom(t, "remote", "POST", path, body, 403, nil)
 			var result projectGitGenerateCommitMessageResp
@@ -454,6 +478,15 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		type source struct{ name, provider, model, effort string }
 		api, agy, cli := source{"api", "fixture", "api", ""}, source{"agy", acp.Provider, "flash", "low"}, source{"codex", codexaccount.Provider, "fixture-model", "low"}
 		cn := source{"qoder-cn", acp.QoderCNProvider, "flash", ""}
+		other, err := db.SaveAgent("", testACP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Qoder", Command: "qodercli", Args: []string{"--acp"}, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		custom := source{"custom", other.ID, "flash", "low"}
+		intl := source{"qoder", acp.QoderProvider, "flash", ""}
 		catalog, err := host.ACPCatalog(engine.WithRequestSource(ctx, "desktop"), cn.provider, "")
 		if err != nil || len(catalog.Models) == 0 {
 			t.Fatalf("Qoder CN catalog: %+v %v", catalog, err)
@@ -489,7 +522,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			for _, lead := range sources {
 				cases = append(cases, scenario{lead, cn, "apply"}, scenario{cn, lead, "apply"})
 			}
-			cases = append(cases, scenario{cli, cn, "steer"}, scenario{cn, cn, "apply"})
+			cases = append(cases, scenario{cli, cn, "steer"}, scenario{cn, cn, "apply"}, scenario{custom, intl, "apply"}, scenario{intl, custom, "rework"}, scenario{custom, custom, "shared-rework"})
 			for _, action := range []string{"direct", "deny", "cancel", "rework", "revise", "retry"} {
 				cases = append(cases, scenario{cn, cli, action})
 			}
@@ -529,7 +562,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					// With one level unspecified, pin the adapter's default
 					// before switching and restore it on every revision.
 					if action == "rework" {
-						if lead == agy {
+						if lead == agy || lead == custom {
 							sess.ReasoningEffort = "" // ACP starts at high.
 						} else {
 							sess.ExecutionModel.ReasoningEffort = "" // Codex defaults to low.
@@ -738,12 +771,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					if action == "apply" {
 						agyUsage := store.TurnTokenUsage{InputUncachedTokens: 7, InputCachedTokens: 3, OutputContentTokens: 2, OutputReasoningTokens: 5}
 						// Only AGY reports reasoning and cache as subsets of the totals.
-						cnUsage := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 3, OutputContentTokens: 7, OutputReasoningTokens: 5}
+						standardUsage := store.TurnTokenUsage{InputUncachedTokens: 10, InputCachedTokens: 3, OutputContentTokens: 7, OutputReasoningTokens: 5}
 						codexPlan := store.TurnTokenUsage{InputUncachedTokens: 132, InputCachedTokens: 44, CacheCreationTokens: 22, OutputContentTokens: 11, OutputReasoningTokens: 11}
 						codexWork := store.TurnTokenUsage{InputUncachedTokens: 60, InputCachedTokens: 20, CacheCreationTokens: 10, OutputContentTokens: 5, OutputReasoningTokens: 5}
 						want := []store.TurnRoleUsage{
-							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: sess.Model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan, cn: &cnUsage}[lead]},
-							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cn: &cnUsage, cli: &codexWork}[worker]},
+							{Role: store.TurnUsagePlanner, Provider: lead.provider, Model: sess.Model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cli: &codexPlan, cn: &standardUsage, intl: &standardUsage, custom: &standardUsage}[lead]},
+							{Role: store.TurnUsageExecutor, Provider: worker.provider, Model: worker.model, Tokens: map[source]*store.TurnTokenUsage{agy: &agyUsage, cn: &standardUsage, intl: &standardUsage, custom: &standardUsage, cli: &codexWork}[worker]},
 						}
 						if !slices.EqualFunc(usage.LastTurnRoleUsage, want, func(a, b store.TurnRoleUsage) bool {
 							return a.Role == b.Role && a.Provider == b.Provider && a.Model == b.Model &&

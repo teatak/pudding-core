@@ -1,11 +1,15 @@
 package api
 
 import (
+	"context"
 	"errors"
-	"github.com/teatak/cart/v3"
-	"github.com/teatak/pudding-core/internal/store"
 	"net/http"
 	"strconv"
+	"strings"
+
+	"github.com/teatak/cart/v3"
+	"github.com/teatak/pudding-core/internal/engine"
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 func (s *Server) scheduledFail(c *cart.Context, err error) error {
@@ -31,12 +35,38 @@ func (s *Server) listScheduledTasks(c *cart.Context) error {
 	c.JSON(http.StatusOK, map[string]any{"tasks": tasks})
 	return nil
 }
+
+// A timer runs with its own local source. Check the interactive caller before
+// accepting a remote prompt that will run later on this computer.
+func (s *Server) checkRemoteScheduleTarget(ctx context.Context, sessionID string, create *store.ScheduledTaskNewSession) error {
+	var provider string
+	if create != nil {
+		provider = strings.TrimSpace(create.Provider)
+	} else {
+		session, err := s.store.GetSession(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		provider = session.Provider
+	}
+	if isRemoteLocalAgent(ctx, provider) && !engine.SupportsRemoteLocalAgent(provider) {
+		return engine.ErrLocalAgentDesktop
+	}
+	return nil
+}
+
 func (s *Server) createScheduledTask(c *cart.Context) error {
 	var in store.ScheduledTaskCreate
 	if err := decode(c, &in); err != nil {
 		return badRequest(c, "invalid json body")
 	}
-	task, err := s.engine.CreateScheduledTask(c.Request.Context(), in)
+	ctx := c.Request.Context()
+	if !engine.IsDesktopRequest(ctx) {
+		if err := s.checkRemoteScheduleTarget(ctx, in.SessionID, in.NewSession); err != nil {
+			return s.scheduledFail(c, err)
+		}
+	}
+	task, err := s.engine.CreateScheduledTask(ctx, in)
 	if err != nil {
 		return s.scheduledFail(c, err)
 	}
@@ -64,7 +94,17 @@ func (s *Server) updateScheduledTask(c *cart.Context) error {
 	if c.Request.Method == http.MethodDelete {
 		in.Delete = true
 	}
-	task, err := s.engine.UpdateScheduledTask(c.Request.Context(), id, in)
+	ctx := c.Request.Context()
+	if !engine.IsDesktopRequest(ctx) && !in.Delete {
+		task, err := s.store.GetScheduledTask(ctx, id)
+		if err != nil {
+			return s.scheduledFail(c, err)
+		}
+		if err := s.checkRemoteScheduleTarget(ctx, task.SessionID, nil); err != nil {
+			return s.scheduledFail(c, err)
+		}
+	}
+	task, err := s.engine.UpdateScheduledTask(ctx, id, in)
 	if err != nil {
 		return s.scheduledFail(c, err)
 	}

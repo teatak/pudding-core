@@ -320,6 +320,15 @@ func TestStopClosesLocalAgentsTogether(t *testing.T) {
 	}
 }
 
+func saveTestACP(t *testing.T, db *storetest.Store, binary string) string {
+	t.Helper()
+	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Test ACP", Command: binary, Args: []string{"--acp"}, Enabled: true})
+	if err != nil || !strings.HasPrefix(custom.ID, "local_agent:acp_") {
+		t.Fatalf("save custom ACP: %+v %v", custom, err)
+	}
+	return custom.ID
+}
+
 func useQoderFixture(t *testing.T, db *storetest.Store, binary string) {
 	for _, a := range []acp.Agent{acp.Qoder, acp.QoderCN} {
 		if _, err := db.SaveAgent("", config.AgentProfile{DisplayName: a.Name, Command: a.Programs[0], Args: a.Args, Enabled: true}); err != nil {
@@ -512,8 +521,16 @@ func TestLocalAgentQoder(t *testing.T) {
 	}
 	e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
 	project := &store.Session{ProjectID: "project"}
-	for _, id := range []string{acp.QoderProvider, acp.QoderCNProvider} {
-		eligible := id == acp.QoderCNProvider && acp.SupportsReadOnlyProjects()
+	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Custom CLI", Command: binary, Args: []string{"--acp"}, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{acp.QoderProvider, acp.QoderCNProvider, custom.ID} {
+		eligible := acp.SupportsReadOnlyProjects()
+		list, err := e.ACPCatalog(ctx, id, "")
+		if err != nil || len(list.Models) == 0 || list.Models[0].CanPlan != eligible || list.Models[0].CanExecute != eligible {
+			t.Fatalf("ACP handoff capabilities for %s: %+v %v", id, list, err)
+		}
 		for _, executing := range []bool{false, true} {
 			_, err := e.hostedAdapter(ctx, project, id, "pro", executing)
 			if eligible && err != nil || !eligible && !errors.Is(err, ErrProviderConfig) {
@@ -564,10 +581,6 @@ func TestLocalAgentQoder(t *testing.T) {
 			t.Fatalf("unexpected executable for %s: %s", providerID, state.Executable)
 		}
 		return state.AgentSessionID
-	}
-	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Custom CLI", Command: binary, Args: []string{"--acp"}, Enabled: true})
-	if err != nil {
-		t.Fatal(err)
 	}
 	customSession := send(custom.ID, "flash", "custom")
 	custom.DisplayName = "Renamed"
@@ -1200,7 +1213,9 @@ func TestNativeAgentCommandReview(t *testing.T) {
 		{"qoder asks user", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "", nil},
 		{"qoder with agy reviewer", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "allow", agyReview},
 		{"qoder with codex asking user", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "ask", &store.ApprovalModel{Enabled: true, Provider: codexaccount.Provider, Model: "fixture-model"}},
-		{"qoder with no separate reviewer", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "", &store.ApprovalModel{Enabled: true}},
+		{"qoder follows conversation", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "allow", &store.ApprovalModel{Enabled: true}},
+		{"codex with custom ACP reviewer", codexaccount.Provider, "fixture-model", "codex:fixture-item", "accept", "allow", &store.ApprovalModel{Enabled: true, Provider: saveTestACP(t, db, e.localAgentPaths[0]), Model: "flash"}},
+		{"qoder reviewer missing model", acp.QoderProvider, "flash", "acp:fixture-call", "allow-this", "failed", &store.ApprovalModel{Enabled: true, Provider: acp.QoderProvider, Model: "removed"}},
 		{"agy without review", acp.Provider, "flash", "acp:fixture-call", "allow-this", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1273,7 +1288,7 @@ func TestNativeAgentCommandReview(t *testing.T) {
 				if saved.Review != nil {
 					t.Fatal("disabled reviewer ran")
 				}
-			} else if saved.Review == nil || saved.Review.Decision != tc.decision || (manual && saved.Review.Reason != "Host access needs confirmation.") {
+			} else if saved.Review == nil || saved.Review.Decision != tc.decision || (tc.decision == "ask" && saved.Review.Reason != "Host access needs confirmation.") {
 				t.Fatalf("incorrect review: %+v", saved.Review)
 			}
 		})
@@ -1309,7 +1324,9 @@ func TestStandardACPApprovalModes(t *testing.T) {
 		{store.ApprovalAuto, "edit", "allow-this", reviewer, ""},
 		{store.ApprovalAuto, "command", "allow-this", reviewer, ""},
 		{store.ApprovalAuto, "custom-command", "allow-this", reviewer, ""},
-		{store.ApprovalAuto, "edit", "deny-this", &store.ApprovalModel{Enabled: true}, "no_reviewer"},
+		{store.ApprovalAuto, "edit", "allow-this", &store.ApprovalModel{Enabled: true}, ""},
+		{store.ApprovalAuto, "custom-command", "allow-this", &store.ApprovalModel{Enabled: true}, ""},
+		{store.ApprovalAuto, "edit", "deny-this", nil, "no_reviewer"},
 		{store.ApprovalAuto, "command", "deny-this", nil, "no_reviewer"},
 		{store.ApprovalAuto, "command", "deny-this", &store.ApprovalModel{Enabled: false, Provider: reviewer.Provider, Model: reviewer.Model}, "review_disabled"},
 		{store.ApprovalAuto, "command", "deny-this", &store.ApprovalModel{Enabled: true, Provider: "missing", Model: "missing"}, "review_unavailable"},

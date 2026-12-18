@@ -59,12 +59,12 @@ func standardACPHostGateway(u acp.Update) bool {
 		return false
 	}
 	switch u.Name {
-	case qoderHostPrefix + agenthost.RunTool, qoderHostPrefix + agenthost.DiscoverTools:
+	case acpHostPrefix + agenthost.RunTool, acpHostPrefix + agenthost.DiscoverTools:
 		return true
 	case "mcp_call":
 		u.Name = ""
 	}
-	return isQoderHostGatewayCall(u) || isLocalHostGatewayCall(u)
+	return isWrappedHostGatewayCall(u) || isLocalHostGatewayCall(u)
 }
 
 func (e *Engine) reviewStandardACP(ctx context.Context, call tool.Call, u acp.Update) (bool, *event.ToolReview, string) {
@@ -96,7 +96,7 @@ func (e *Engine) reviewStandardACP(ctx context.Context, call tool.Call, u acp.Up
 	if selected != nil && !selected.Enabled {
 		return false, nil, "review_disabled"
 	}
-	if selected == nil || selected.Provider == "" || selected.Model == "" {
+	if selected == nil {
 		return false, nil, "no_reviewer"
 	}
 	// A native tool's title may match a builtin. Always send the prepared

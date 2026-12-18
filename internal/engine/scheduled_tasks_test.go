@@ -259,6 +259,30 @@ func TestScheduledTaskMissedAndAcceptedBeforeRestart(t *testing.T) {
 	}
 }
 
+func TestScheduledTaskUsesConfiguredACP(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	eng.attachmentHome = t.TempDir()
+	id := saveTestACP(t, st, buildLocalAgentFixture(t))
+	task, err := eng.CreateScheduledTask(ctx, store.ScheduledTaskCreate{RequestID: "custom", NewSession: &store.ScheduledTaskNewSession{Provider: id, Model: "pro"}, Name: "Check", Prompt: "scheduled check", Schedule: store.TaskSchedule{Kind: "daily", Timezone: "UTC", Time: "09:00"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.scheduledTick(ctx, *task.NextAt, false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	tasks, err := eng.ScheduledTasks(ctx, task.SessionID, false)
+	if err != nil || len(tasks) != 1 || tasks[0].LatestRun == nil || tasks[0].LatestRun.Status != "completed" {
+		t.Fatalf("scheduled ACP run: %+v %v", tasks, err)
+	}
+	run := tasks[0].LatestRun
+	turn, _, err := st.LookupSubmission(ctx, run.SessionID, run.ClientMessageID)
+	if err != nil || turn == nil || turn.Provider != id || turn.Model != "pro" {
+		t.Fatalf("scheduled ACP model: %+v %v", turn, err)
+	}
+}
+
 func TestScheduledTaskUsesCurrentPuddyModel(t *testing.T) {
 	ctx := context.Background()
 	eng, st, _ := newCollaborationEngine(t, mock.New())

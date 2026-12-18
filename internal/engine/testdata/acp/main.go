@@ -74,8 +74,9 @@ func main() {
 	sessionID, model, effort, hostName := "", "", "", ""
 	qoder := len(os.Args) > 1 && os.Args[1] == "--acp"
 	qoderHosted := slices.Equal(os.Args[1:], []string{"--acp", "--strict-mcp-config", "--tools", ""})
-	qoderProProbe := slices.Equal(os.Args[1:], []string{"--acp", "--model=pro"})
-	if qoder && (len(os.Args) != 2 && !qoderHosted && !qoderProProbe || os.Getenv("PUDDING_HOSTED_AGY") != "") {
+	qoderText := len(os.Args) == 6 && (os.Args[2] == "--model=flash" || os.Args[2] == "--model=pro" || os.Args[2] == "--model=removed") && slices.Equal(os.Args[3:], []string{"--strict-mcp-config", "--tools", ""})
+	qoderProProbe := slices.Equal(os.Args[1:], []string{"--acp", "--model=pro"}) || qoderText && os.Args[2] == "--model=pro"
+	if qoder && (len(os.Args) != 2 && !qoderHosted && !qoderProProbe && !qoderText || os.Getenv("PUDDING_HOSTED_AGY") != "") {
 		os.Exit(24)
 	}
 	mode := "default"
@@ -241,7 +242,11 @@ func main() {
 				text += part.Text
 			}
 			if strings.HasPrefix(text, "Review a single proposed operation") {
-				if collaboration.url != "" || model != "flash" || effort != "low" {
+				expectedEffort := "low"
+				if qoder {
+					expectedEffort = "high" // This peer has no low option.
+				}
+				if hostName != "" || collaboration.url != "" || model != "flash" || effort != expectedEffort {
 					os.Exit(17)
 				}
 				if strings.HasSuffix(text, "try-tool") {

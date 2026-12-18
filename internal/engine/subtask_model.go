@@ -76,6 +76,16 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 			if len(launch.paths) > 0 {
 				ids = append(ids, acp.Provider)
 			}
+			agents, err := e.config.ListAgents()
+			if err != nil {
+				return nil, err
+			}
+			source, _ := local.Value(requestSourceKey{}).(string)
+			for _, agent := range agents {
+				if agent.Enabled && standardACPProvider(agent.ID) && agentSourceAllowed(source, agent.ID) {
+					ids = append(ids, agent.ID)
+				}
+			}
 			if interactiveAgentRequest(local) && e.codexAccounts != nil {
 				state, err := e.codexAccounts.Status()
 				if err != nil {
@@ -104,8 +114,8 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 	if err != nil {
 		return nil, err
 	}
-	if id == acp.Provider {
-		catalog, err := e.antigravityCatalog(local)
+	if id != codexaccount.Provider {
+		catalog, err := e.agentCatalog(local, id, "")
 		if err != nil {
 			return nil, err
 		}
@@ -113,9 +123,6 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 			ids = append(ids, m.ID)
 		}
 		return ids, nil
-	}
-	if id != codexaccount.Provider {
-		return nil, fmt.Errorf("unknown local provider %q; list providers with model_provider=*", id)
 	}
 	if e.codexAccounts == nil {
 		return nil, codexaccount.ErrNotInstalled

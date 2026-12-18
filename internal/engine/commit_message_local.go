@@ -65,9 +65,29 @@ func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt str
 		return e.agyIsolatedText(ctx, cwd, model, prompt, review)
 	case codexaccount.Provider:
 		return e.codexIsolatedText(ctx, cwd, filepath.Join(root, "codex"), model, prompt, review)
-	default:
+	}
+	if !standardACPProvider(providerID) {
 		return "", ErrNoModel
 	}
+	adapter, err := e.agentAdapter(providerID)
+	if errors.Is(err, ErrLocalAgent) {
+		return "", ErrNoModel
+	}
+	if err != nil {
+		return "", err
+	}
+	agent := adapter.acpAgent
+	paths := e.acpPaths(agent)
+	if len(paths) == 0 {
+		return "", ErrNoModel
+	}
+	var message string
+	err = e.withTemporaryACPSession(ctx, *agent, paths, cwd, model, acp.ClientOptions{TextOnly: true}, func(c *acp.Client, session acp.SessionResult) error {
+		var err error
+		message, err = promptIsolatedACP(ctx, c, session.SessionID, prompt, review)
+		return err
+	})
+	return message, err
 }
 
 func hasAgyChoice(options []acp.ConfigOption, id, value string) bool {
@@ -102,50 +122,60 @@ func (e *Engine) agyIsolatedText(ctx context.Context, cwd, model, prompt string,
 				return err
 			}
 		}
-		var text strings.Builder
-		promptCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		handlers := acp.Handlers{Update: func(u acp.Update) {
-			if review != nil && (u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update") {
-				cancel()
-				return
-			}
-			if u.SessionUpdate == "agent_message_chunk" {
-				var part acp.Content
-				if json.Unmarshal(u.Content, &part) == nil && part.Type == "text" {
-					text.WriteString(part.Text)
-				}
-			}
-		}}
-		if review != nil {
-			handlers.Permission = func(context.Context, acp.Permission) acp.Outcome {
-				cancel()
-				return acp.Outcome{Outcome: "cancelled"}
-			}
-			if err := review.begin(promptCtx); err != nil {
-				return err
-			}
-		}
-		result, err := c.Prompt(promptCtx, session.SessionID, []acp.Content{{Type: "text", Text: prompt}}, handlers)
-		if u := result.Usage; u != nil && review != nil {
-			*review.usage = provider.UsageInfo{InputUncachedTokens: u.Input, InputCachedTokens: u.CachedRead, CacheCreationTokens: u.CachedWrite, OutputContentTokens: u.Output, OutputReasoningTokens: u.Thought}
-		}
+		message, err = promptIsolatedACP(ctx, c, session.SessionID, prompt, review)
 		if err != nil {
 			return err
 		}
-		if err := promptCtx.Err(); err != nil {
-			return err
-		}
-		if result.StopReason != "end_turn" {
-			return fmt.Errorf("Antigravity stopped: %s", result.StopReason)
-		}
-		message = text.String()
 		if isAntigravityWarningText(message) {
 			return errors.New(strings.TrimSpace(message))
 		}
 		return nil
 	})
 	return message, err
+}
+
+func promptIsolatedACP(ctx context.Context, c *acp.Client, sessionID, prompt string, review *localReviewRequest) (string, error) {
+	noTools := review != nil || c.Agent.Provider != acp.Provider
+	var text strings.Builder
+	promptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	handlers := acp.Handlers{Update: func(u acp.Update) {
+		if noTools && (u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update") {
+			cancel()
+			return
+		}
+		if u.SessionUpdate == "agent_message_chunk" {
+			var part acp.Content
+			if json.Unmarshal(u.Content, &part) == nil && part.Type == "text" {
+				text.WriteString(part.Text)
+			}
+		}
+	}}
+	if noTools {
+		handlers.Permission = func(context.Context, acp.Permission) acp.Outcome {
+			cancel()
+			return acp.Outcome{Outcome: "cancelled"}
+		}
+	}
+	if review != nil {
+		if err := review.begin(promptCtx); err != nil {
+			return "", err
+		}
+	}
+	result, err := c.Prompt(promptCtx, sessionID, []acp.Content{{Type: "text", Text: prompt}}, handlers)
+	if u := result.Usage; u != nil && review != nil {
+		*review.usage = provider.UsageInfo{InputUncachedTokens: u.Input, InputCachedTokens: u.CachedRead, CacheCreationTokens: u.CachedWrite, OutputContentTokens: u.Output, OutputReasoningTokens: u.Thought}
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := promptCtx.Err(); err != nil {
+		return "", err
+	}
+	if result.StopReason != "end_turn" {
+		return "", fmt.Errorf("%s stopped: %s", c.Agent.Name, result.StopReason)
+	}
+	return text.String(), nil
 }
 
 var (

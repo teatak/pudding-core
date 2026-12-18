@@ -148,6 +148,11 @@ func (s SessionResult) selector(category string) ConfigOption {
 	return ConfigOption{}
 }
 
+// CurrentReasoningEffort reads the selected model's session-wide setting.
+func (s SessionResult) CurrentReasoningEffort() string {
+	return s.selector("thought_level").CurrentValue
+}
+
 const DefaultModel = "default"
 
 // Standard ACP peers can expose a model selector, the older models list,

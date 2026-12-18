@@ -40,6 +40,14 @@ func TestCleanCommitMessage(t *testing.T) {
 			want:  "feat(ui): update styles",
 		},
 		{
+			input: `chore(greeting): update greeting text to "Hello Pudding"`,
+			want:  `chore(greeting): update greeting text to "Hello Pudding"`,
+		},
+		{
+			input: "“fix(ui): 保留 `draft`”",
+			want:  "fix(ui): 保留 `draft`",
+		},
+		{
 			input: "```\nfix(auth): fix token expiration\n```",
 			want:  "fix(auth): fix token expiration",
 		},
@@ -196,6 +204,10 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 	}
 	if pending, err := db.ListAgyCleanup(ctx, time.Now()); err != nil || len(pending) != 2 {
 		t.Fatalf("temporary reviews left behind: %v %v", pending, err)
+	}
+	model.providerName = saveTestACP(t, db, eng.localAgentPaths[0])
+	if _, _, err := eng.localReview(ctx, model, toolReviewInstruction+"\ntry-tool", &usage); err == nil {
+		t.Fatal("accepted a tool call during a standard ACP review")
 	}
 	model = &resolvedModel{providerName: codexaccount.Provider, model: "fixture-model", config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "desktop", AccountID: "original"}}}
 	text, elapsed, err = eng.localReview(ctx, model, toolReviewInstruction, &usage)

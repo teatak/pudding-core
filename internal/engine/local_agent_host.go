@@ -113,7 +113,7 @@ Use run_tool({"tool":"builtin_submit_review","arguments":{...}}) with the fields
 To hand off call run_tool({"tool":"builtin_handoff_execution","arguments":{"plan":"...Markdown..."}}) directly, never native exit_plan_mode. Once accepted, end this prompt immediately. Pudding returns the receipt here.`
 			}
 		}
-		if qoderHandoff(ctx) {
+		if standardACPHandoff(ctx) {
 			codeToolGuidance += ` When your MCP tools are exposed via mcp_call, wrap every run_tool payload like this: mcp_call({"toolName":"mcp__pudding_host__run_tool","arguments":{"tool":"<name>","arguments":{...}}}). For missing schemas use mcp_call({"toolName":"mcp__pudding_host__discover_tools","arguments":{"queries":["builtin_file_patch"]}}). Only run_tool takes tool and arguments fields.`
 		}
 	}

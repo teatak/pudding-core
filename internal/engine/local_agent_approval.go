@@ -25,13 +25,13 @@ func (e *Engine) requestLocalPermission(ctx context.Context, sid, tid, hostSecre
 	}
 	if outcome, ok := e.localHostPermission(sid, tid, hostSecret, permission); ok {
 		source := "agy"
-		if qoderHandoff(ctx) {
-			source = "qoder-cn"
+		if standardACPHandoff(ctx) {
+			source = "acp"
 		}
 		e.recordAutoApproval(sid, source, ApprovalKindAgentPermission, "owned_mcp_gateway")
 		return outcome
 	}
-	if currentOrchestration(ctx) != nil {
+	if currentOrchestration(ctx) != nil || activeExecution(ctx) != nil {
 		// Orchestration only permits the verified Pudding gateway.
 		return acp.Outcome{Outcome: "cancelled"}
 	}
@@ -215,10 +215,6 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 		if !isLocalHostGatewayCall(permission.ToolCall) {
 			return acp.Outcome{}, false
 		}
-	} else if activeExecution(host.turn.Context) != nil || currentOrchestration(host.turn.Context) != nil {
-		if !qoderHandoff(host.turn.Context) || !isQoderHostGatewayCall(permission.ToolCall) {
-			return acp.Outcome{}, false
-		}
 	} else if !standardACPHostGateway(permission.ToolCall) {
 		return acp.Outcome{}, false
 	}
@@ -228,17 +224,17 @@ func (e *Engine) localHostPermission(sid, tid, secret string, permission acp.Per
 	return acp.Outcome{}, false
 }
 
-const qoderHostPrefix = "mcp__" + agenthost.Name + "__"
+const acpHostPrefix = "mcp__" + agenthost.Name + "__"
 
-// Qoder supplies the fully qualified MCP name in rawInput.
-func isQoderHostGatewayCall(call acp.Update) bool {
+// Some ACP peers supply the fully qualified MCP name in rawInput.
+func isWrappedHostGatewayCall(call acp.Update) bool {
 	var fields map[string]json.RawMessage
 	var name string
 	if call.Name != "" || call.Kind != "other" || json.Unmarshal(call.RawInput, &fields) != nil ||
 		len(fields) != 2 || fields["arguments"] == nil || json.Unmarshal(fields["toolName"], &name) != nil {
 		return false
 	}
-	return name == qoderHostPrefix+agenthost.RunTool || name == qoderHostPrefix+agenthost.DiscoverTools
+	return name == acpHostPrefix+agenthost.RunTool || name == acpHostPrefix+agenthost.DiscoverTools
 }
 
 func isLocalHostGatewayCall(call acp.Update) bool {

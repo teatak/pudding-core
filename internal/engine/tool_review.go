@@ -43,7 +43,7 @@ func (e *Engine) resolveToolReviewer(ctx context.Context, providerID, modelID st
 	model := &resolvedModel{providerName: providerID, model: modelID}
 	if acp.IsProvider(providerID) {
 		adapter, err := e.agentAdapter(providerID)
-		if err != nil || adapter.desktopOnly {
+		if err != nil {
 			return nil
 		}
 		if adapter.account != nil {
@@ -128,7 +128,7 @@ func (e *Engine) reviewToolCall(ctx context.Context, call tool.Call, risk tool.T
 			}
 		}
 	}
-	if model == nil || model.model == "" || model.providerName == "" || standardACPProvider(model.providerName) {
+	if model == nil || model.model == "" || model.providerName == "" {
 		return nil
 	}
 	messages, err := e.executionUserMessages(ctx, call.SessionID, call.TurnID)

@@ -261,13 +261,23 @@ func TestOrdinarySessionTaskWakeRespectsCollection(t *testing.T) {
 	}{
 		{"no-return", false, "desktop"},
 		{"return", true, "desktop"},
+		{"acp-return", true, "desktop"},
 		{"remote-return", true, remoteConversationSource},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			collect := tc.collect
 			ctx := context.Background()
 			eng, db, client := newSessionCollaborationTest(t)
-			if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "source", TurnID: "source-turn", ClientMessageID: "source-input", UserMessageID: "source-message", UserText: "Arrange work", ModelConfig: mustJSON(provider.ModelConfig{ConversationSource: tc.source})}); err != nil {
+			input := store.BeginTurnInput{SessionID: "source", TurnID: "source-turn", ClientMessageID: "source-input", UserMessageID: "source-message", UserText: "Arrange work", ModelConfig: mustJSON(provider.ModelConfig{ConversationSource: tc.source})}
+			if tc.name == "acp-return" {
+				eng.attachmentHome = t.TempDir()
+				input.Provider, input.Model = saveTestACP(t, db, buildLocalAgentFixture(t)), "flash"
+				input.ModelConfig = mustJSON(provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: tc.source}})
+				if _, err := db.UpdateSession(ctx, "source", store.SessionUpdate{Provider: &input.Provider, Model: &input.Model}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.BeginTurn(ctx, input); err != nil {
 				t.Fatal(err)
 			}
 			target, err := db.GetSession(ctx, "target")
@@ -288,7 +298,12 @@ func TestOrdinarySessionTaskWakeRespectsCollection(t *testing.T) {
 			eng.AssignedWorkChanged()
 			eng.Wait()
 			requests := client.snapshot()
-			if len(requests) != map[bool]int{false: 0, true: 1}[collect] {
+			if tc.name == "acp-return" {
+				page, err := db.ListTurnsPage(ctx, "source", "", 3)
+				if err != nil || len(page.Turns) != 2 || page.Turns[1].Provider != input.Provider || page.Turns[1].Status != store.TurnCompleted {
+					t.Fatalf("ACP result wake: %+v %v", page, err)
+				}
+			} else if len(requests) != map[bool]int{false: 0, true: 1}[collect] {
 				t.Fatal("unexpected source wake", collect, len(requests))
 			}
 			if tc.source == remoteConversationSource {

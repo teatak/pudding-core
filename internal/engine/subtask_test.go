@@ -234,6 +234,35 @@ func TestAntigravityWakesOnceForEachChildResult(t *testing.T) {
 	}
 }
 
+func TestStandardACPSubsessionDispatch(t *testing.T) {
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	eng.attachmentHome = t.TempDir()
+	custom := saveTestACP(t, st, buildLocalAgentFixture(t))
+	parent := &resolvedModel{providerName: "mock", model: "model", config: provider.ModelConfig{ConversationSource: "desktop"}}
+	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate"}); err != nil {
+		t.Fatal(err)
+	}
+	providers, err := eng.childModelChoices(ctx, "root", "*")
+	if err != nil || !slices.Contains(providers, custom) {
+		t.Fatalf("custom ACP missing: %v %v", providers, err)
+	}
+	args := childDispatch{Title: "Review", Prompt: "review", Provider: custom, Model: "pro"}
+	child, err := eng.dispatchChild(ctx, "root", "parent", "custom", args, store.ModeWork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	page, err := st.ListTurnsPage(ctx, child.ID, "", 1)
+	if err != nil || len(page.Turns) != 1 || page.Turns[0].Status != store.TurnCompleted || page.Turns[0].Provider != custom || page.Turns[0].Model != "pro" {
+		t.Fatalf("explicit custom ACP child turn: %+v %v", page, err)
+	}
+	parent.config.ConversationSource = remoteConversationSource
+	if err := eng.validateChildSelection(ctx, "root", args); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("remote child selection: %v", err)
+	}
+}
+
 func TestAntigravitySubsessionDispatchAndManualSelection(t *testing.T) {
 	eng, st, _ := newCollaborationEngine(t, mock.New(mock.WithScript([]string{"finished"})))
 	eng.attachmentHome = t.TempDir()

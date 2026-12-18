@@ -62,18 +62,12 @@ var agentAdapters = map[string]agentAdapter{
 	},
 }
 
-// Standard ACP does not guarantee a protected workspace or support for
-// Pudding tool receipts. Only opt in CLIs verified with both requirements.
-func supportsACPHandoff(id string) bool {
-	return id == acp.QoderCNProvider && acp.SupportsReadOnlyProjects()
-}
-
-func qoderHandoff(ctx context.Context) bool {
+func standardACPHandoff(ctx context.Context) bool {
 	if flow := activeExecution(ctx); flow != nil {
-		return flow.model.Provider == acp.QoderCNProvider
+		return standardACPProvider(flow.model.Provider)
 	}
 	lead := parentTurnModel(ctx)
-	return currentOrchestration(ctx) != nil && lead != nil && lead.providerName == acp.QoderCNProvider
+	return currentOrchestration(ctx) != nil && lead != nil && standardACPProvider(lead.providerName)
 }
 
 func standardACPAdapter(agent *acp.Agent) agentAdapter {
@@ -81,7 +75,7 @@ func standardACPAdapter(agent *acp.Agent) agentAdapter {
 		acpAgent: agent, brand: agent.Name, protocol: "acp", desktopOnly: true,
 		conversation: func(e *Engine, id string) hostedRuntime { return e.localRuntime(id, agent.Provider) },
 	}
-	if supportsACPHandoff(agent.Provider) {
+	if acp.SupportsReadOnlyProjects() {
 		adapter.executor = func() hostedRuntime { return &localAgentRuntime{} }
 	}
 	return adapter
@@ -120,7 +114,7 @@ func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, mode
 	if !interactiveAgentRequest(ctx) || adapter.desktopOnly && !IsDesktopRequest(ctx) {
 		return agentAdapter{}, ErrLocalAgentDesktop
 	}
-	if executing && adapter.executor == nil || !executing && adapter.desktopOnly && !supportsACPHandoff(name) {
+	if (executing || adapter.desktopOnly) && adapter.executor == nil {
 		return agentAdapter{}, fmt.Errorf("%w: %s does not support the selected handoff role", ErrProviderConfig, adapter.brand)
 	}
 	if adapter.checkRole != nil {

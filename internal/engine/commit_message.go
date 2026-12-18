@@ -176,7 +176,13 @@ func cleanCommitMessage(raw string) string {
 			s = strings.TrimSpace(strings.Join(lines, "\n"))
 		}
 	}
-	// Trim outer quotation marks
-	s = strings.Trim(s, "\"'`“”‘’")
-	return strings.TrimSpace(s)
+	// Remove a wrapper around the whole draft, preserving quotes in the subject.
+	for _, pair := range [][2]string{{"\"", "\""}, {"'", "'"}, {"`", "`"}, {"“", "”"}, {"‘", "’"}} {
+		if rest, ok := strings.CutPrefix(s, pair[0]); ok {
+			if inner, ok := strings.CutSuffix(rest, pair[1]); ok {
+				return strings.TrimSpace(inner)
+			}
+		}
+	}
+	return s
 }

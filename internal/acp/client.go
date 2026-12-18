@@ -295,6 +295,7 @@ type promptHandlers struct {
 type ClientOptions struct {
 	Flags            []string
 	FormElicitation  bool
+	TextOnly         bool
 	ReadOnlyProjects []string
 }
 
@@ -392,8 +393,8 @@ func (a Agent) start(ctx, lifetime context.Context, executable, cwd string, opti
 	args := append([]string(nil), a.Args...)
 	if a.Provider == Provider {
 		args = append(args, options.Flags...)
-	} else if a.Provider == QoderCNProvider && len(options.ReadOnlyProjects) > 0 {
-		// Both handoff roles receive only Pudding's MCP server when opening a session.
+	} else if (a.Provider == QoderProvider || a.Provider == QoderCNProvider) && (options.TextOnly || len(options.ReadOnlyProjects) > 0) {
+		// Disable native tools and load only servers supplied by this ACP session.
 		args = append(args, "--strict-mcp-config", "--tools", "")
 	}
 	cmd := exec.Command(executable, args...)

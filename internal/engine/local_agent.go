@@ -69,7 +69,7 @@ func standardACPProvider(id string) bool {
 
 func agentSourceAllowed(source, providerName string) bool {
 	if standardACPProvider(providerName) {
-		return source == "desktop"
+		return source == "desktop" || isTaskAgentSource(source)
 	}
 	return isInteractiveAgentSource(source) || providerName == acp.Provider && isTaskAgentSource(source)
 }
@@ -156,6 +156,11 @@ func (e *Engine) ACPCatalog(ctx context.Context, providerID, modelID string) (ac
 	if !IsDesktopRequest(ctx) {
 		return acp.Catalog{}, ErrLocalAgentDesktop
 	}
+	return e.agentCatalog(ctx, providerID, modelID)
+}
+
+// The caller checks the desktop request or the accepted parent turn's source.
+func (e *Engine) agentCatalog(ctx context.Context, providerID, modelID string) (acp.Catalog, error) {
 	adapter, err := e.agentAdapter(providerID)
 	if err != nil {
 		return acp.Catalog{}, err
@@ -206,38 +211,61 @@ func (e *Engine) probeAgent(ctx context.Context, agent acp.Agent, modelID string
 	defer os.RemoveAll(cwd)
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	var catalog acp.Catalog
+	err = e.withTemporaryACPSession(ctx, agent, paths, cwd, modelID, acp.ClientOptions{}, func(c *acp.Client, session acp.SessionResult) error {
+		var err error
+		catalog, err = session.Catalog(c.Init.Capabilities, agent.Provider)
+		return err
+	})
+	if err != nil {
+		return acp.Catalog{}, err
+	}
+	if e.localHostEndpoint != "" && acp.SupportsReadOnlyProjects() {
+		for i := range catalog.Models {
+			catalog.Models[i].CanPlan = true
+			catalog.Models[i].CanExecute = true
+		}
+	}
+	return catalog, nil
+}
+
+// Disposable sessions never resume a conversation or receive the Pudding host.
+func (e *Engine) withTemporaryACPSession(ctx context.Context, agent acp.Agent, paths []string, cwd, modelID string, options acp.ClientOptions, use func(*acp.Client, acp.SessionResult) error) (err error) {
 	// Qoder persists set_config_option(model) even for a disposable session.
 	// Its startup flag selects the model for this process only.
 	qoder := agent.Provider == acp.QoderProvider || agent.Provider == acp.QoderCNProvider
 	if qoder && modelID != "" {
 		agent.Args = append(slices.Clone(agent.Args), "--model="+modelID)
 	}
-	c, err := agent.Open(ctx, e.auxCtx, paths, cwd, acp.ClientOptions{})
+	c, err := agent.Open(ctx, e.auxCtx, paths, cwd, options)
 	if err != nil {
-		return acp.Catalog{}, err
+		return err
 	}
 	defer c.Close()
 	session, err := c.Session(ctx, cwd, "")
 	if err != nil {
-		return acp.Catalog{}, err
+		return err
 	}
-	if !qoder && modelID != "" {
-		err = c.ConfigureSelection(ctx, &session, modelID, "")
-	}
-	if err = errors.Join(err, closeTemporaryACPSession(c, session.SessionID)); err != nil {
-		return acp.Catalog{}, err
-	}
-	catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)
-	if err == nil && e.localHostEndpoint != "" && supportsACPHandoff(agent.Provider) {
-		for i := range catalog.Models {
-			catalog.Models[i].CanPlan = true
-			catalog.Models[i].CanExecute = true
+	defer func() { err = errors.Join(err, closeTemporaryACPSession(c, session.SessionID)) }()
+	if options.TextOnly {
+		catalog, err := session.Catalog(c.Init.Capabilities, agent.Provider)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(catalog.Models, func(m acp.CatalogModel) bool { return m.ID == modelID }) ||
+			qoder && catalog.CurrentModelID != modelID {
+			return ErrNoModel
 		}
 	}
-	return catalog, err
+	if !qoder && modelID != "" {
+		if err := c.ConfigureSelection(ctx, &session, modelID, ""); err != nil {
+			return err
+		}
+	}
+	return use(c, session)
 }
 
-// Only for disposable probe and executor sessions created by Pudding.
+// Only for disposable sessions created by Pudding.
 func closeTemporaryACPSession(c *acp.Client, id string) error {
 	cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
 	defer done()
@@ -580,9 +608,6 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	hosted := flow != nil
 	executor := activeExecution(ctx) != nil
 	agy := agent.Provider == acp.Provider
-	if hosted && !agy && !supportsACPHandoff(agent.Provider) {
-		return errors.New("ACP agent does not support handoff")
-	}
 	fullAccess := agy && sess.ApprovalMode == store.ApprovalFull && !hosted
 	var readOnlyProjects []string
 	if hosted {
@@ -715,7 +740,7 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	if agy {
 		err = configureAgy(ctx, r, resolved, flow, sess.ApprovalMode)
 	} else {
-		err = r.client.ConfigureSelection(ctx, &r.selection, resolved.model, cfg.ReasoningEffort)
+		err = configureStandardACP(ctx, r, resolved, flow)
 	}
 	// Leave the temporary standard ACP session open for closeExecutor to delete.
 	if err != nil && (!executor || agy) {
@@ -724,6 +749,28 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 		r.client = nil
 	}
 	return err
+}
+
+func configureStandardACP(ctx context.Context, r *localAgentRuntime, resolved *resolvedModel, flow *orchestration) error {
+	cfg := resolved.config.LocalAgent
+	model := resolved.model
+	if flow != nil && flow.shared && (cfg.ReasoningEffort == "" || flow.model.Config.LocalAgent.ReasoningEffort == "") {
+		// Snapshot the implicit level before either role changes the shared session.
+		if err := r.client.ConfigureSelection(ctx, &r.selection, model, ""); err != nil {
+			return err
+		}
+		model = ""
+		current := r.selection.CurrentReasoningEffort()
+		if current == "" {
+			return errors.New("ACP agent did not report a thinking level for the shared conversation")
+		}
+		if cfg.ReasoningEffort == "" {
+			cfg.ReasoningEffort = current
+		} else {
+			flow.model.Config.LocalAgent.ReasoningEffort = current
+		}
+	}
+	return r.client.ConfigureSelection(ctx, &r.selection, model, cfg.ReasoningEffort)
 }
 
 func configureAgy(ctx context.Context, r *localAgentRuntime, resolved *resolvedModel, flow *orchestration, approvalMode store.ApprovalMode) error {
@@ -1330,10 +1377,10 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 					outputErr = completeACPTool(call, toolResult)
 					if outputErr != nil {
 						stop()
-					} else if agent.Provider == acp.QoderCNProvider && flow != nil && promptCtx.Err() == nil &&
-						((parts.execution == nil && flow.plan != "" && isQoderHostTool(call.Args, handoffExecutionTool)) ||
-							(parts.execution != nil && parts.execution.Status != "" && isQoderHostTool(call.Args, submitReviewTool))) {
-						// Stop only after Qoder consumes the accepted plan or review.
+					} else if agent.Provider != acp.Provider && flow != nil && promptCtx.Err() == nil &&
+						((parts.execution == nil && flow.plan != "" && isACPHostTool(call, handoffExecutionTool)) ||
+							(parts.execution != nil && parts.execution.Status != "" && isACPHostTool(call, submitReviewTool))) {
+						// Stop only after the agent consumes the accepted plan or review.
 						// The same session must remain available for the next phase.
 						handoffReturned = true
 						stop()
@@ -1455,7 +1502,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 		return failed(fmt.Errorf("%s stopped: %s", agent.Name, result.StopReason))
 	}
 	if flow != nil && flow.plan != "" && (!r.client.Alive() || r.state.PendingQuestionID != "") {
-		return failed(errors.New("Antigravity did not finish planning cleanly"))
+		return failed(fmt.Errorf("%s did not finish planning cleanly", agent.Name))
 	}
 	session, readErr := e.store.GetSession(context.Background(), id)
 	if readErr != nil {
@@ -1464,14 +1511,22 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	return store.TurnCompleted, "", e.LocalHostMode(hostTurn, session.ActiveMode)
 }
 
-func isQoderHostTool(raw json.RawMessage, name string) bool {
+func isACPHostTool(call tool.Call, name string) bool {
 	var in struct {
-		ToolName  string `json:"toolName"`
-		Arguments struct {
-			Tool string `json:"tool"`
-		} `json:"arguments"`
+		Tool       string
+		ServerName string
+		ToolName   string
+		Arguments  struct{ Tool string }
 	}
-	return json.Unmarshal(raw, &in) == nil && in.ToolName == qoderHostPrefix+agenthost.RunTool && in.Arguments.Tool == name
+	if json.Unmarshal(call.Args, &in) != nil {
+		return false
+	}
+	// ACP peers expose run_tool either directly or through an MCP wrapper.
+	if in.ToolName == acpHostPrefix+agenthost.RunTool || in.ServerName == agenthost.Name && in.ToolName == agenthost.RunTool {
+		return in.Arguments.Tool == name
+	}
+	return in.Tool == name && (strings.HasSuffix(call.Name, "."+acpHostPrefix+agenthost.RunTool) ||
+		strings.HasSuffix(call.Name, ".mcp_"+agenthost.Name+"_"+agenthost.RunTool))
 }
 
 func acpToolRawInput(raw json.RawMessage) (json.RawMessage, bool) {
