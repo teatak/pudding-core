@@ -81,6 +81,7 @@ type Service struct {
 	minEnergy       float64
 
 	inputOpMu         sync.Mutex
+	live              *LiveStream // guarded by inputOpMu, never an ASR binding
 	mu                sync.Mutex
 	driverReady       bool
 	asrStarted        bool
@@ -173,6 +174,9 @@ func (s *Service) BindInput(sessionID string, enabled bool, modes ...InputMode) 
 			return Bindings{}, err
 		}
 	}
+	if enabled && s.live != nil {
+		return Bindings{}, ErrInputBusy
+	}
 	if enabled && mode == InputModeRaw && s.audioCapability != nil {
 		supported, err := s.audioCapability.AudioInputSupported(context.Background(), sessionID)
 		if err != nil {
@@ -219,7 +223,9 @@ func (s *Service) ReplaceASR(next asr.Client) error {
 	}
 	s.inputOpMu.Lock()
 	defer s.inputOpMu.Unlock()
-	s.stopInput()
+	if s.live == nil {
+		s.stopInput()
+	}
 	s.mu.Lock()
 	old := s.asr
 	s.asr = next
@@ -251,6 +257,9 @@ func (s *Service) ReleaseSession(sessionID string) Bindings {
 	s.inputOpMu.Lock()
 	defer s.inputOpMu.Unlock()
 
+	if s.live != nil && s.live.session == sessionID {
+		s.stopLiveLocked()
+	}
 	before := s.manager.Snapshot()
 	bindings := s.manager.ReleaseSession(sessionID)
 	if before.InputOwner != bindings.InputOwner && before.InputOwner != "" {
@@ -265,6 +274,7 @@ func (s *Service) Close() error {
 	s.inputOpMu.Lock()
 	defer s.inputOpMu.Unlock()
 
+	s.stopLiveLocked()
 	s.mu.Lock()
 	inputCancel := s.inputCancel
 	s.inputCancel = nil

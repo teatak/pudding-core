@@ -137,7 +137,7 @@ home 解析顺序为 `--home`、`PUDDING_HOME`、构建通道默认值。本地�
 
 ## 11. Audio
 
-当前保留 PortAudio、Sherpa ONNX、WebRTC AEC/NS 的语音输入与原音消息；硬件属于 daemon，输入通过明确 session binding 路由。TTS 与 speaker output 已移除，不是等待完成的旧迁移步骤。详见 [Voice Input Architecture](https://github.com/teatak/pudding-desktop/blob/main/docs/voice-migration-plan.md)。
+普通语音输入与原音消息使用 PortAudio、Sherpa ONNX 和 WebRTC AEC/NS，由 daemon 管理硬件并按会话路由。macOS 小布实时通话复用采集和音频处理，单独播放 Gemini Live 返回的语音。普通消息仍不使用 TTS。详见 [Voice Input Architecture](https://github.com/teatak/pudding-desktop/blob/main/docs/voice-migration-plan.md)。
 
 ## 12. 验证边界
 

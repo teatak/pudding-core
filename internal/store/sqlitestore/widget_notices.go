@@ -15,6 +15,14 @@ import (
 // A receipt-only conversation entry is completed without starting a model. It
 // stays canonical if its ephemeral run subsequently closes or the daemon exits.
 func (s *Store) RecordWidgetNotice(ctx context.Context, in store.WidgetNoticeInput) (*store.WidgetNoticeResult, error) {
+	return s.recordNotice(ctx, in, event.WidgetNotice)
+}
+
+func (s *Store) RecordAssistantCall(ctx context.Context, in store.WidgetNoticeInput) (*store.WidgetNoticeResult, error) {
+	return s.recordNotice(ctx, in, event.AssistantCall)
+}
+
+func (s *Store) recordNotice(ctx context.Context, in store.WidgetNoticeInput, kind event.Kind) (*store.WidgetNoticeResult, error) {
 	var out *store.WidgetNoticeResult
 	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := getSessionTx(ctx, tx, in.SessionID); err != nil {
@@ -38,7 +46,7 @@ func (s *Store) RecordWidgetNotice(ctx context.Context, in store.WidgetNoticeInp
 		if err := insertMessageTx(ctx, tx, msg); err != nil {
 			return err
 		}
-		ev := &event.Event{SessionID: in.SessionID, Kind: event.WidgetNotice, TurnID: tid, UserMessageID: msg.ID, ClientMessageID: in.ClientMessageID}
+		ev := &event.Event{SessionID: in.SessionID, Kind: kind, TurnID: tid, UserMessageID: msg.ID, ClientMessageID: in.ClientMessageID}
 		if err := insertEventTx(ctx, tx, ev); err != nil {
 			return err
 		}

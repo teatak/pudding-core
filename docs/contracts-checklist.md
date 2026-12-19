@@ -9,6 +9,7 @@
 | kind | seq | 落库 | 专属字段 |
 | --- | --- | --- | --- |
 | `widget.notice` | ✓ | ✓ | `turnID`, `clientMessageID`, `userMessageID`；只追加通知 canonical 条目，不启动模型或结束当前 turn |
+| `assistant.call` | ✓ | ✓ | 同上，追加小布通话小结，不启动模型。Mac 本机 `/assistant/live` 以 NDJSON 提供通话状态，`/assistant/live/control` 接收当前通话控制。 |
 | `turn.started` | ✓ | ✓ | `clientMessageID`, `userMessageID?`, `retryOfTurnID?`, `text?`，外部 Agent 可带 `payload.externalAgent`，system/retry 不含 user message |
 | `input.queued` / `input.updated` | ✓ | ✓ | `clientMessageID`, `text?`, `status`;纯附件输入省略空 `text` |
 | `input.steered` | ✓ | ✓ | `turnID`, `clientMessageID`, `userMessageID`, `text?`;在安全采样边界应用引导后发布，后续输出位于该引导之后 |

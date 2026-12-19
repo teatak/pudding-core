@@ -109,7 +109,8 @@ func New(cfg Config) *Driver {
 	return &Driver{inputFormat: inputFormat, outputFormat: outputFormat, frameMillis: frameMillis}
 }
 
-func (d *Driver) Name() string { return "portaudio" }
+func (d *Driver) Name() string      { return "portaudio" }
+func (d *Driver) PeriodMillis() int { return d.frameMillis }
 
 func (d *Driver) Init(ctx context.Context) error {
 	d.mu.Lock()
@@ -463,6 +464,7 @@ func (d *Driver) openCaptureLocked() error {
 	d.captureHealth = health
 	d.reportedOverflows = 0
 	d.reportedQueueDrops = 0
+	driver.InputOpened(d.captureCtx, deviceName)
 	go d.captureLoop(d.captureCtx, frameCh, stop, done, d.captureHandler, health)
 	slog.Info(
 		"portaudio capture: started",
@@ -848,9 +850,14 @@ func (d *Driver) watchDevices(stop <-chan struct{}, done chan<- struct{}) {
 }
 
 func (d *Driver) checkDeviceChange() {
+	// Refresh releases mu while PortAudio is uninitialized. Keep capture
+	// start/stop out of that gap, just as we do during startup recovery.
+	d.captureLifecycleMu.Lock()
+	defer d.captureLifecycleMu.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.initialized {
+	// A cancelled capture can exit before StopCapture detaches its stream.
+	if !d.initialized || (d.captureCtx != nil && d.captureCtx.Err() != nil) {
 		return
 	}
 	captureDied := d.captureHandler != nil && d.done != nil && isClosed(d.done)

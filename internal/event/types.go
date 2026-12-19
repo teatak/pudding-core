@@ -10,6 +10,7 @@ type Kind string
 const (
 	SessionDirectoriesChanged Kind = "session.directories.changed"
 	WidgetNotice              Kind = "widget.notice"
+	AssistantCall             Kind = "assistant.call"
 	CollaborationChanged      Kind = "collaboration.changed"
 	TurnLocalAgentContext     Kind = "turn.local_agent_context"
 	TurnStarted               Kind = "turn.started"

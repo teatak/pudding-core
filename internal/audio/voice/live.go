@@ -1,0 +1,262 @@
+package voice
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/teatak/pudding-core/internal/audio/driver"
+	"github.com/teatak/pudding-core/internal/audio/dsp/resample"
+	"github.com/teatak/pudding-core/internal/audio/frame"
+)
+
+var ErrInputBusy = errors.New("voice: microphone already in use")
+
+// LiveStream holds the same capture lease as BindInput. Only the DSP is shared:
+// no ASR, sentence events, attachment recording or engine submission.
+type LiveStream struct {
+	service            *Service
+	session            string
+	ctx                context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	input              chan []byte
+	paused             atomic.Bool
+	changed            chan struct{}
+	playbackGeneration atomic.Uint64
+	level              atomic.Int64
+	outputLevel        atomic.Int64
+	mu                 sync.Mutex
+	buffer             bytes.Buffer
+	wake               chan struct{}
+	flushing           bool
+	playing            bool
+	output             *resample.Linear
+}
+
+func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (*LiveStream, error) {
+	s.inputOpMu.Lock()
+	defer s.inputOpMu.Unlock()
+	if session == "" {
+		return nil, ErrSessionRequired
+	}
+	d := s.driver
+	if d == nil || d.InputFormat().Channels != 1 || d.OutputFormat().Channels != 1 {
+		return nil, ErrInputUnavailable
+	}
+	before := s.manager.Snapshot()
+	if s.live != nil || before.InputOwner != "" && before.InputOwner != replaceOwner {
+		return nil, ErrInputBusy
+	}
+	if before.InputOwner != "" {
+		after := s.manager.ReleaseSession(before.InputOwner)
+		s.stopInput()
+		s.publishAudioBindings(before, after)
+	}
+	if !s.driverReady {
+		if err := d.Init(ctx); err != nil {
+			return nil, err
+		}
+		s.driverReady = true
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	l := &LiveStream{service: s, session: session, ctx: ctx, cancel: cancel, done: make(chan struct{}), input: make(chan []byte, 10), changed: make(chan struct{}, 1), wake: make(chan struct{}, 1), output: resample.NewLinear(24000, d.OutputFormat().SampleRate)}
+	l.paused.Store(true)
+	in := resample.NewLinear(d.InputFormat().SampleRate, 16000)
+	s.resetCaptureDSP()
+	if s.aec != nil {
+		s.aec.Reset()
+	}
+	// A new output route can also reopen the same input. Only a different
+	// microphone needs consent again. Keep the WebSocket and playback alive.
+	var device string
+	observed := driver.WithInputObserver(ctx, func(name string) {
+		if device != "" && name != device {
+			l.paused.Store(true)
+			select {
+			case l.changed <- struct{}{}:
+			default:
+			}
+		}
+		device = name
+	})
+	err := d.StartCapture(observed, func(pcm frame.PCM16) {
+		if ctx.Err() != nil {
+			return
+		}
+		processed, err := s.processCapture(pcm)
+		if err != nil {
+			cancel()
+			return
+		}
+		if l.paused.Load() || len(l.changed) > 0 {
+			return
+		}
+		l.level.Store(int64(pcmRMSLevel(processed) * inputLevelScale))
+		data := in.Process(processed.Data)
+		if len(data) > 0 {
+			select {
+			case l.input <- data:
+			default:
+			} // never block PortAudio on network I/O
+		}
+	})
+	if err == nil {
+		err = d.StartPlayback(ctx)
+	}
+	if err != nil {
+		cancel()
+		_ = d.StopCapture(context.Background())
+		_ = d.StopPlayback(context.Background())
+		return nil, err
+	}
+	s.live = l
+	go l.playback()
+	return l, nil
+}
+
+func (l *LiveStream) InputChanged() <-chan struct{} { return l.changed }
+func (l *LiveStream) Done() <-chan struct{}         { return l.ctx.Done() }
+func (l *LiveStream) Input() <-chan []byte          { return l.input }
+func (l *LiveStream) Pause(paused bool) {
+	l.paused.Store(true)
+	l.level.Store(0)
+	for len(l.input) > 0 {
+		<-l.input
+	}
+	l.paused.Store(paused)
+}
+
+func (l *LiveStream) Levels() (float64, float64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return float64(l.level.Load()) / inputLevelScale, float64(l.outputLevel.Load()) / inputLevelScale, l.playing || l.buffer.Len() > 0
+}
+
+func (l *LiveStream) Play(data []byte, finish bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	// An audio response may arrive faster than playback. Bound buffered PCM,
+	// but keep WebSocket reads independent so barge-in can drop it immediately.
+	if l.buffer.Len() > l.service.driver.OutputFormat().BytesPerSecond()*20 {
+		return ErrInputUnavailable
+	}
+	l.buffer.Write(l.output.Process(data))
+	l.flushing = finish
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (l *LiveStream) Interrupt() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.playbackGeneration.Add(1)
+	l.buffer.Reset()
+	l.output.Reset()
+	l.flushing = false
+}
+
+func (l *LiveStream) Chime() {
+	const n = 2880
+	data := make([]byte, n*2)
+	for i := range n {
+		v := math.Sin(2*math.Pi*740*float64(i)/24000) * math.Sin(math.Pi*float64(i)/n)
+		binary.LittleEndian.PutUint16(data[i*2:], uint16(int16(v*2600)))
+	}
+	_ = l.Play(data, true)
+}
+
+func (l *LiveStream) playback() {
+	defer close(l.done)
+	s := l.service
+	format := s.driver.OutputFormat()
+	ref := resample.NewLinear(format.SampleRate, s.driver.InputFormat().SampleRate)
+	period := 20
+	if d, ok := s.driver.(interface{ PeriodMillis() int }); ok {
+		period = d.PeriodMillis()
+	}
+	buf := make([]byte, format.BytesPerSecond()*period/1000)
+	for l.ctx.Err() == nil {
+		l.mu.Lock()
+		if l.buffer.Len() == 0 || l.buffer.Len() < len(buf) && !l.flushing {
+			l.playing = false
+			l.outputLevel.Store(0)
+			l.mu.Unlock()
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-l.wake:
+				continue
+			}
+		}
+		l.playing = true
+		generation := l.playbackGeneration.Load()
+		n, _ := l.buffer.Read(buf)
+		clear(buf[n:])
+		l.mu.Unlock()
+		f := frame.PCM16{Format: format, Data: buf, Timestamp: time.Now()}
+		l.outputLevel.Store(int64(pcmRMSLevel(f) * inputLevelScale))
+		// PortAudio detaches both streams while refreshing the device list.
+		// Wait for its watcher to reopen output without discarding the reply.
+		var failedAt time.Time
+		for generation == l.playbackGeneration.Load() {
+			if err := s.driver.WritePlayback(l.ctx, f); err == nil {
+				break
+			}
+			if failedAt.IsZero() {
+				failedAt = time.Now()
+			}
+			if time.Since(failedAt) > 8*time.Second {
+				l.cancel()
+				return
+			}
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if generation != l.playbackGeneration.Load() {
+			continue
+		}
+		if s.aec != nil {
+			if err := s.aec.PushRender(frame.PCM16{Format: s.driver.InputFormat(), Data: ref.Process(buf), Timestamp: f.Timestamp}); err != nil {
+				l.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (l *LiveStream) Close() {
+	s := l.service
+	s.inputOpMu.Lock()
+	defer s.inputOpMu.Unlock()
+	if s.live == l {
+		s.stopLiveLocked()
+	}
+}
+
+func (s *Service) stopLiveLocked() {
+	l := s.live
+	if l == nil {
+		return
+	}
+	l.cancel()
+	<-l.done
+	_ = s.driver.StopCapture(context.Background())
+	_ = s.driver.StopPlayback(context.Background())
+	s.resetCaptureDSP()
+	if s.aec != nil {
+		s.aec.Reset()
+	}
+	s.live = nil
+}

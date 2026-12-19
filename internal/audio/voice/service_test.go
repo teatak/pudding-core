@@ -497,6 +497,151 @@ func waitMessages(t *testing.T, ctx context.Context, ms *storetest.Store, sessio
 	}
 }
 
+type liveAEC struct {
+	lifecycleAEC
+	rendered chan frame.PCM16
+}
+
+func (p *liveAEC) PushRender(pcm frame.PCM16) error {
+	select {
+	case p.rendered <- pcm:
+	default:
+	}
+	return nil
+}
+
+func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
+	ctx := context.Background()
+	drv, _ := testInputBackend()
+	client := newRecordingASR()
+	aec := &liveAEC{rendered: make(chan frame.PCM16, 1)}
+	ns := &lifecycleNS{driver: drv}
+	svc := NewService(ServiceConfig{Driver: drv, ASR: client, AEC: aec, NS: ns})
+	defer svc.Close()
+	if _, err := svc.BindInput("ordinary", true, InputModeRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.StartLive(ctx, "personal", ""); !errors.Is(err, ErrInputBusy) || svc.Snapshot().InputOwner != "ordinary" || !drv.active {
+		t.Fatalf("stole recording: %v", err)
+	}
+	call, err := svc.StartLive(ctx, "personal", "ordinary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer call.Close()
+	if _, err := svc.BindInput("other", true); !errors.Is(err, ErrInputBusy) {
+		t.Fatalf("recording during call: %v", err)
+	}
+	pcm := constantPCM16(drv.format, 2500, 20*time.Millisecond)
+	drv.handler(pcm)
+	if len(call.Input()) != 0 {
+		t.Fatal("captured before connection")
+	}
+	call.Pause(false)
+	drv.handler(pcm)
+	if len(call.Input()) != 1 || !bytes.Equal(<-call.Input(), pcm.Data) {
+		t.Fatal("missing live PCM")
+	}
+	drv.handler(pcm)
+	call.Pause(true)
+	drv.handler(pcm)
+	if len(call.Input()) != 0 || len(client.Feeds()) != 0 {
+		t.Fatal("queued while muted or fed recognizer")
+	}
+	call.Chime()
+	select {
+	case f := <-aec.rendered:
+		if f.Format != drv.format || len(f.Data) == 0 {
+			t.Fatal("AEC needs capture-rate reference")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no render reference")
+	}
+	call.Interrupt()
+	call.Close()
+	if drv.active || svc.Snapshot().InputOwner != "" || ns.resetWhileActive.Load() {
+		t.Fatal("capture or DSP lease not released cleanly")
+	}
+	for i, mode := range []InputMode{InputModeTranscribe, InputModeRaw} {
+		bound, err := svc.BindInput("ordinary", true, mode)
+		if err != nil || bound.InputMode != mode {
+			t.Fatalf("restore %s: %v", mode, err)
+		}
+		drv.handler(pcm)
+		if len(client.Feeds()) != i+1 {
+			t.Fatalf("missing ordinary capture %s", mode)
+		}
+		svc.ReleaseSession("ordinary")
+	}
+}
+
+type switchingLiveDriver struct {
+	*captureDriver
+	input     context.Context
+	writes    atomic.Int32
+	recovered chan struct{}
+}
+
+func (d *switchingLiveDriver) StartCapture(ctx context.Context, feed driver.CaptureHandler) error {
+	d.input = ctx
+	driver.InputOpened(ctx, "Built-in")
+	return d.captureDriver.StartCapture(ctx, feed)
+}
+
+func (d *switchingLiveDriver) WritePlayback(context.Context, frame.PCM16) error {
+	switch d.writes.Add(1) {
+	case 1:
+		return driver.ErrNotStarted
+	case 2:
+		close(d.recovered)
+	}
+	return nil
+}
+
+func TestLiveCallKeepsConnectionAcrossDeviceSwitch(t *testing.T) {
+	base, _ := testInputBackend()
+	drv := &switchingLiveDriver{captureDriver: base, recovered: make(chan struct{})}
+	svc := NewService(ServiceConfig{Driver: drv})
+	defer svc.Close()
+	call, err := svc.StartLive(context.Background(), "personal", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer call.Close()
+	call.Pause(false)
+	pcm := constantPCM16(drv.format, 2400, 20*time.Millisecond)
+	driver.InputOpened(drv.input, "Built-in")
+	drv.handler(pcm)
+	if len(call.Input()) != 1 || len(call.InputChanged()) != 0 {
+		t.Fatal("output switch blocked the existing input")
+	}
+	<-call.Input()
+	driver.InputOpened(drv.input, "Headset")
+	drv.handler(pcm)
+	select {
+	case <-call.InputChanged():
+	default:
+		t.Fatal("missing input change")
+	}
+	if len(call.Input()) != 0 {
+		t.Fatal("uploaded a new mic before consent")
+	}
+	call.Pause(true)
+	call.Chime()
+	select {
+	case <-drv.recovered:
+	case <-call.Done():
+		t.Fatal("disconnected on transient playback failure")
+	case <-time.After(2 * time.Second):
+		t.Fatal("speaker never recovered")
+	}
+	call.Pause(false)
+	drv.handler(pcm)
+	if len(call.Input()) != 1 || drv.startCount != 1 {
+		t.Fatal("failed to continue call on new mic")
+	}
+}
+
 func testInputBackend() (*captureDriver, *asr.Fake) {
 	return &captureDriver{format: frame.Format{SampleRate: 16000, Channels: 1}}, asr.NewFake(4)
 }

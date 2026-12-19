@@ -236,6 +236,7 @@ export const sessionDirectoriesChangedEvent = z.object({
 
 export const sessionEvent = z.discriminatedUnion("kind", [
   widgetNoticeEvent,
+  widgetNoticeEvent.extend({ kind: z.literal("assistant.call") }),
   collaborationChangedEvent,
   turnStartedEvent,
   turnDeltaEvent,

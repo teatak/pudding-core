@@ -2572,6 +2572,7 @@ type Store interface {
 	// 这类 system reminder:触发模型回复,但不在 transcript 里冒用户气泡。
 	BeginSystemTurn(ctx context.Context, in BeginSystemTurnInput) (*BeginSystemTurnResult, error)
 	RecordWidgetNotice(context.Context, WidgetNoticeInput) (*WidgetNoticeResult, error)
+	RecordAssistantCall(context.Context, WidgetNoticeInput) (*WidgetNoticeResult, error)
 	BeginWidgetTurn(context.Context, BeginWidgetTurnInput) (*BeginTurnResult, error)
 	// QueueInput 持久化等待发送的用户输入。Duplicate 表示同一
 	// clientMessageID 已存在于 queued_inputs 或 turns,不重复写入。

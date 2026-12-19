@@ -22,8 +22,20 @@ type InputRoutePrimer interface {
 	PrimeInputRoute(ctx context.Context, pcm frame.PCM16) error
 }
 
-// Driver owns local hardware access. Sessions may bind to capture, while the
-// playback methods are used only by InputRoutePrimer to prepare input routing.
+// InputOpened reports the selected route before the first frame on each open.
+// Observers run under the driver's lock and must not block or call the driver.
+type inputObserverKey struct{}
+
+func WithInputObserver(ctx context.Context, opened func(string)) context.Context {
+	return context.WithValue(ctx, inputObserverKey{}, opened)
+}
+func InputOpened(ctx context.Context, name string) {
+	if opened, _ := ctx.Value(inputObserverKey{}).(func(string)); opened != nil {
+		opened(name)
+	}
+}
+
+// Driver owns local capture, input routing and real-time playback.
 type Driver interface {
 	Name() string
 	Init(ctx context.Context) error

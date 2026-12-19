@@ -88,6 +88,8 @@ type Server struct {
 
 	workspaceWriteWait time.Duration
 
+	liveMu             sync.Mutex
+	liveCall           *assistantCall
 	assistantMu        sync.Mutex
 	sessionLifecycleMu sync.Mutex
 	sessionLifecycles  map[string]chan struct{}
@@ -197,6 +199,9 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	s.registerRemote(app)
 	app.Route("/assistant").GET(s.getAssistant).PUT(s.saveAssistant).DELETE(s.deleteAssistant)
 	app.Route("/assistant/open").POST(s.openAssistant)
+	app.Route("/assistant/live").GET(s.assistantLiveProfiles).POST(s.startAssistantLive)
+	app.Route("/assistant/live/control").POST(s.controlAssistantLive)
+	app.Route("/assistant/live/preview").POST(s.previewAssistantLive)
 	app.Route("/sessions/:id/assistant-tasks").GET(s.listAssistantTasks)
 	app.Route("/assistant/appearance-history/finish").POST(s.finishAssistantAppearanceEdit)
 	app.Route("/assistant/appearance-favorites").POST(s.saveAssistantAppearanceFavorite)
