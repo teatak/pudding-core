@@ -27,7 +27,8 @@ const (
 	DefaultRelease         = "runtime-v1"
 	DefaultManifestFile    = "runtime-manifest.json"
 	DefaultManifestURL     = "https://github.com/teatak/pudding/releases/download/" + DefaultRelease + "/" + DefaultManifestFile
-	defaultRuntimeProfile  = "voice"
+	VoiceProfile           = "voice"
+	LiveProfile            = "live"
 	markerFileName         = ".pudding-installed.json"
 	installProgressSpacing = 250 * time.Millisecond
 	downloadDialTimeout    = 15 * time.Second
@@ -119,7 +120,7 @@ func NewInstaller(home string, onInstall func(context.Context) error) *Installer
 			OK:          true,
 			State:       "idle",
 			Release:     DefaultRelease,
-			Profile:     defaultRuntimeProfile,
+			Profile:     VoiceProfile,
 			PlatformKey: PlatformKey(goruntime.GOOS, goruntime.GOARCH),
 		},
 	}
@@ -147,25 +148,27 @@ func PlatformKey(goos, goarch string) string {
 func UnsupportedStatus() Status {
 	return normalizeStatus(Status{
 		OK: true, Disabled: true, State: "unsupported",
-		Release: DefaultRelease, Profile: defaultRuntimeProfile,
+		Release: DefaultRelease, Profile: VoiceProfile,
 		PlatformKey: PlatformKey(goruntime.GOOS, goruntime.GOARCH),
 		Message:     "Voice input is not supported in this build",
 	})
 }
 
-func (i *Installer) Status(ctx context.Context, cfg config.AudioConfig) Status {
+func (i *Installer) Status(cfg config.AudioConfig, profile string) Status {
 	i.mu.Lock()
 	status := i.state
 	i.mu.Unlock()
 
-	required, missing, disabled := RequiredFiles(i.home, cfg)
+	if status.Profile != profile && !status.Running {
+		status = Status{Profile: profile}
+	}
+	required, missing, disabled := requiredFiles(i.home, cfg, profile)
 	status.OK = true
 	status.Required = required
 	status.Missing = missing
 	status.Disabled = disabled
 	status.Installed = !status.Running && !disabled && len(missing) == 0
 	status.Release = DefaultRelease
-	status.Profile = defaultRuntimeProfile
 	status.PlatformKey = PlatformKey(goruntime.GOOS, goruntime.GOARCH)
 	if !status.Running {
 		if disabled {
@@ -180,12 +183,11 @@ func (i *Installer) Status(ctx context.Context, cfg config.AudioConfig) Status {
 			status.Message = "voice runtime is missing"
 		}
 	}
-	_ = ctx
 	return normalizeStatus(status)
 }
 
-func (i *Installer) Start(ctx context.Context, cfg config.AudioConfig) Status {
-	current := i.Status(ctx, cfg)
+func (i *Installer) Start(cfg config.AudioConfig, profile string) Status {
+	current := i.Status(cfg, profile)
 	if current.Disabled || current.Installed {
 		return current
 	}
@@ -205,7 +207,7 @@ func (i *Installer) Start(ctx context.Context, cfg config.AudioConfig) Status {
 		Running:     true,
 		State:       "manifest",
 		Release:     DefaultRelease,
-		Profile:     defaultRuntimeProfile,
+		Profile:     profile,
 		PlatformKey: PlatformKey(goruntime.GOOS, goruntime.GOARCH),
 		Message:     "loading runtime manifest",
 		Required:    current.Required,
@@ -214,15 +216,15 @@ func (i *Installer) Start(ctx context.Context, cfg config.AudioConfig) Status {
 	status := i.state
 	i.mu.Unlock()
 
-	go i.install(runCtx, done)
+	go i.install(runCtx, done, cfg, profile)
 	return normalizeStatus(status)
 }
 
-func (i *Installer) Cancel() Status {
+func (i *Installer) Cancel(profile string) Status {
 	i.mu.Lock()
 	cancel := i.cancel
 	done := i.done
-	if cancel == nil || !i.state.Running {
+	if cancel == nil || !i.state.Running || i.state.Profile != profile {
 		status := i.state
 		i.mu.Unlock()
 		return normalizeStatus(status)
@@ -245,9 +247,9 @@ func (i *Installer) Cancel() Status {
 	return normalizeStatus(status)
 }
 
-func (i *Installer) install(ctx context.Context, done chan struct{}) {
+func (i *Installer) install(ctx context.Context, done chan struct{}, cfg config.AudioConfig, profile string) {
 	defer close(done)
-	err := i.runInstall(ctx)
+	err := i.runInstall(ctx, cfg, profile)
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.done == done {
@@ -277,12 +279,12 @@ func (i *Installer) install(ctx context.Context, done chan struct{}) {
 	i.state.BytesTotal = 0
 }
 
-func (i *Installer) runInstall(ctx context.Context) error {
+func (i *Installer) runInstall(ctx context.Context, cfg config.AudioConfig, profile string) error {
 	manifest, err := loadManifest(ctx, DefaultManifestURL, i.client)
 	if err != nil {
 		return err
 	}
-	plans, err := voiceInstallPlan(manifest, goruntime.GOOS, goruntime.GOARCH)
+	plans, err := voiceInstallPlan(manifest, profile)
 	if err != nil {
 		return err
 	}
@@ -306,6 +308,16 @@ func (i *Installer) runInstall(ctx context.Context) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if profile == LiveProfile {
+		// Calls open their own detector. Only reload ordinary ASR if adding
+		// Silero completed an otherwise ready recognizer installation.
+		if _, missing, _ := requiredFiles(i.home, cfg, profile); len(missing) > 0 {
+			return errors.New("VAD model missing after installation")
+		}
+		if _, missing, disabled := RequiredFiles(i.home, cfg); disabled || len(missing) > 0 {
+			return nil
+		}
 	}
 	if err := writeMarker(i.home, manifest); err != nil {
 		return err
@@ -403,14 +415,21 @@ func (i *Installer) setProgress(ev progressEvent) {
 }
 
 func RequiredFiles(home string, cfg config.AudioConfig) ([]RequiredFile, []RequiredFile, bool) {
+	return requiredFiles(home, cfg, VoiceProfile)
+}
+func requiredFiles(home string, cfg config.AudioConfig, profile string) ([]RequiredFile, []RequiredFile, bool) {
 	cfg = cfg.WithDefaults()
-	if !cfg.ASREnabled() {
+	if profile != LiveProfile && !cfg.ASREnabled() {
 		return []RequiredFile{}, []RequiredFile{}, true
 	}
-	files := []RequiredFile{
-		{Label: "asr_model", Path: resolveAudioPath(home, cfg.ASR.ModelPath, "asr"), Kind: "file"},
-		{Label: "asr_tokens", Path: resolveAudioPath(home, cfg.ASR.TokensPath, "asr"), Kind: "file"},
-		{Label: "vad_model", Path: resolveAudioPath(home, cfg.ASR.VAD.ModelPath, "vad"), Kind: "file"},
+	vad := RequiredFile{Label: "vad_model", Path: resolveAudioPath(home, cfg.ASR.VAD.ModelPath, "vad"), Kind: "file"}
+	files := []RequiredFile{vad}
+	if profile == VoiceProfile {
+		files = []RequiredFile{
+			{Label: "asr_model", Path: resolveAudioPath(home, cfg.ASR.ModelPath, "asr"), Kind: "file"},
+			{Label: "asr_tokens", Path: resolveAudioPath(home, cfg.ASR.TokensPath, "asr"), Kind: "file"},
+			vad,
+		}
 	}
 	missing := make([]RequiredFile, 0, len(files))
 	for idx := range files {
@@ -505,11 +524,13 @@ func manifestBaseURL(source string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
-func voiceInstallPlan(manifest Manifest, goos, goarch string) ([]installPlan, error) {
+func voiceInstallPlan(manifest Manifest, profile string) ([]installPlan, error) {
 	var plans []installPlan
-	_ = goos
-	_ = goarch
-	for _, key := range []string{"vad_silero", "asr_sensevoice"} {
+	keys := []string{"vad_silero"}
+	if profile == VoiceProfile {
+		keys = append(keys, "asr_sensevoice")
+	}
+	for _, key := range keys {
 		asset, ok := manifest.Models[key]
 		if !ok {
 			return nil, fmt.Errorf("model runtime %q not found", key)
@@ -716,7 +737,7 @@ func writeMarker(home string, manifest Manifest) error {
 		"installed_at": time.Now().UTC().Format(time.RFC3339),
 		"release":      manifest.Release,
 		"runtime_api":  manifest.RuntimeAPI,
-		"profile":      defaultRuntimeProfile,
+		"profile":      VoiceProfile,
 	}, "", "  ")
 	if err != nil {
 		return err

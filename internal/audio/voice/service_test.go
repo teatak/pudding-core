@@ -510,6 +510,13 @@ func (p *liveAEC) PushRender(pcm frame.PCM16) error {
 	return nil
 }
 
+type liveDetector struct{ speech, closed bool }
+
+func (v *liveDetector) Speech([]byte) bool              { return v.speech }
+func (v *liveDetector) Reset()                          {}
+func (v *liveDetector) Close()                          { v.closed = true }
+func testLiveDetector(context.Context) (LiveVAD, error) { return &liveDetector{speech: true}, nil }
+
 func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	ctx := context.Background()
 	drv, _ := testInputBackend()
@@ -524,6 +531,11 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	if _, err := svc.StartLive(ctx, "personal", ""); !errors.Is(err, ErrInputBusy) || svc.Snapshot().InputOwner != "ordinary" || !drv.active {
 		t.Fatalf("stole recording: %v", err)
 	}
+	if _, err := svc.StartLive(ctx, "personal", "ordinary"); !errors.Is(err, ErrLiveVAD) || svc.Snapshot().InputOwner != "ordinary" || !drv.active {
+		t.Fatalf("missing VAD affected ordinary recording: %v", err)
+	}
+	detector := &liveDetector{speech: true}
+	svc.newLiveVAD = func(context.Context) (LiveVAD, error) { return detector, nil }
 	call, err := svc.StartLive(ctx, "personal", "ordinary")
 	if err != nil {
 		t.Fatal(err)
@@ -542,11 +554,30 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	if len(call.Input()) != 1 || !bytes.Equal(<-call.Input(), pcm.Data) {
 		t.Fatal("missing live PCM")
 	}
+	detector.speech = false
+	for range 20 {
+		drv.handler(pcm)
+		if got := <-call.Input(); !bytes.Equal(got, make([]byte, len(pcm.Data))) {
+			t.Fatal("non-speech must produce an equal-duration silent frame")
+		}
+	}
+	detector.speech = true
+	drv.handler(pcm)
+	if got := <-call.Input(); !bytes.Equal(got, bytes.Repeat(pcm.Data, 17)) {
+		t.Fatalf("expected 320ms onset and speech, got %d bytes", len(got))
+	}
+	detector.speech = false
 	drv.handler(pcm)
 	call.Pause(true)
 	drv.handler(pcm)
 	if len(call.Input()) != 0 || len(client.Feeds()) != 0 {
 		t.Fatal("queued while muted or fed recognizer")
+	}
+	call.Pause(false)
+	detector.speech = true
+	drv.handler(pcm)
+	if !bytes.Equal(<-call.Input(), pcm.Data) {
+		t.Fatal("pre-mute audio leaked after unmute")
 	}
 	call.Chime()
 	select {
@@ -559,7 +590,7 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	}
 	call.Interrupt()
 	call.Close()
-	if drv.active || svc.Snapshot().InputOwner != "" || ns.resetWhileActive.Load() {
+	if !detector.closed || drv.active || svc.Snapshot().InputOwner != "" || ns.resetWhileActive.Load() {
 		t.Fatal("capture or DSP lease not released cleanly")
 	}
 	for i, mode := range []InputMode{InputModeTranscribe, InputModeRaw} {
@@ -601,7 +632,7 @@ func (d *switchingLiveDriver) WritePlayback(context.Context, frame.PCM16) error 
 func TestLiveCallKeepsConnectionAcrossDeviceSwitch(t *testing.T) {
 	base, _ := testInputBackend()
 	drv := &switchingLiveDriver{captureDriver: base, recovered: make(chan struct{})}
-	svc := NewService(ServiceConfig{Driver: drv})
+	svc := NewService(ServiceConfig{Driver: drv, NewLiveVAD: testLiveDetector})
 	defer svc.Close()
 	call, err := svc.StartLive(context.Background(), "personal", "")
 	if err != nil {

@@ -205,6 +205,8 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	if ctx.Err() == nil && err != nil {
 		call.state.Phase = "failed"
 		switch {
+		case errors.Is(err, voice.ErrLiveVAD):
+			call.state.Error = "live_vad"
 		case errors.Is(err, voice.ErrInputBusy):
 			call.state.Error = "live_busy"
 		case errors.Is(err, live.ErrQuota), errors.Is(err, live.ErrCredentials), errors.Is(err, live.ErrConnection), errors.Is(err, live.ErrProtocol):
@@ -251,6 +253,10 @@ func (a *assistantCall) run(ctx context.Context, service *voice.Service, client 
 			a.connected.Store(true)
 			err = a.exchange(ctx, audio, socket)
 			a.connected.Store(false)
+			// A lost connection after a confirmed hang-up must not redial.
+			if a.dialogue.hangup != nil && errors.Is(err, live.ErrConnection) {
+				return nil
+			}
 			select {
 			case <-a.end:
 				err = nil
@@ -288,6 +294,32 @@ func (a *assistantCall) run(ctx context.Context, service *voice.Service, client 
 	return ctx.Err()
 }
 
+// Some Live models complete the tool turn before streaming a separate
+// farewell. Don't treat that first turnComplete as the end of playback.
+type liveHangup struct {
+	requested          time.Time
+	hasAudio, complete bool
+}
+
+func (h *liveHangup) observe(ev live.Event) {
+	for _, part := range ev.ServerContent.ModelTurn.Parts {
+		if len(part.InlineData.Data) > 0 {
+			h.hasAudio = true
+			h.complete = false
+			break
+		}
+	}
+	if ev.ServerContent.TurnComplete {
+		h.complete = true
+	}
+}
+
+func (h *liveHangup) ready(now time.Time, playing bool) bool {
+	elapsed := now.Sub(h.requested)
+	// A silent farewell and a missing final event must both release the mic.
+	return elapsed >= 8*time.Second || (!playing && h.complete && (h.hasAudio || elapsed >= 2500*time.Millisecond))
+}
+
 func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, socket *live.Socket) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -314,23 +346,29 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 	if err := a.emit(a.state); err != nil {
 		return err
 	}
+	finish := func() error {
+		a.state.Seconds = int(time.Since(a.started).Seconds())
+		audio.Close()
+		if len(a.dialogue.transcript) > 0 {
+			a.state.Speaking = false
+			a.state.Level = 0
+			a.state.Phase = "summarizing"
+			if a.emit(a.state) == nil {
+				a.dialogue.summary = finishCallNotes(ctx, socket, events, failure)
+			}
+		}
+		return nil
+	}
 	for {
 		select {
 		case <-a.end:
-			a.state.Seconds = int(time.Since(a.started).Seconds())
-			audio.Close()
-			if len(a.dialogue.transcript) > 0 {
-				a.state.Speaking = false
-				a.state.Level = 0
-				a.state.Phase = "summarizing"
-				if a.emit(a.state) == nil {
-					a.dialogue.summary = finishCallNotes(ctx, socket, events, failure)
-				}
-			}
-			return nil
+			return finish()
 		case <-audio.Done():
 			return voice.ErrInputUnavailable
 		case <-audio.InputChanged():
+			if a.dialogue.hangup != nil {
+				continue
+			}
 			a.state.DeviceChanged = true
 			a.state.Muted = true
 			audio.Pause(true)
@@ -342,6 +380,9 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 		case <-tick.C:
 			a.state.Seconds = int(time.Since(a.started).Seconds())
 			input, output, speaking := audio.Levels()
+			if h := a.dialogue.hangup; h != nil && h.ready(time.Now(), speaking) {
+				return finish()
+			}
 			a.state.Speaking = speaking
 			a.state.Level = input
 			if speaking {
@@ -351,6 +392,9 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				return err
 			}
 		case cmd := <-a.controls:
+			if a.dialogue.hangup != nil {
+				continue
+			}
 			if cmd == "interrupt" {
 				skipOutput = !newOutput
 				audio.Interrupt()
@@ -386,9 +430,16 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				newOutput = true
 			}
 			if results := a.update(ctx, ev); len(results) > 0 {
+				if a.dialogue.hangup != nil {
+					audio.Pause(true)
+					a.state.Muted = true
+				}
 				if err := socket.Results(ctx, results); err != nil {
 					return err
 				}
+			}
+			if h := a.dialogue.hangup; h != nil {
+				h.observe(ev)
 			}
 			if !skipOutput && !content.Interrupted {
 				if text := content.OutputTranscription.Text; text != "" {

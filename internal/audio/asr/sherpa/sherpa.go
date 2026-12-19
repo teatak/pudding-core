@@ -98,6 +98,48 @@ func New(cfg Config) (*Client, error) {
 
 func (c *Client) Name() string { return "sherpa-sensevoice" }
 
+func newDetector(cfg Config) *sherpaonnx.VoiceActivityDetector {
+	return sherpaonnx.NewVoiceActivityDetector(&sherpaonnx.VadModelConfig{
+		SileroVad: sherpaonnx.SileroVadModelConfig{
+			Model:              cfg.VADModelPath,
+			Threshold:          float32(cfg.VADThreshold),
+			MinSilenceDuration: float32(cfg.MinSilenceDuration.Seconds()),
+			MinSpeechDuration:  float32(cfg.MinSpeechDuration.Seconds()),
+			WindowSize:         cfg.VADWindowSize,
+		},
+		SampleRate: expectedSampleRate,
+		NumThreads: 1,
+	}, float32(defaultVADBufferSecs))
+}
+
+// LiveVAD owns only Silero. It never opens the recognizer or retains ASR segments.
+type LiveVAD struct {
+	detector *sherpaonnx.VoiceActivityDetector
+}
+
+func NewLiveVAD(cfg Config) (*LiveVAD, error) {
+	if info, err := os.Stat(cfg.VADModelPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, errors.New("sherpa: missing live VAD model")
+	}
+	// Detect short interjections promptly. The Live stream keeps the onset.
+	cfg.MinSpeechDuration = min(cfg.MinSpeechDuration, 96*time.Millisecond)
+	detector := newDetector(cfg)
+	if detector == nil {
+		return nil, errors.New("sherpa: cannot open live VAD")
+	}
+	return &LiveVAD{detector}, nil
+}
+
+func (v *LiveVAD) Speech(data []byte) bool {
+	v.detector.AcceptWaveform(pcm16BytesToFloat32(data))
+	for !v.detector.IsEmpty() {
+		v.detector.Pop()
+	}
+	return v.detector.IsSpeech()
+}
+func (v *LiveVAD) Reset() { v.detector.Reset() }
+func (v *LiveVAD) Close() { sherpaonnx.DeleteVoiceActivityDetector(v.detector) }
+
 func (c *Client) Start(context.Context) error {
 	if c.stopped.Load() {
 		return errors.New("sherpa asr: client already stopped")
@@ -105,17 +147,7 @@ func (c *Client) Start(context.Context) error {
 	if !c.started.CompareAndSwap(false, true) {
 		return nil
 	}
-	vad := sherpaonnx.NewVoiceActivityDetector(&sherpaonnx.VadModelConfig{
-		SileroVad: sherpaonnx.SileroVadModelConfig{
-			Model:              c.cfg.VADModelPath,
-			Threshold:          float32(c.cfg.VADThreshold),
-			MinSilenceDuration: float32(c.cfg.MinSilenceDuration.Seconds()),
-			MinSpeechDuration:  float32(c.cfg.MinSpeechDuration.Seconds()),
-			WindowSize:         c.cfg.VADWindowSize,
-		},
-		SampleRate: expectedSampleRate,
-		NumThreads: 1,
-	}, float32(defaultVADBufferSecs))
+	vad := newDetector(c.cfg)
 	if vad == nil {
 		c.started.Store(false)
 		return fmt.Errorf("sherpa asr: failed to load silero VAD at %s", c.cfg.VADModelPath)

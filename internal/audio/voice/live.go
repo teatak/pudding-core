@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,39 @@ import (
 
 var ErrInputBusy = errors.New("voice: microphone already in use")
 
+var ErrLiveVAD = errors.New("voice: live speech detector unavailable")
+
+type LiveVAD interface {
+	Speech([]byte) bool
+	Reset()
+	Close()
+}
+
+// Keep the input clock running for server turn detection. Replay just the
+// onset once Silero confirms speech, never the whole stretch of background.
+type liveGate struct {
+	vad   LiveVAD
+	onset []byte
+}
+
+func (g *liveGate) filter(pcm []byte) []byte {
+	if g.vad.Speech(pcm) {
+		if len(g.onset) == 0 {
+			return pcm
+		}
+		speech := append(g.onset, pcm...)
+		g.onset = nil
+		return speech
+	}
+	const keep = 16000 * 2 * 320 / 1000 // 320 ms of mono PCM16
+	g.onset = append(g.onset, pcm...)
+	if len(g.onset) > keep {
+		g.onset = g.onset[len(g.onset)-keep:]
+	}
+	clear(pcm)
+	return pcm
+}
+
 // LiveStream holds the same capture lease as BindInput. Only the DSP is shared:
 // no ASR, sentence events, attachment recording or engine submission.
 type LiveStream struct {
@@ -26,7 +60,10 @@ type LiveStream struct {
 	cancel             context.CancelFunc
 	done               chan struct{}
 	input              chan []byte
-	paused             atomic.Bool
+	captureMu          sync.Mutex
+	gate               liveGate
+	inputResampler     *resample.Linear
+	paused             bool
 	changed            chan struct{}
 	playbackGeneration atomic.Uint64
 	level              atomic.Int64
@@ -53,6 +90,13 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 	if s.live != nil || before.InputOwner != "" && before.InputOwner != replaceOwner {
 		return nil, ErrInputBusy
 	}
+	if s.newLiveVAD == nil {
+		return nil, ErrLiveVAD
+	}
+	vad, err := s.newLiveVAD(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrLiveVAD, err)
+	}
 	if before.InputOwner != "" {
 		after := s.manager.ReleaseSession(before.InputOwner)
 		s.stopInput()
@@ -60,14 +104,16 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 	}
 	if !s.driverReady {
 		if err := d.Init(ctx); err != nil {
+			vad.Close()
 			return nil, err
 		}
 		s.driverReady = true
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	l := &LiveStream{service: s, session: session, ctx: ctx, cancel: cancel, done: make(chan struct{}), input: make(chan []byte, 10), changed: make(chan struct{}, 1), wake: make(chan struct{}, 1), output: resample.NewLinear(24000, d.OutputFormat().SampleRate)}
-	l.paused.Store(true)
-	in := resample.NewLinear(d.InputFormat().SampleRate, 16000)
+	l.paused = true
+	l.gate.vad = vad
+	l.inputResampler = resample.NewLinear(d.InputFormat().SampleRate, 16000)
 	s.resetCaptureDSP()
 	if s.aec != nil {
 		s.aec.Reset()
@@ -77,7 +123,7 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 	var device string
 	observed := driver.WithInputObserver(ctx, func(name string) {
 		if device != "" && name != device {
-			l.paused.Store(true)
+			l.Pause(true)
 			select {
 			case l.changed <- struct{}{}:
 			default:
@@ -85,7 +131,7 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 		}
 		device = name
 	})
-	err := d.StartCapture(observed, func(pcm frame.PCM16) {
+	err = d.StartCapture(observed, func(pcm frame.PCM16) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -94,14 +140,16 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 			cancel()
 			return
 		}
-		if l.paused.Load() || len(l.changed) > 0 {
+		l.captureMu.Lock()
+		defer l.captureMu.Unlock()
+		if l.paused || ctx.Err() != nil || len(l.changed) > 0 {
 			return
 		}
 		l.level.Store(int64(pcmRMSLevel(processed) * inputLevelScale))
-		data := in.Process(processed.Data)
+		data := l.inputResampler.Process(processed.Data)
 		if len(data) > 0 {
 			select {
-			case l.input <- data:
+			case l.input <- l.gate.filter(data):
 			default:
 			} // never block PortAudio on network I/O
 		}
@@ -113,6 +161,7 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 		cancel()
 		_ = d.StopCapture(context.Background())
 		_ = d.StopPlayback(context.Background())
+		vad.Close()
 		return nil, err
 	}
 	s.live = l
@@ -124,12 +173,23 @@ func (l *LiveStream) InputChanged() <-chan struct{} { return l.changed }
 func (l *LiveStream) Done() <-chan struct{}         { return l.ctx.Done() }
 func (l *LiveStream) Input() <-chan []byte          { return l.input }
 func (l *LiveStream) Pause(paused bool) {
-	l.paused.Store(true)
-	l.level.Store(0)
-	for len(l.input) > 0 {
-		<-l.input
+	l.captureMu.Lock()
+	defer l.captureMu.Unlock()
+	if l.ctx.Err() != nil {
+		return
 	}
-	l.paused.Store(paused)
+	l.paused = paused
+	l.gate.vad.Reset()
+	l.gate.onset = nil
+	l.inputResampler.Reset()
+	l.level.Store(0)
+	for {
+		select {
+		case <-l.input:
+		default:
+			return
+		}
+	}
 }
 
 func (l *LiveStream) Levels() (float64, float64, bool) {
@@ -253,6 +313,9 @@ func (s *Service) stopLiveLocked() {
 	l.cancel()
 	<-l.done
 	_ = s.driver.StopCapture(context.Background())
+	l.captureMu.Lock()
+	l.gate.vad.Close()
+	l.captureMu.Unlock()
 	_ = s.driver.StopPlayback(context.Background())
 	s.resetCaptureDSP()
 	if s.aec != nil {

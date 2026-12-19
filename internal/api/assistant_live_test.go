@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teatak/pudding-core/internal/audio/live"
 	"github.com/teatak/pudding-core/internal/audio/voice"
@@ -74,6 +75,31 @@ func TestAssistantLiveCredentialStorage(t *testing.T) {
 	check("POST", "/assistant/live", http.StatusServiceUnavailable, "credential_storage_unavailable")
 }
 
+func TestAssistantLiveHangupWaitsForSeparateAudioTurn(t *testing.T) {
+	start := time.Now()
+	h := liveHangup{requested: start}
+	var complete, speech live.Event
+	complete.ServerContent.TurnComplete = true
+	if err := json.Unmarshal([]byte(`{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"AQI="}}]}}}`), &speech); err != nil {
+		t.Fatal(err)
+	}
+	h.observe(complete)
+	if h.ready(start.Add(300*time.Millisecond), false) || !h.ready(start.Add(3*time.Second), false) {
+		t.Fatal("tool completion must allow a delayed or silent farewell")
+	}
+	h.observe(speech)
+	if h.ready(start.Add(3*time.Second), false) {
+		t.Fatal("ended in a gap between audio packets")
+	}
+	h.observe(complete)
+	if h.ready(start.Add(3*time.Second), true) || !h.ready(start.Add(3*time.Second), false) {
+		t.Fatal("did not wait for local playback")
+	}
+	if !(&liveHangup{requested: start}).ready(start.Add(9*time.Second), false) {
+		t.Fatal("never released devices without a final event")
+	}
+}
+
 func TestAssistantLiveFinalSpeechAndCallReceipt(t *testing.T) {
 	ctx := engine.WithRequestSource(context.Background(), "desktop")
 	st := storetest.New(t)
@@ -122,6 +148,29 @@ func TestAssistantLiveFinalSpeechAndCallReceipt(t *testing.T) {
 	feed(end)
 	if len(feed(`{"serverContent":{"inputTranscription":{"text":"discard me"}}}`)) != 0 {
 		t.Fatal("cancelled tool ran")
+	}
+	const hangupCall = `{"toolCall":{"functionCalls":[{"name":"end_call","id":"bye","args":{}}]}}`
+	feed(start)
+	feed(hangupCall)
+	feed(`{"toolCallCancellation":{"ids":["bye"]}}`)
+	feed(end)
+	if a.dialogue.hangup != nil {
+		t.Fatal("canceled hangup")
+	}
+	feed(start)
+	feed(hangupCall)
+	if got := feed(end); len(got) != 0 || a.dialogue.hangup != nil {
+		t.Fatal("ended without a final spoken request")
+	}
+	got := feed(`{"serverContent":{"inputTranscription":{"text":"先挂了，再见"}}}`)
+	if len(got) != 1 || got[0].Response["status"] != "ending" || a.dialogue.hangup == nil || a.state.Receipt != "" || len(a.state.TurnIDs) != 1 {
+		t.Fatalf("hangup was not local: %+v", got)
+	}
+	feed(start)
+	feed(`{"serverContent":{"inputTranscription":{"text":"late"}},"toolCall":{"functionCalls":[{"name":"handoff","id":"late"}]}}`)
+	feed(end)
+	if len(a.state.TurnIDs) != 1 {
+		t.Fatal("accepted a task while hanging up")
 	}
 	if len(a.dialogue.transcript) != 0 {
 		t.Fatal("captions retained without consent")

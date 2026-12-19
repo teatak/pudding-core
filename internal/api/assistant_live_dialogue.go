@@ -119,6 +119,7 @@ type liveDialogue struct {
 	final                       string
 	listening, stopped, handled bool
 	hasPriorSpeech              bool
+	hangup                      *liveHangup
 	pending                     []live.FunctionCall
 	results                     map[string]live.FunctionResult
 	requests                    []string
@@ -137,6 +138,9 @@ func (d *liveDialogue) resetUtterance() {
 // function call are independent streams and can arrive in either order.
 func (a *assistantCall) update(ctx context.Context, ev live.Event) []live.FunctionResult {
 	d := &a.dialogue
+	if d.hangup != nil {
+		return nil
+	}
 	switch ev.VoiceActivity.Type {
 	case "ACTIVITY_START":
 		d.hasPriorSpeech = d.hasPriorSpeech || (d.stopped && strings.TrimSpace(d.final) != "")
@@ -188,12 +192,16 @@ func (a *assistantCall) update(ctx context.Context, ev live.Event) []live.Functi
 func (a *assistantCall) tool(ctx context.Context, call live.FunctionCall, text string) live.FunctionResult {
 	d := &a.dialogue
 	var args struct{ Query, Discussion string }
-	if len(call.Args) > 0 && json.Unmarshal(call.Args, &args) != nil {
+	if d.hangup != nil || (len(call.Args) > 0 && json.Unmarshal(call.Args, &args) != nil) {
 		return d.reply(call, nil, true)
 	}
 	if call.Name == "lookup" {
 		info, err := a.background(ctx, nil, strings.TrimSpace(args.Query))
 		return d.reply(call, info, err != nil)
+	}
+	if call.Name == "end_call" && !d.handled {
+		d.hangup = &liveHangup{requested: time.Now()}
+		return d.reply(call, map[string]any{"status": "ending"}, false)
 	}
 	if call.Name != "handoff" || d.handled {
 		return d.reply(call, nil, true)

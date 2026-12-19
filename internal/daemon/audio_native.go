@@ -44,6 +44,13 @@ func newVoiceRuntime(dir string, cfg *config.Manager, audioCfg config.AudioConfi
 		Events:    hub,
 		Driver:    audioDriver,
 		ASR:       defaultASR(dir, audioCfg),
+		NewLiveVAD: func(ctx context.Context) (voice.LiveVAD, error) {
+			current, err := cfg.Audio(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return sherpaasr.NewLiveVAD(sherpaConfig(dir, current))
+		},
 		AEC:       defaultAEC(audioCfg, audioDriver),
 		NS:        defaultNS(audioCfg, audioDriver),
 		HomeDir:   dir,
@@ -145,10 +152,10 @@ func defaultASR(homeDir string, audioCfg config.AudioConfig) audioasr.Client {
 	return client
 }
 
-func defaultSherpaConfig(homeDir string, audioCfg config.AudioConfig) (sherpaasr.Config, bool) {
+func sherpaConfig(homeDir string, audioCfg config.AudioConfig) sherpaasr.Config {
 	audioCfg = audioCfg.WithDefaults()
 	asrCfg := audioCfg.ASR
-	cfg := sherpaasr.Config{
+	return sherpaasr.Config{
 		ModelPath:                   resolveAudioPath(homeDir, asrCfg.ModelPath, "asr"),
 		TokensPath:                  resolveAudioPath(homeDir, asrCfg.TokensPath, "asr"),
 		VADModelPath:                resolveAudioPath(homeDir, asrCfg.VAD.ModelPath, "vad"),
@@ -162,6 +169,11 @@ func defaultSherpaConfig(homeDir string, audioCfg config.AudioConfig) (sherpaasr
 		Provider:                    asrCfg.Provider,
 		NumThreads:                  asrCfg.NumThreads,
 	}
+}
+
+func defaultSherpaConfig(homeDir string, audioCfg config.AudioConfig) (sherpaasr.Config, bool) {
+	cfg := sherpaConfig(homeDir, audioCfg)
+	asrCfg := audioCfg.WithDefaults().ASR
 	if strings.ToLower(strings.TrimSpace(asrCfg.Engine)) != "sherpa-sensevoice" {
 		slog.Warn("daemon: unsupported asr engine", "engine", asrCfg.Engine)
 		return cfg, false

@@ -53,16 +53,17 @@ type captureHealth interface {
 }
 
 type ServiceConfig struct {
-	Manager   *Manager
-	Submitter Submitter
-	Events    EventPublisher
-	Driver    driver.Driver
-	ASR       asr.Client
-	AEC       aec.Processor
-	NS        ns.Processor
-	HomeDir   string
-	SaveAudio bool
-	MinEnergy float64
+	Manager    *Manager
+	Submitter  Submitter
+	Events     EventPublisher
+	Driver     driver.Driver
+	ASR        asr.Client
+	NewLiveVAD func(context.Context) (LiveVAD, error)
+	AEC        aec.Processor
+	NS         ns.Processor
+	HomeDir    string
+	SaveAudio  bool
+	MinEnergy  float64
 }
 
 // Service is the daemon-owned voice orchestrator. It routes ASR text into the
@@ -74,6 +75,7 @@ type Service struct {
 	publisher       EventPublisher
 	driver          driver.Driver
 	asr             asr.Client
+	newLiveVAD      func(context.Context) (LiveVAD, error)
 	aec             aec.Processor
 	ns              ns.Processor
 	homeDir         string
@@ -106,6 +108,7 @@ func NewService(cfg ServiceConfig) *Service {
 		publisher:       cfg.Events,
 		driver:          cfg.Driver,
 		asr:             cfg.ASR,
+		newLiveVAD:      cfg.NewLiveVAD,
 		aec:             cfg.AEC,
 		ns:              cfg.NS,
 		homeDir:         strings.TrimSpace(cfg.HomeDir),

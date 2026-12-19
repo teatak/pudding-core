@@ -1824,6 +1824,13 @@ func (s *Server) resetAudioConfig(c *cart.Context) error {
 	return nil
 }
 
+func audioRuntimeProfile(c *cart.Context) string {
+	if c.Request.URL.Query().Get("profile") == runtimeassets.LiveProfile {
+		return runtimeassets.LiveProfile
+	}
+	return runtimeassets.VoiceProfile
+}
+
 func (s *Server) getAudioRuntime(c *cart.Context) error {
 	if s.audioRT == nil {
 		c.JSON(http.StatusOK, runtimeassets.UnsupportedStatus())
@@ -1833,7 +1840,7 @@ func (s *Server) getAudioRuntime(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
-	c.JSON(http.StatusOK, s.audioRT.Status(c.Request.Context(), cfg))
+	c.JSON(http.StatusOK, s.audioRT.Status(cfg, audioRuntimeProfile(c)))
 	return nil
 }
 
@@ -1846,7 +1853,7 @@ func (s *Server) startAudioRuntimeInstall(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
-	c.JSON(http.StatusOK, s.audioRT.Start(c.Request.Context(), cfg))
+	c.JSON(http.StatusOK, s.audioRT.Start(cfg, audioRuntimeProfile(c)))
 	return nil
 }
 
@@ -1855,7 +1862,7 @@ func (s *Server) cancelAudioRuntimeInstall(c *cart.Context) error {
 		c.JSON(http.StatusOK, runtimeassets.UnsupportedStatus())
 		return nil
 	}
-	c.JSON(http.StatusOK, s.audioRT.Cancel())
+	c.JSON(http.StatusOK, s.audioRT.Cancel(audioRuntimeProfile(c)))
 	return nil
 }
 

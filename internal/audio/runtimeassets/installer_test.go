@@ -44,7 +44,7 @@ func TestStatusEncodesEmptyFileListsAsArrays(t *testing.T) {
 		writeTestFile(t, file.Path)
 	}
 
-	status := NewInstaller(home, nil).Status(t.Context(), cfg)
+	status := NewInstaller(home, nil).Status(cfg, VoiceProfile)
 	if status.Missing == nil {
 		t.Fatal("missing should be an empty slice, got nil")
 	}
@@ -78,6 +78,30 @@ func TestRequiredFilesDisabledReturnsEmptyArrays(t *testing.T) {
 	}
 }
 
+func TestLiveOnlyNeedsSilero(t *testing.T) {
+	home := t.TempDir()
+	installer := NewInstaller(home, nil)
+	cfg := config.DefaultAudioConfig()
+	off := false
+	cfg.ASR.Enabled = &off
+	status := installer.Status(cfg, LiveProfile)
+	if status.Disabled || status.Installed || len(status.Missing) != 1 || status.Missing[0].Label != "vad_model" {
+		t.Fatalf("unexpected live files: %+v", status)
+	}
+	plans, err := voiceInstallPlan(Manifest{Models: map[string]Asset{"vad_silero": {Asset: "vad.tar.gz"}}}, LiveProfile)
+	if err != nil || len(plans) != 1 || plans[0].Key != "vad_silero" {
+		t.Fatalf("live plan: %v, %v", plans, err)
+	}
+	writeTestFile(t, status.Missing[0].Path)
+	if !installer.Status(cfg, LiveProfile).Installed || !installer.Status(cfg, VoiceProfile).Disabled {
+		t.Fatal("live depends on ASR")
+	}
+	status = installer.Status(config.DefaultAudioConfig(), VoiceProfile)
+	if status.Installed || len(status.Missing) != 2 {
+		t.Fatalf("VAD alone should not enable ASR: %+v", status)
+	}
+}
+
 func TestVoiceInstallPlanSkipsNativeAssets(t *testing.T) {
 	manifest := Manifest{
 		Native: map[string]Asset{
@@ -88,7 +112,7 @@ func TestVoiceInstallPlanSkipsNativeAssets(t *testing.T) {
 			"asr_sensevoice": {Asset: "asr.tar.gz", InstallDir: "runtime/models/asr"},
 		},
 	}
-	plans, err := voiceInstallPlan(manifest, "darwin", "arm64")
+	plans, err := voiceInstallPlan(manifest, VoiceProfile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,8 +135,8 @@ func TestCancelWaitsForInstallToStop(t *testing.T) {
 	installer.cancel = cancel
 	installer.done = done
 	installer.state = Status{
-		OK:       true,
-		Running:  true,
+		OK:      true,
+		Running: true, Profile: VoiceProfile,
 		State:    "downloading",
 		Required: []RequiredFile{},
 		Missing:  []RequiredFile{},
@@ -131,7 +155,7 @@ func TestCancelWaitsForInstallToStop(t *testing.T) {
 		close(done)
 	}()
 
-	status := installer.Cancel()
+	status := installer.Cancel(VoiceProfile)
 	if status.Running {
 		t.Fatalf("cancel returned while install was still running: %+v", status)
 	}
@@ -156,11 +180,14 @@ func TestStartCanRetryAfterCanceledDownload(t *testing.T) {
 	}
 	installer.mu.Unlock()
 
-	status := installer.Start(t.Context(), config.DefaultAudioConfig())
+	status := installer.Start(config.DefaultAudioConfig(), VoiceProfile)
 	if !status.Running || status.State != "manifest" {
 		t.Fatalf("Start after cancel status = %+v, want running manifest", status)
 	}
-	status = installer.Cancel()
+	if !installer.Cancel(LiveProfile).Running {
+		t.Fatal("live must not cancel a voice download")
+	}
+	status = installer.Cancel(VoiceProfile)
 	if status.Running || status.State != "canceled" {
 		t.Fatalf("Cancel after retry status = %+v, want canceled and not running", status)
 	}
