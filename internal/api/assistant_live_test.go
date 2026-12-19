@@ -16,6 +16,7 @@ import (
 	"github.com/teatak/pudding-core/internal/audio/live"
 	"github.com/teatak/pudding-core/internal/audio/voice"
 	"github.com/teatak/pudding-core/internal/desktopcamera"
+	"github.com/teatak/pudding-core/internal/desktopscreen"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
@@ -97,12 +98,61 @@ func TestAssistantLiveHangupWaitsForSeparateAudioTurn(t *testing.T) {
 	if h.ready(start.Add(3*time.Second), false) {
 		t.Fatal("ended in a gap between audio packets")
 	}
+	complete.ServerContent.InteractionStatus = "IN_PROGRESS"
+	h.observe(complete)
+	if h.ready(start.Add(4*time.Second), false) {
+		t.Fatal("ended after a spoken progress update")
+	}
+	complete.ServerContent.InteractionStatus = "IDLE"
 	h.observe(complete)
 	if h.ready(start.Add(3*time.Second), true) || !h.ready(start.Add(3*time.Second), false) {
 		t.Fatal("did not wait for local playback")
 	}
 	if !(&liveHangup{requested: start}).ready(start.Add(9*time.Second), false) {
 		t.Fatal("never released devices without a final event")
+	}
+}
+
+func TestAssistantLiveThinkingKeepsToolsAndAcceptsNewSpeech(t *testing.T) {
+	a := &assistantCall{}
+	ctx := context.Background()
+	var start, stop, progress, finished, interrupted, request live.Event
+	start.VoiceActivity.Type = "ACTIVITY_START"
+	stop.VoiceActivity.Type = "ACTIVITY_END"
+	stop.ServerContent.InputTranscription.Text = "continue"
+	progress.ServerContent.TurnComplete = true
+	progress.ServerContent.InteractionStatus = "IN_PROGRESS"
+	finished.ServerContent.TurnComplete = true
+	finished.ServerContent.InteractionStatus = "IDLE"
+	interrupted.ServerContent.Interrupted = true
+	request.ToolCall.FunctionCalls = []live.FunctionCall{{Name: "read_result", ID: "read", Args: json.RawMessage(`{"cursor":"page"}`)}}
+	a.dialogue.pages = map[string]string{"page": "next paragraph"}
+	a.update(ctx, start)
+	a.update(ctx, stop)
+	a.update(ctx, progress)
+	result := a.update(ctx, request)
+	if !a.state.Thinking || len(result) != 1 || result[0].Response["answer"] != "next paragraph" {
+		t.Fatalf("lost tool after intermediate speech: %v", result)
+	}
+	a.update(ctx, finished)
+	if a.state.Thinking {
+		t.Fatal("still thinking after final reply")
+	}
+	for _, event := range []live.Event{interrupted, start} {
+		a.update(ctx, progress)
+		if !a.state.Thinking {
+			t.Fatal("expected pending response")
+		}
+		a.update(ctx, event)
+		if a.state.Thinking {
+			t.Fatal("old response survived interruption")
+		}
+		if event.VoiceActivity.Type == "ACTIVITY_START" {
+			a.update(ctx, progress)
+			if a.state.Thinking {
+				t.Fatal("late status hid active speaker")
+			}
+		}
 	}
 }
 
@@ -136,7 +186,7 @@ func TestAssistantLiveFinalSpeechAndCallReceipt(t *testing.T) {
 	}
 	feed(`{"serverContent":{"inputTranscription":{"text":"，不要修改。"}}}`)
 	results := feed(end)
-	if len(results) != 1 || results[0].Response["status"] != "submitted" || len(a.state.TurnIDs) != 1 {
+	if len(results) != 1 || results[0].Response["status"] != "submitted" || results[0].Response["completed"] != false || len(a.state.TurnIDs) != 1 {
 		t.Fatalf("bad receipt %v", results)
 	}
 	eng.Wait()
@@ -327,18 +377,36 @@ func TestAssistantLiveQueuedRequestTracksOnlyAssignedResult(t *testing.T) {
 		}
 		a.applyWork([]liveProgress{p})
 	}
+	var state liveState
+	a.writeState = func(next liveState) error { state = next; return nil }
+	checkActivity := func(sessionID, status string) {
+		t.Helper()
+		if err := a.emit(); err != nil {
+			t.Fatal(err)
+		}
+		if status == "" && len(state.Activities) == 0 {
+			return
+		}
+		if len(state.Activities) != 1 || state.Activities[0].SessionID != sessionID || state.Activities[0].Status != status {
+			t.Fatalf("want %s %s, got %+v", sessionID, status, state.Activities)
+		}
+	}
 	begin(sid, "busy")
+	checkActivity("", "")
 	reply := a.tool(ctx, live.FunctionCall{Name: "handoff", ID: "action"}, "prepare the report")
 	if reply.Response["status"] != "queued" || len(a.state.TurnIDs) != 0 {
 		t.Fatal(reply)
 	}
+	checkActivity(sid, "queued")
 	poll()
+	checkActivity(sid, "queued")
 	if len(a.dialogue.notices) != 0 {
 		t.Fatal("queue receipt announced as a result")
 	}
 	finish("busy", "unrelated answer")
 	promote(sid, "source")
 	poll()
+	checkActivity(sid, "running")
 	if len(a.state.TurnIDs) != 1 || a.state.TurnIDs[0] != "source" {
 		t.Fatal(a.state.TurnIDs)
 	}
@@ -347,18 +415,69 @@ func TestAssistantLiveQueuedRequestTracksOnlyAssignedResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	finish("source", "I sent it")
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "source", Status: store.TurnCompleted, AssistantParts: []store.ContentPart{
+		{Type: store.ContentPartToolResult, CallID: "old", Name: tool.MediaRead, Ok: true, Attachments: []store.Attachment{{ID: "old"}}},
+		{Type: store.ContentPartToolResult, CallID: "capture", Name: tool.DesktopScreenshot, Ok: true, Attachments: []store.Attachment{{ID: "screen", Name: "screen.png", MIME: "image/png", URL: "/screen", AttachmentKey: "key"}}},
+		{Type: store.ContentPartText, Text: "I sent it"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	poll()
+	checkActivity(target.ID, "queued")
+	if len(state.NewCaptures) != 1 || state.NewCaptures[0].ID != "screen" {
+		t.Fatalf("handoff captures: %+v", state.NewCaptures)
+	}
 	if len(a.dialogue.notices) != 0 || len(a.dialogue.work) != 1 {
 		t.Fatal("assignment is not completion")
 	}
 	promote(target.ID, "worker-turn")
-	finish("worker-turn", "the exact result")
+	poll()
+	checkActivity(target.ID, "running")
+	if len(state.NewCaptures) != 0 {
+		t.Fatal("repeated capture while waiting for worker")
+	}
+	answer := "the exact result. " + strings.Repeat("第一节。第二节。", 190) + "最后一节。"
+	finish("worker-turn", answer)
 	begin(target.ID, "other")
 	finish("other", "unrelated answer")
 	poll()
-	if len(a.dialogue.work) != 0 || len(a.dialogue.notices) != 1 || a.dialogue.notices[0].Answer != "the exact result" || len(a.state.TurnIDs) != 1 {
+	checkActivity("", "")
+	if len(a.dialogue.work) != 0 || len(a.dialogue.notices) != 1 || !strings.HasPrefix(a.dialogue.notices[0].Answer, "the exact result") || len(a.state.TurnIDs) != 1 {
 		t.Fatal(a.dialogue.workMessage(), a.state.TurnIDs)
+	}
+	first := a.dialogue.notices[0]
+	if first.Next == "" || strings.Contains(a.dialogue.workMessage(), "最后一节") {
+		t.Fatal("expected a bounded first part", a.dialogue.workMessage())
+	}
+	got := first.Answer
+	for cursor := first.Next; cursor != ""; {
+		args, _ := json.Marshal(map[string]string{"cursor": cursor})
+		call := live.FunctionCall{ID: cursor, Name: "read_result", Args: args}
+		var ev live.Event
+		ev.VoiceActivity.Type = "ACTIVITY_START"
+		ev.ServerContent.InputTranscription.Text = "继续"
+		a.update(ctx, ev)
+		ev = live.Event{}
+		ev.VoiceActivity.Type = "ACTIVITY_END"
+		ev.ToolCall.FunctionCalls = []live.FunctionCall{call}
+		page := a.update(ctx, ev)
+		if len(page) != 1 || page[0].Response["answer"] == nil {
+			t.Fatal("missing continuation", page)
+		}
+		chunk := page[0].Response["answer"].(string)
+		if chunk == "" || len([]rune(chunk)) > 600 || len(got) >= len(answer) {
+			t.Fatal("invalid continuation")
+		}
+		got += chunk
+		cursor, _ = page[0].Response["next"].(string)
+	}
+	if got != answer || len(a.dialogue.work) != 0 || len(a.state.TurnIDs) != 1 {
+		t.Fatal("lost or mixed up the delegated answer", got)
+	}
+	a.dialogue.resetUtterance()
+	unknown := a.tool(ctx, live.FunctionCall{ID: "other-result", Name: "read_result", Args: json.RawMessage(`{"cursor":"other"}`)}, "continue")
+	if unknown.Response["error"] != "no_result_page" || unknown.Response["answer"] != nil {
+		t.Fatal("allowed unrelated history", unknown)
 	}
 	if err := a.record(ctx, ""); err != nil {
 		t.Fatal(err)
@@ -373,6 +492,128 @@ func TestAssistantLiveQueuedRequestTracksOnlyAssignedResult(t *testing.T) {
 		}
 	}
 	t.Fatal("promoted handoff did not reach the saved task cards")
+}
+
+func TestAssistantLiveHandoffShowsPendingApprovalUntilResolved(t *testing.T) {
+	ctx := engine.WithRequestSource(context.Background(), "desktop")
+	db := storetest.New(t)
+	if err := db.PutProviderProfile(ctx, &store.ProviderProfile{ID: "mock", Protocol: "openai-compatible", Models: []store.ProviderModel{{ID: "mock", Capabilities: &store.ModelCaps{Tools: true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	hub := event.NewHub()
+	home := t.TempDir()
+	runner, camera := liveCaptureRunner(t, home)
+	defer runner.Close()
+	plugins := plugin.NewService(home, nil).WithSessionConnections(db).WithBuiltinToolAvailability(runner.ToolAvailable)
+	eng := engine.New(db, hub, registry.Static(&approvalProjectClient{}), db, engine.WithTools(runner), engine.WithAttachmentHome(home), engine.WithPlugins(plugins))
+	defer eng.Stop()
+	sid := openLiveAssistant(t, db).Assistant.SessionID
+	var state liveState
+	a := &assistantCall{server: New(eng, db, db, hub).WithHome(home).WithPlugins(plugins), sessionID: sid, writeState: func(next liveState) error { state = next; return nil }}
+	if err := a.prepareTools(ctx, live.New("", "gemini-live-1", "", "")); err != nil {
+		t.Fatal(err)
+	}
+	sub, unsubscribe := hub.Subscribe(sid)
+	defer unsubscribe()
+	a.tool(ctx, live.FunctionCall{Name: "handoff", ID: "confirm"}, "write a file")
+	poll := func() {
+		t.Helper()
+		p, err := a.server.liveProgress(ctx, sid, a.dialogue.work[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.applyWork([]liveProgress{p})
+		if err := a.emit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-sub:
+			if ev.Kind != event.ApprovalRequested {
+				continue
+			}
+			poll()
+			if len(state.Activities) != 1 || state.Activities[0].SessionID != sid || state.Activities[0].Status != "approval_required" {
+				t.Fatalf("waiting: %+v", state.Activities)
+			}
+			info := a.tool(ctx, live.FunctionCall{Name: "lookup", ID: "progress"}, "how is it going?")
+			if pending, _ := info.Response["pendingInThisCall"].([]map[string]string); len(pending) != 1 || pending[0]["status"] != "approval_required" {
+				t.Fatal("missing actual status", info.Response)
+			}
+			run := func(name, args string) live.FunctionResult {
+				t.Helper()
+				var input live.Event
+				input.VoiceActivity.Type = "ACTIVITY_START"
+				input.ServerContent.InputTranscription.Text = "please " + name
+				a.update(ctx, input)
+				input = live.Event{}
+				input.VoiceActivity.Type = "ACTIVITY_END"
+				input.ToolCall.FunctionCalls = []live.FunctionCall{{Name: name, ID: store.NewID("call"), Args: json.RawMessage(args)}}
+				if replies := a.update(ctx, input); len(replies) != 0 || a.dialogue.done == nil {
+					t.Fatal("media operation did not start", replies)
+				}
+				result := a.finishDirect(<-a.dialogue.done)
+				poll()
+				if len(state.Activities) != 1 || state.Activities[0].Status != "approval_required" || len(state.TurnIDs) != 1 || state.TurnIDs[0] != ev.TurnID {
+					t.Fatal("media operation disturbed pending work", state)
+				}
+				return result
+			}
+			if missing := run(tool.MediaRead, "{}"); missing.Response["error"] != "image_not_found" {
+				t.Fatal("missing image", missing.Response)
+			}
+			photo := run(tool.CameraCapture, `{"inspect":true}`)
+			if len(photo.Parts) != 1 || len(state.NewCaptures) != 1 {
+				t.Fatal("photo not delivered", photo.Response)
+			}
+			photoKey := state.NewCaptures[0].AttachmentKey
+			screen := run(tool.DesktopScreenshot, "{}")
+			if len(screen.Parts) != 0 || len(state.NewCaptures) != 1 || state.NewCaptures[0].AttachmentKey == photoKey {
+				t.Fatal("screenshot not local", screen.Response)
+			}
+			screenKey := state.NewCaptures[0].AttachmentKey
+			if read := run(tool.MediaRead, "{}"); len(read.Parts) != 1 || len(state.NewCaptures) != 0 {
+				t.Fatal("read failed or recaptured", read.Response)
+			}
+			messages, err := db.ListMessages(ctx, sid, 40)
+			if err != nil {
+				t.Fatal(err)
+			}
+			images := map[string]string{}
+			for _, msg := range messages {
+				for _, part := range msg.Parts {
+					if part.Type == store.ContentPartToolResult && part.Ok && len(part.Attachments) == 1 {
+						if msg.TurnID == ev.TurnID {
+							t.Fatal("image joined background turn")
+						}
+						images[part.Name] = part.Attachments[0].AttachmentKey
+					}
+				}
+			}
+			if images[tool.CameraCapture] != photoKey || images[tool.DesktopScreenshot] != screenKey || images[tool.MediaRead] != screenKey {
+				t.Fatal("incorrect saved images", images)
+			}
+			camera.err = desktopcamera.NewError(desktopcamera.CodePermissionDenied, "private details")
+			denied := run(tool.CameraCapture, `{"inspect":true}`)
+			raw, _ := json.Marshal(denied)
+			if denied.Response["error"] != desktopcamera.CodePermissionDenied || strings.Contains(string(raw), "private details") || len(denied.Parts) != 0 || len(state.NewCaptures) != 0 {
+				t.Fatal("permission failure misreported", denied.Response)
+			}
+			if err := eng.DenyApproval(ctx, sid, ev.ApprovalID, "declined"); err != nil {
+				t.Fatal(err)
+			}
+			eng.Wait()
+			poll()
+			if len(state.Activities) != 0 {
+				t.Fatalf("stale approval: %+v", state.Activities)
+			}
+			return
+		case <-deadline:
+			t.Fatal("approval not requested")
+		}
+	}
 }
 
 func TestAssistantLiveToolOutputScope(t *testing.T) {
@@ -422,17 +663,30 @@ func TestAssistantLiveHangupWhileQueued(t *testing.T) {
 	}
 }
 
+type liveTestScreens []desktopscreen.Screenshot
+
+func (screens liveTestScreens) CaptureScreenshots(context.Context, *int) ([]desktopscreen.Screenshot, error) {
+	return screens, nil
+}
+
+func liveCaptureRunner(t *testing.T, home string) (*tool.BuiltinRunner, *fakeAPICamera) {
+	t.Helper()
+	var photo bytes.Buffer
+	if err := jpeg.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 64, 64)), nil); err != nil {
+		t.Fatal(err)
+	}
+	camera := &fakeAPICamera{photo: &desktopcamera.Photo{Data: photo.Bytes(), MIME: "image/jpeg", Name: "test.jpg"}}
+	screens := liveTestScreens{{Data: photo.Bytes(), MIME: "image/jpeg", Name: "screen.jpg", DisplayCount: 1, Width: 64, Height: 64, CapturedAt: time.Now()}}
+	runner := tool.NewBuiltinRunner(tool.WithHomeDir(home), tool.WithCamera(camera), tool.WithDesktopScreen(screens))
+	return runner, camera
+}
+
 func TestAssistantLiveCaptureOnlySendsImageWhenRequested(t *testing.T) {
 	ctx := engine.WithRequestSource(context.Background(), "desktop")
 	home := t.TempDir()
 	db := storetest.New(t)
 	sid := openLiveAssistant(t, db).Assistant.SessionID
-	var photo bytes.Buffer
-	if err := jpeg.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 64, 64)), nil); err != nil {
-		t.Fatal(err)
-	}
-	camera := fakeAPICamera{photo: &desktopcamera.Photo{Data: photo.Bytes(), MIME: "image/jpeg", Name: "test.jpg"}}
-	runner := tool.NewBuiltinRunner(tool.WithHomeDir(home), tool.WithCamera(camera))
+	runner, _ := liveCaptureRunner(t, home)
 	defer runner.Close()
 	plugins := plugin.NewService(home, nil).WithSessionConnections(db).WithBuiltinToolAvailability(runner.ToolAvailable)
 	hub := event.NewHub()
@@ -454,7 +708,7 @@ func TestAssistantLiveCaptureOnlySendsImageWhenRequested(t *testing.T) {
 		t.Fatalf("missing direct call: %v", replies)
 	}
 	result := <-d.done
-	first := d.finishDirect(result)
+	first := a.finishDirect(result)
 	if extra := a.update(ctx, live.Event{}); len(extra) != 1 || extra[0].Response["error"] == nil || len(d.work) > 0 {
 		t.Fatalf("resubmitted capture: %v", extra)
 	}
@@ -467,7 +721,26 @@ func TestAssistantLiveCaptureOnlySendsImageWhenRequested(t *testing.T) {
 	if data["inChat"] != true || data["imageSent"] != false || len(frame) != 0 {
 		t.Fatalf("capture: %v (%d bytes)", data, len(frame))
 	}
-	data, frame = s.runLiveTool(ctx, sid, live.FunctionCall{Name: tool.MediaRead}, "look at the photo")
+	shot := a.finishDirect(s.runLiveTool(ctx, sid, live.FunctionCall{Name: tool.DesktopScreenshot, ID: "screen"}, "take a screenshot"))
+	for _, reply := range []live.FunctionResult{first, shot} {
+		if reply.Response["imageSent"] != false || reply.Response["inChat"] != true || reply.Response["message"] == nil || len(reply.Parts) != 0 || len(reply.Response) != 3 {
+			t.Fatal("missing confirmation or local previews included in provider response")
+		}
+	}
+	var state liveState
+	a.writeState = func(next liveState) error { state = next; return nil }
+	if err := a.emit(); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.NewCaptures) != 2 || state.NewCaptures[0].URL == "" || state.NewCaptures[1].URL == "" || state.NewCaptures[0].ID == state.NewCaptures[1].ID {
+		t.Fatalf("missing or repeated previews: %+v", state.NewCaptures)
+	}
+	read := s.runLiveTool(ctx, sid, live.FunctionCall{Name: tool.MediaRead, ID: "read"}, "look at the photo")
+	a.finishDirect(read)
+	if err := a.emit(); err != nil || len(state.NewCaptures) != 0 {
+		t.Fatal("reading an existing photo created another preview", err)
+	}
+	data, frame = read.data, read.frame
 	if data["imageSent"] != true {
 		t.Fatal(data)
 	}

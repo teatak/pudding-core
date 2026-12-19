@@ -267,7 +267,7 @@ func TestResponsesContinuationReplaysNativeOutputItems(t *testing.T) {
 			{Type: provider.PartToolResult, CallID: "call_1", Name: "lookup", Ok: true, Content: `{"answer":1}`},
 		},
 		Continuations: []provider.Continuation{*continuation},
-	})
+	}, true)
 	encoded, err := json.Marshal(inputs)
 	if err != nil {
 		t.Fatal(err)
@@ -357,7 +357,7 @@ func TestResponsesInputsForImagePart(t *testing.T) {
 			{Type: provider.PartText, Text: "看图"},
 			{Type: provider.PartImage, MIME: "image/png", Data: []byte("png")},
 		},
-	})
+	}, true)
 	data, err := json.Marshal(inputs)
 	if err != nil {
 		t.Fatal(err)
@@ -369,20 +369,51 @@ func TestResponsesInputsForImagePart(t *testing.T) {
 }
 
 func TestResponsesInputsForAudioPart(t *testing.T) {
-	inputs := responsesInputsFor(provider.Message{
+	msg := provider.Message{
 		Role: provider.RoleUser,
 		Parts: []provider.Part{
 			{Type: provider.PartText, Text: "听一下"},
 			{Type: provider.PartAudio, MIME: "audio/wav", Data: []byte("wav")},
 		},
-	})
-	data, err := json.Marshal(inputs)
-	if err != nil {
-		t.Fatal(err)
 	}
-	body := string(data)
-	if !strings.Contains(body, `"type":"input_audio"`) || !strings.Contains(body, `"data":"d2F2"`) || !strings.Contains(body, `"format":"wav"`) {
-		t.Fatalf("audio part not serialized for responses: %s", body)
+	for _, tc := range []struct {
+		baseURL string
+		direct  bool
+	}{
+		{"https://api.openai.com/v1/", true},
+		{"https://compatible.example/v1", false},
+	} {
+		client := NewResponses(Config{BaseURL: tc.baseURL})
+		req, err := client.newRequest(t.Context(), provider.Request{Model: "gpt-6.3-astra", Messages: []provider.Message{msg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			Input []struct {
+				Content []struct {
+					Type       string                         `json:"type"`
+					Text       string                         `json:"text"`
+					AudioURL   string                         `json:"audio_url"`
+					InputAudio *struct{ Data, Format string } `json:"input_audio"`
+				}
+			}
+		}
+		err = json.NewDecoder(req.Body).Decode(&body)
+		req.Body.Close()
+		if err != nil || len(body.Input) != 1 || len(body.Input[0].Content) != 2 {
+			t.Fatalf("bad media request: %+v %v", body, err)
+		}
+		parts := body.Input[0].Content
+		if parts[0].Type != "input_text" || parts[0].Text != "听一下" || parts[1].Type != "input_audio" {
+			t.Fatalf("wrong parts: %+v", parts)
+		}
+		if tc.direct {
+			if parts[1].AudioURL != "data:audio/wav;base64,d2F2" || parts[1].InputAudio != nil {
+				t.Fatalf("wrong Responses audio: %+v", parts[1])
+			}
+		} else if a := parts[1].InputAudio; a == nil || a.Data != "d2F2" || a.Format != "wav" || parts[1].AudioURL != "" {
+			t.Fatalf("changed compatible audio: %+v", parts[1])
+		}
 	}
 }
 

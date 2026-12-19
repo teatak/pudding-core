@@ -68,7 +68,7 @@ func (c *ResponsesClient) newRequest(ctx context.Context, req provider.Request) 
 	if c.baseURL == "" {
 		return nil, errors.New("openai responses: base url is required")
 	}
-	body := responsesRequestBody(req)
+	body := responsesRequestBody(req, strings.EqualFold(c.baseURL, "https://api.openai.com/v1"))
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
 		return nil, err
@@ -260,15 +260,11 @@ func (m responsesInputMessage) MarshalJSON() ([]byte, error) {
 }
 
 type responsesContentPart struct {
-	Type       string               `json:"type"`
-	Text       string               `json:"text,omitempty"`
-	ImageURL   string               `json:"image_url,omitempty"`
-	InputAudio *responsesInputAudio `json:"input_audio,omitempty"`
-}
-
-type responsesInputAudio struct {
-	Data   string `json:"data"`
-	Format string `json:"format"`
+	Type       string          `json:"type"`
+	Text       string          `json:"text,omitempty"`
+	ImageURL   string          `json:"image_url,omitempty"`
+	AudioURL   string          `json:"audio_url,omitempty"`
+	InputAudio *chatInputAudio `json:"input_audio,omitempty"`
 }
 
 type responsesTool struct {
@@ -386,11 +382,11 @@ func sanitizeResponsesToolInputs(inputs []responsesInputMessage) []responsesInpu
 	return out
 }
 
-func responsesInputsFor(msg provider.Message) []responsesInputMessage {
+func responsesInputsFor(msg provider.Message, audioURL bool) []responsesInputMessage {
 	if segments := provider.SplitMessage(msg); len(segments) > 1 {
 		var out []responsesInputMessage
 		for _, segment := range segments {
-			out = append(out, responsesInputsFor(segment)...)
+			out = append(out, responsesInputsFor(segment, audioURL)...)
 		}
 		return out
 	}
@@ -412,7 +408,7 @@ func responsesInputsFor(msg provider.Message) []responsesInputMessage {
 		return []responsesInputMessage{{Role: string(msg.Role), Content: msg.Text}}
 	}
 	role := string(msg.Role)
-	if content := responsesMediaContent(msg.Parts); len(content) > 0 {
+	if content := responsesMediaContent(msg.Parts, audioURL); len(content) > 0 {
 		return []responsesInputMessage{{Role: role, Content: content}}
 	}
 	var out []responsesInputMessage
@@ -456,7 +452,7 @@ func responsesInputsFor(msg provider.Message) []responsesInputMessage {
 	return out
 }
 
-func responsesMediaContent(parts []provider.Part) []responsesContentPart {
+func responsesMediaContent(parts []provider.Part, audioURL bool) []responsesContentPart {
 	hasMedia := false
 	for _, part := range parts {
 		if (part.Type == provider.PartImage || part.Type == provider.PartAudio) && len(part.Data) > 0 {
@@ -480,17 +476,26 @@ func responsesMediaContent(parts []provider.Part) []responsesContentPart {
 			}
 		case provider.PartAudio:
 			if len(part.Data) > 0 {
-				out = append(out, responsesContentPart{Type: "input_audio", InputAudio: &responsesInputAudio{
-					Data:   base64.StdEncoding.EncodeToString(part.Data),
-					Format: provider.AudioFormat(part.MIME),
-				}})
+				data := base64.StdEncoding.EncodeToString(part.Data)
+				audio := responsesContentPart{Type: "input_audio"}
+				if audioURL {
+					mime := part.MIME
+					if mime == "" {
+						mime = "audio/wav"
+					}
+					audio.AudioURL = "data:" + mime + ";base64," + data
+				} else {
+					// Keep the existing Chat-style encoding for compatible endpoints.
+					audio.InputAudio = &chatInputAudio{Data: data, Format: provider.AudioFormat(part.MIME)}
+				}
+				out = append(out, audio)
 			}
 		}
 	}
 	return out
 }
 
-func responsesRequestBody(req provider.Request) responsesRequest {
+func responsesRequestBody(req provider.Request, audioURL bool) responsesRequest {
 	body := responsesRequest{
 		Model:   req.Model,
 		Stream:  true,
@@ -514,7 +519,7 @@ func responsesRequestBody(req provider.Request) responsesRequest {
 		body.Instructions = req.System
 	}
 	for _, msg := range req.Messages {
-		body.Input = append(body.Input, responsesInputsFor(msg)...)
+		body.Input = append(body.Input, responsesInputsFor(msg, audioURL)...)
 	}
 	body.Input = sanitizeResponsesToolInputs(body.Input)
 	if len(req.Tools) > 0 {
@@ -533,6 +538,6 @@ func responsesRequestBody(req provider.Request) responsesRequest {
 
 // ResponsesRequestInput uses the same projection and sanitization as the HTTP request.
 func ResponsesRequestInput(req provider.Request) provider.WireInput {
-	body := responsesRequestBody(req)
+	body := responsesRequestBody(req, true)
 	return provider.WireInput{System: body.Instructions, Messages: body.Input, Tools: body.Tools}
 }

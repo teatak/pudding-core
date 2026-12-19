@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -33,8 +34,8 @@ var liveOperations = map[string]liveOperation{
 	tool.SessionRead:       {"Read recent text of one conversation explicitly identified by the user. Resolve ambiguity first.", "session_id", nil},
 	tool.WebSearch:         {"Search the web for a single fact, with sources.", "query", nil},
 	tool.WebFetch:          {"Read a short excerpt from a specific public web page.", "url", nil},
-	tool.CameraCapture:     {"Take ONE camera photo only on explicit request. Set inspect=true only when asked to look at or describe it. Otherwise just show it in chat.", "", nil},
-	tool.DesktopScreenshot: {"Take ONE screenshot only on explicit request. Set inspect=true only when asked to look at or describe it. Otherwise just show it in chat.", "display", nil},
+	tool.CameraCapture:     {"Take ONE camera photo only on explicit request. Set inspect=true only when asked to look at or describe it. Otherwise it is displayed locally in the call and chat.", "", nil},
+	tool.DesktopScreenshot: {"Take ONE screenshot only on explicit request. Set inspect=true only when asked to look at or describe it. Otherwise it is displayed locally in the call and chat.", "display", nil},
 	tool.MediaRead:         {"Look at a requested existing image in this conversation. Omit attachmentKey for the most recent image. Never recapture.", "attachmentKey", nil},
 	tool.ArtifactList:      {"Find Studio items by kind.", "kind", nil},
 	tool.PageRead:          {"Read a short excerpt of a specific mounted page.", "item_id offset", nil},
@@ -202,6 +203,55 @@ func (e *Engine) CallAssistantLiveTool(ctx context.Context, sessionID, name, spe
 	}
 	result, err := e.runDirectTool(ctx, sessionID, "", name, mustJSON(input), speech)
 	return result, inspect, err
+}
+
+// Live media must work while a handoff is running or awaiting approval. Dispatch
+// through the ordinary session policy and plugin checks, then commit a completed
+// entry atomically. Never replace e.running, consume steers or drain the queue.
+func (e *Engine) runLiveMedia(ctx context.Context, mode store.AgentMode, allowed []provider.ToolDef, call tool.Call, clientID, speech string) (tool.Result, error) {
+	var parts turnPartAccumulator
+	dispatch := func(op tool.Call) tool.Result {
+		parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: op.CallID, Name: op.Name, ArgsDelta: string(op.Args)})
+		result, next, _ := e.dispatchToolCall(ctx, mode, allowed, nil, op)
+		mode = next
+		if result.CallID == "" {
+			result.CallID = op.CallID
+		}
+		if result.ModelOutput == nil {
+			if def, ok := providerToolDefinition(allowed, op.Name); ok {
+				result.ModelOutput = def.ModelOutput
+			}
+		}
+		// The result owns the chat attachment. Live delivers requested frames
+		// separately; don't inject them into the background model's context.
+		parts.AppendToolResult(result)
+		return result
+	}
+	var result tool.Result
+	if call.Name != tool.MediaRead && !tool.HasDefinition(allowed, call.Name) && e.plugins != nil {
+		// Capture is optional and lazy. Never expose a general loader to Live.
+		result = dispatch(tool.Call{SessionID: call.SessionID, TurnID: call.TurnID, CallID: store.NewID("call"), Name: tool.PluginLoad, Args: mustJSON(map[string]string{"plugin_id": plugin.BuiltinCaptureID})})
+		if result.Ok {
+			var err error
+			allowed, err = e.toolDefinitions(ctx, call.SessionID, mode)
+			if err != nil {
+				return tool.Result{}, err
+			}
+			result = dispatch(call)
+		}
+	} else {
+		result = dispatch(call)
+	}
+	note, err := e.store.RecordAssistantCall(context.WithoutCancel(ctx), store.WidgetNoticeInput{
+		SessionID: call.SessionID, ClientMessageID: clientID, Text: speech, AssistantParts: parts.UncommittedParts(),
+	})
+	if err != nil {
+		return tool.Result{}, err
+	}
+	if note.Event != nil {
+		e.hub.Publish(*note.Event)
+	}
+	return result, nil
 }
 
 // Live only needs to know where the user must act, never the approval payload

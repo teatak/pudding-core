@@ -1971,6 +1971,8 @@ type BeginTurnResult struct {
 type WidgetNoticeInput struct {
 	SessionID, ClientMessageID, Text string
 	Metadata                         json.RawMessage
+	// A completed Live media operation can include its tool call and result.
+	AssistantParts []ContentPart
 }
 type WidgetNoticeResult struct {
 	Message *Message

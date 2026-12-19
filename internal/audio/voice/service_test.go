@@ -517,6 +517,45 @@ func (v *liveDetector) Reset()                          {}
 func (v *liveDetector) Close()                          { v.closed = true }
 func testLiveDetector(context.Context) (LiveVAD, error) { return &liveDetector{speech: true}, nil }
 
+func TestLiveFirstReplySuppressesEchoWithoutReplayingIt(t *testing.T) {
+	now := time.Now()
+	detector := &liveDetector{}
+	gate := liveGate{vad: detector}
+	gate.filter([]byte{1, 2}, now, 0, false)
+	gate.firstReply(now)
+	detector.speech = true // even an echo classified as speech must stay local
+	for _, delay := range []time.Duration{0, 480 * time.Millisecond} {
+		got := gate.filter([]byte{3, 4}, now.Add(delay), 0.1, true)
+		if !bytes.Equal(got, []byte{0, 0}) {
+			t.Fatalf("expected same length silence, got %x", got)
+		}
+	}
+	if got := gate.filter([]byte{5, 6}, now.Add(500*time.Millisecond), 0.1, true); !bytes.Equal(got, []byte{5, 6}) {
+		t.Fatalf("lost speech or replayed protected audio: %x", got)
+	}
+	if got := gate.filter([]byte{1, 2}, now.Add(600*time.Millisecond), 0.002, true); !bytes.Equal(got, []byte{1, 2}) {
+		t.Fatal("clipped a quiet syllable during the interruption")
+	}
+
+	for _, tc := range []struct {
+		at      time.Duration
+		playing bool
+		level   float64
+	}{
+		{time.Second, true, 0.05},      // clear voice during playback
+		{time.Second, false, 0.002},    // playback ended
+		{2 * time.Second, true, 0.002}, // even a long first answer must release the guard
+	} {
+		gate.firstReply(now)
+		if got := gate.filter([]byte{1, 2}, now.Add(800*time.Millisecond), 0.008, true); !bytes.Equal(got, []byte{0, 0}) {
+			t.Fatalf("sent residual echo after warm-up: %x", got)
+		}
+		if got := gate.filter([]byte{3, 4}, now.Add(tc.at), tc.level, tc.playing); !bytes.Equal(got, []byte{3, 4}) {
+			t.Fatalf("missing speech after soft guard: %+v %x", tc, got)
+		}
+	}
+}
+
 func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	ctx := context.Background()
 	drv, _ := testInputBackend()
@@ -587,6 +626,10 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no render reference")
+	}
+	drv.handler(pcm)
+	if !bytes.Equal(<-call.Input(), pcm.Data) {
+		t.Fatal("connection chime blocked the user's opening words")
 	}
 	call.Interrupt()
 	call.Close()

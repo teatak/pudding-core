@@ -8,6 +8,65 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
+func TestLiveThinkingAndAsyncTools(t *testing.T) {
+	if ValidThinkingLevel("turbo") {
+		t.Fatal("accepted unknown thinking level")
+	}
+	for _, model := range []string{"gemini-live-1", "gemini-4-live"} {
+		for level, want := range map[string]string{"": "MEDIUM", "minimal": "", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"} {
+			if !ValidThinkingLevel(level) {
+				t.Fatalf("rejected level %q", level)
+			}
+			c := New("test", model, "Bodi", level)
+			if err := c.AddTool("capture", "Take photo", json.RawMessage(`{"type":"object"}`)); err != nil {
+				t.Fatal(err)
+			}
+			for _, handle := range []string{"", "resume"} {
+				raw, err := json.Marshal(c.setup("", "", handle))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wire struct {
+					Setup struct {
+						GenerationConfig struct {
+							ThinkingConfig *struct{ ThinkingLevel string }
+						}
+						Tools []struct {
+							FunctionDeclarations []struct{ Name, Behavior string }
+						}
+					}
+				}
+				if err := json.Unmarshal(raw, &wire); err != nil {
+					t.Fatal(err)
+				}
+				thinking := wire.Setup.GenerationConfig.ThinkingConfig
+				if want == "" && thinking != nil || want != "" && (thinking == nil || thinking.ThinkingLevel != want) {
+					t.Fatalf("wrong thinking config %v for %s/%q", thinking, model, level)
+				}
+				wantBehavior := ""
+				if want != "" {
+					wantBehavior = "NON_BLOCKING"
+				}
+				names := map[string]bool{}
+				for _, group := range wire.Setup.Tools {
+					for _, fn := range group.FunctionDeclarations {
+						names[fn.Name] = true
+						if fn.Behavior != wantBehavior {
+							t.Fatalf("%s/%q: wrong behavior %q for %s", model, level, fn.Behavior, fn.Name)
+						}
+					}
+				}
+				if !names["capture"] || !names["handoff"] || !names["end_call"] {
+					t.Fatalf("missing tools %v", names)
+				}
+			}
+			if _, ok := c.generation()["thinkingConfig"]; ok {
+				t.Fatal("call thinking leaked into preview")
+			}
+		}
+	}
+}
+
 func TestLiveOnlyUsesDirectGoogleProfilesAndExplicitContext(t *testing.T) {
 	p := &store.ProviderProfile{Protocol: "google", APIKey: "test-api-secret"}
 	if !Eligible(p) {
@@ -34,7 +93,7 @@ func TestLiveOnlyUsesDirectGoogleProfilesAndExplicitContext(t *testing.T) {
 	if len(seen) != 70 || len(Voices()) != 10 {
 		t.Fatal("incomplete featured voice list")
 	}
-	client := New("test-api-secret", "gemini-4-live", "")
+	client := New("test-api-secret", "gemini-4-live", "", "")
 	defaults, err := json.Marshal(client.setup("", "", ""))
 	if err != nil || !strings.Contains(string(defaults), "小布") || !strings.Contains(string(defaults), "Puddy") {
 		t.Fatal("a new assistant should know its default names")
@@ -44,7 +103,7 @@ func TestLiveOnlyUsesDirectGoogleProfilesAndExplicitContext(t *testing.T) {
 		t.Fatal("a custom name should replace the defaults")
 	}
 	for _, model := range []string{"gemini-4-live", "gemini-live-1"} {
-		c := New("test-api-secret", model, "Bodi")
+		c := New("test-api-secret", model, "Bodi", "")
 		for _, history := range []string{"", "remember the weather"} {
 			raw, err := json.Marshal(c.setup("Puddy", history, ""))
 			if err != nil {

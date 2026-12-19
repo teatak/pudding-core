@@ -133,6 +133,8 @@ type liveDialogue struct {
 	done                        <-chan liveToolResult
 	work                        []*liveWork
 	notices                     []liveNotice
+	pages                       map[string]string
+	pageID                      int
 	poll                        <-chan []liveProgress
 	nextPoll                    time.Time
 }
@@ -152,6 +154,15 @@ func (d *liveDialogue) resetUtterance() {
 // function call are independent streams and can arrive in either order.
 func (a *assistantCall) update(ctx context.Context, ev live.Event) []live.FunctionResult {
 	d := &a.dialogue
+	// An intermediate utterance can be followed by tools and another answer.
+	// Do not let a queued work notice reset this speaker's authorization then.
+	switch {
+	case ev.ServerContent.Interrupted, ev.VoiceActivity.Type == "ACTIVITY_START", ev.InteractionDone():
+		a.state.Thinking = false
+	case ev.ServerContent.InteractionStatus == "IN_PROGRESS":
+		// The interrupted segment can finish after the speaker has started again.
+		a.state.Thinking = !d.listening || d.stopped
+	}
 	if d.hangup != nil {
 		return nil
 	}
@@ -217,13 +228,36 @@ func (a *assistantCall) update(ctx context.Context, ev live.Event) []live.Functi
 
 func (a *assistantCall) tool(ctx context.Context, call live.FunctionCall, text string) live.FunctionResult {
 	d := &a.dialogue
-	var args struct{ Query, Discussion string }
+	var args struct{ Query, Discussion, Cursor string }
 	if d.hangup != nil || (len(call.Args) > 0 && json.Unmarshal(call.Args, &args) != nil) {
 		return d.reply(call, nil, true)
 	}
 	if call.Name == "lookup" {
 		info, err := a.background(ctx, nil, strings.TrimSpace(args.Query))
+		if err == nil && len(d.work) > 0 {
+			var pending []map[string]string
+			for _, w := range d.work {
+				for _, item := range w.activities {
+					pending = append(pending, map[string]string{"request": w.request, "status": item.Status})
+				}
+			}
+			info["pendingInThisCall"] = pending
+		}
 		return d.reply(call, info, err != nil)
+	}
+	if call.Name == "read_result" && !d.handled {
+		d.handled = true
+		text, ok := d.pages[args.Cursor]
+		if !ok {
+			return d.reply(call, map[string]any{"error": "no_result_page", "message": "No such continuation is available. Do not guess the missing text or resubmit the request."}, false)
+		}
+		delete(d.pages, args.Cursor)
+		answer, next := d.resultPage(text)
+		result := map[string]any{"answer": answer}
+		if next != "" {
+			result["next"] = next
+		}
+		return d.reply(call, result, false)
 	}
 	if call.Name == "end_call" && !d.handled {
 		d.hangup = &liveHangup{requested: time.Now()}
@@ -245,21 +279,28 @@ func (a *assistantCall) tool(ctx context.Context, call live.FunctionCall, text s
 		a.state.Receipt = "failed"
 		return d.reply(call, nil, true)
 	}
+	status := string(store.TurnRunning)
 	a.state.Receipt = "submitted"
 	if res.Queued {
+		status = string(store.QueuedInputQueued)
 		a.state.Receipt = "queued"
 	}
 	if res.TurnID != "" {
 		a.state.TurnIDs = append(a.state.TurnIDs, res.TurnID)
 	}
-	d.work = append(d.work, &liveWork{clientID: clientID, turnID: res.TurnID, request: liveExcerpt(text, 120)})
+	w := &liveWork{clientID: clientID, turnID: res.TurnID, request: liveExcerpt(text, 120)}
+	w.activities = []liveActivity{w.activity(a.sessionID, status)}
+	d.work = append(d.work, w)
 	d.requests = append(d.requests, liveExcerpt(text, 320))
-	return d.reply(call, map[string]any{"status": a.state.Receipt, "completed": false}, false)
+	return d.reply(call, map[string]any{
+		"status": a.state.Receipt, "completed": false,
+		"message": "Acknowledge submission in one short sentence, then stop. The result will arrive in [WORK_UPDATE]. Do not perform this task yourself, predict an answer or claim it is finished. New conversation and camera, screenshot and image tools remain available.",
+	}, false)
 }
 
 func (d *liveDialogue) reply(call live.FunctionCall, result map[string]any, failed bool) live.FunctionResult {
 	if failed {
-		result = map[string]any{"error": "unconfirmed", "message": "Ask for clarification or check the desktop. Do not retry automatically."}
+		result = map[string]any{"error": "unconfirmed", "message": "No confirmed result. Ask for clarification or check the desktop. Do not guess why or retry automatically."}
 	}
 	msg := live.FunctionResult{ID: call.ID, Name: call.Name, Response: result}
 	if d.results == nil {
@@ -272,9 +313,9 @@ func (d *liveDialogue) reply(call live.FunctionCall, result map[string]any, fail
 // After releasing the devices, only consume notes from this connection.
 // Ignore ordinary tools, late audio and any attempted task submissions.
 func finishCallNotes(ctx context.Context, socket *live.Socket, events <-chan live.Event, failure <-chan error) string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	if socket.SendText(ctx, "[CALL_END] Use call_notes once, silently. In 1-3 concise sentences in the user's language, summarize only topics actually discussed on this call, decisions and unresolved questions. Do not report requests as completed or memory as saved. Do not include earlier background.") != nil {
+	if socket.SendText(ctx, "[CALL_END] This voice call has ended. Call the call_notes function now with a 1-3 sentence summary in the user's language. Include only this call's topics, decisions, constraints and open questions. Distinguish requested tasks from confirmed outcomes. Do not infer a device failure from a missing image. Exclude earlier history. Use no other tools.") != nil {
 		return ""
 	}
 	for {

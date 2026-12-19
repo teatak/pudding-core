@@ -29,12 +29,35 @@ type LiveVAD interface {
 // Keep the input clock running for server turn detection. Replay just the
 // onset once Silero confirms speech, never the whole stretch of background.
 type liveGate struct {
-	vad   LiveVAD
-	onset []byte
+	vad          LiveVAD
+	onset        []byte
+	protectUntil time.Time
 }
 
-func (g *liveGate) filter(pcm []byte) []byte {
+// Let WebRTC settle on the first reply. Keep the uplink clock running and
+// never let protected samples come back through the VAD onset buffer.
+func (g *liveGate) firstReply(now time.Time) {
+	g.protectUntil = now.Add(500 * time.Millisecond)
+	g.onset = nil
+	g.vad.Reset()
+}
+
+func (g *liveGate) filter(pcm []byte, now time.Time, level float64, playing bool) []byte {
+	if now.Before(g.protectUntil) {
+		clear(pcm)
+		return pcm
+	}
 	if g.vad.Speech(pcm) {
+		// A faint echo can still open Silero just after warm-up. Only require
+		// stronger speech to start the first interruption, never to sustain it.
+		if !g.protectUntil.IsZero() {
+			if playing && now.Before(g.protectUntil.Add(1500*time.Millisecond)) && level < 0.02 {
+				g.onset = nil
+				clear(pcm)
+				return pcm
+			}
+			g.protectUntil = time.Time{}
+		}
 		if len(g.onset) == 0 {
 			return pcm
 		}
@@ -70,9 +93,10 @@ type LiveStream struct {
 	outputLevel        atomic.Int64
 	mu                 sync.Mutex
 	buffer             bytes.Buffer
+	chimeBytes         int
 	wake               chan struct{}
 	flushing           bool
-	playing            bool
+	playing            atomic.Bool
 	output             *resample.Linear
 }
 
@@ -145,11 +169,12 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 		if l.paused || ctx.Err() != nil || len(l.changed) > 0 {
 			return
 		}
-		l.level.Store(int64(pcmRMSLevel(processed) * inputLevelScale))
+		level := pcmRMSLevel(processed)
+		l.level.Store(int64(level * inputLevelScale))
 		data := l.inputResampler.Process(processed.Data)
 		if len(data) > 0 {
 			select {
-			case l.input <- l.gate.filter(data):
+			case l.input <- l.gate.filter(data, time.Now(), level, l.playing.Load()):
 			default:
 			} // never block PortAudio on network I/O
 		}
@@ -195,12 +220,16 @@ func (l *LiveStream) Pause(paused bool) {
 func (l *LiveStream) Levels() (float64, float64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return float64(l.level.Load()) / inputLevelScale, float64(l.outputLevel.Load()) / inputLevelScale, l.playing || l.buffer.Len() > 0
+	return float64(l.level.Load()) / inputLevelScale, float64(l.outputLevel.Load()) / inputLevelScale, l.playing.Load() || l.buffer.Len() > 0
 }
 
 func (l *LiveStream) Play(data []byte, finish bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.enqueueLocked(data, finish)
+}
+
+func (l *LiveStream) enqueueLocked(data []byte, finish bool) error {
 	// An audio response may arrive faster than playback. Bound buffered PCM,
 	// but keep WebSocket reads independent so barge-in can drop it immediately.
 	if l.buffer.Len() > l.service.driver.OutputFormat().BytesPerSecond()*20 {
@@ -220,6 +249,7 @@ func (l *LiveStream) Interrupt() {
 	defer l.mu.Unlock()
 	l.playbackGeneration.Add(1)
 	l.buffer.Reset()
+	l.chimeBytes = 0
 	l.output.Reset()
 	l.flushing = false
 }
@@ -231,7 +261,10 @@ func (l *LiveStream) Chime() {
 		v := math.Sin(2*math.Pi*740*float64(i)/24000) * math.Sin(math.Pi*float64(i)/n)
 		binary.LittleEndian.PutUint16(data[i*2:], uint16(int16(v*2600)))
 	}
-	_ = l.Play(data, true)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_ = l.enqueueLocked(data, true)
+	l.chimeBytes = l.buffer.Len()
 }
 
 func (l *LiveStream) playback() {
@@ -244,10 +277,11 @@ func (l *LiveStream) playback() {
 		period = d.PeriodMillis()
 	}
 	buf := make([]byte, format.BytesPerSecond()*period/1000)
+	firstReply := true
 	for l.ctx.Err() == nil {
 		l.mu.Lock()
 		if l.buffer.Len() == 0 || l.buffer.Len() < len(buf) && !l.flushing {
-			l.playing = false
+			l.playing.Store(false)
 			l.outputLevel.Store(0)
 			l.mu.Unlock()
 			select {
@@ -257,13 +291,16 @@ func (l *LiveStream) playback() {
 				continue
 			}
 		}
-		l.playing = true
+		l.playing.Store(true)
 		generation := l.playbackGeneration.Load()
 		n, _ := l.buffer.Read(buf)
+		reply := n > l.chimeBytes
+		l.chimeBytes = max(0, l.chimeBytes-n)
 		clear(buf[n:])
 		l.mu.Unlock()
 		f := frame.PCM16{Format: format, Data: buf, Timestamp: time.Now()}
-		l.outputLevel.Store(int64(pcmRMSLevel(f) * inputLevelScale))
+		level := pcmRMSLevel(f)
+		l.outputLevel.Store(int64(level * inputLevelScale))
 		// PortAudio detaches both streams while refreshing the device list.
 		// Wait for its watcher to reopen output without discarding the reply.
 		var failedAt time.Time
@@ -286,6 +323,15 @@ func (l *LiveStream) playback() {
 		}
 		if generation != l.playbackGeneration.Load() {
 			continue
+		}
+		// Start once on audible model output, not the chime, leading
+		// silence, or packets still waiting for an output device.
+		const audibleRMS = 0.003 // about -50 dBFS
+		if firstReply && reply && level > audibleRMS {
+			firstReply = false
+			l.captureMu.Lock()
+			l.gate.firstReply(time.Now())
+			l.captureMu.Unlock()
 		}
 		if s.aec != nil {
 			if err := s.aec.PushRender(frame.PCM16{Format: s.driver.InputFormat(), Data: ref.Process(buf), Timestamp: f.Timestamp}); err != nil {

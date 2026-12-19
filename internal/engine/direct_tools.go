@@ -7,7 +7,6 @@ import (
 	"log/slog"
 
 	"github.com/teatak/pudding-core/internal/event"
-	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -126,6 +125,14 @@ func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store
 		e.mu.Unlock()
 		return tool.Result{}, err
 	}
+	if speech != "" && (name == tool.CameraCapture || name == tool.DesktopScreenshot || name == tool.MediaRead) {
+		// These operations belong to the call, never to the foreground model turn.
+		e.wg.Add(1)
+		e.mu.Unlock()
+		defer e.wg.Done()
+		defer context.AfterFunc(e.auxCtx, cancel)()
+		return e.runLiveMedia(turnCtx, mode, allowed, call, clientID, speech)
+	}
 	_, err = e.store.BeginTurn(turnCtx, store.BeginTurnInput{
 		SessionID: sessionID, TurnID: call.TurnID, UserMessageID: store.NewID("msg"),
 		ClientMessageID: clientID, UserText: userText,
@@ -170,18 +177,6 @@ func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store
 		e.wakeForAssistantTasks()
 	}()
 
-	// Capture is optional and lazy. Never expose a general plugin loader to Live.
-	if speech != "" && (name == tool.CameraCapture || name == tool.DesktopScreenshot) && !tool.HasDefinition(allowed, name) && e.plugins != nil {
-		load := tool.Call{SessionID: sessionID, TurnID: call.TurnID, CallID: store.NewID("call"), Name: tool.PluginLoad, Args: mustJSON(map[string]string{"plugin_id": plugin.BuiltinCaptureID})}
-		result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, load)
-		if callErr != nil || !result.Ok {
-			return result, callErr
-		}
-		allowed, err = e.toolDefinitions(turnCtx, sessionID, mode)
-		if err != nil {
-			return tool.Result{}, err
-		}
-	}
 	result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, call)
 	if callErr != nil || !result.Ok || call.Name != tool.CommandRun {
 		return result, callErr

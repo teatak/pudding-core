@@ -67,7 +67,7 @@ func (s *Server) previewAssistantLive(c *cart.Context) error {
 	if err != nil || !live.Eligible(p) {
 		return s.liveCredentialError(c, err)
 	}
-	pcm, err := live.New(p.APIKey, in.Model, in.Voice).Preview(ctx, in.Language)
+	pcm, err := live.New(p.APIKey, in.Model, in.Voice, "minimal").Preview(ctx, in.Language)
 	if err != nil {
 		return badRequest(c, err.Error())
 	}
@@ -77,33 +77,50 @@ func (s *Server) previewAssistantLive(c *cart.Context) error {
 }
 
 type liveState struct {
-	ID            string   `json:"id"`
-	Phase         string   `json:"phase"`
-	Error         string   `json:"error,omitempty"`
-	Seconds       int      `json:"seconds"`
-	Muted         bool     `json:"muted"`
-	DeviceChanged bool     `json:"deviceChanged,omitempty"`
-	Speaking      bool     `json:"speaking"`
-	Level         float64  `json:"level"`
-	User          string   `json:"user"`
-	Answer        string   `json:"answer"`
-	Receipt       string   `json:"receipt"`
-	TurnIDs       []string `json:"turnIDs,omitempty"`
+	ID            string             `json:"id"`
+	Phase         string             `json:"phase"`
+	Error         string             `json:"error,omitempty"`
+	Seconds       int                `json:"seconds"`
+	Muted         bool               `json:"muted"`
+	DeviceChanged bool               `json:"deviceChanged,omitempty"`
+	Speaking      bool               `json:"speaking"`
+	Thinking      bool               `json:"thinking,omitempty"`
+	Level         float64            `json:"level"`
+	User          string             `json:"user"`
+	Answer        string             `json:"answer"`
+	Receipt       string             `json:"receipt"`
+	TurnIDs       []string           `json:"turnIDs,omitempty"`
+	Activities    []liveActivity     `json:"activities,omitempty"`
+	NewCaptures   []store.Attachment `json:"newCaptures,omitempty"`
 }
 
 type assistantCall struct {
-	server    *Server
-	sessionID string
-	cancel    context.CancelFunc
-	controls  chan string
-	connected atomic.Bool
-	end       chan struct{}
-	keepNotes bool
-	resume    string
-	state     liveState
-	started   time.Time
-	dialogue  liveDialogue
-	emit      func(liveState) error
+	server     *Server
+	sessionID  string
+	cancel     context.CancelFunc
+	controls   chan string
+	connected  atomic.Bool
+	end        chan struct{}
+	keepNotes  bool
+	resume     string
+	state      liveState
+	started    time.Time
+	dialogue   liveDialogue
+	writeState func(liveState) error
+}
+
+// The local stream is ordered and lasts for the entire call, including Gemini
+// reconnects. Send each new attachment once, not on every audio level update.
+func (a *assistantCall) emit() error {
+	state := a.state
+	for _, w := range a.dialogue.work {
+		state.Activities = append(state.Activities, w.activities...)
+	}
+	if err := a.writeState(state); err != nil {
+		return err
+	}
+	a.state.NewCaptures = nil
+	return nil
 }
 
 func (s *Server) controlAssistantLive(c *cart.Context) error {
@@ -149,10 +166,10 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		return nil
 	}
 	var in struct {
-		SessionID, ProfileID, ReplaceOwner, Model, Voice string
-		History, KeepNotes                               bool
+		SessionID, ProfileID, ReplaceOwner, Model, Voice, ThinkingLevel string
+		History, KeepNotes                                              bool
 	}
-	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidVoice(in.Voice) {
+	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidVoice(in.Voice) || !live.ValidThinkingLevel(in.ThinkingLevel) {
 		return badRequest(c, "invalid_input")
 	}
 	ctx, cancel := context.WithCancel(c.Request.Context())
@@ -184,7 +201,7 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	c.Response.Header().Set("Cache-Control", "no-store")
 	c.Response.Header().Set("Content-Type", "application/x-ndjson")
 	encoder := json.NewEncoder(c.Response)
-	call.emit = func(state liveState) error {
+	call.writeState = func(state liveState) error {
 		if err := encoder.Encode(state); err != nil {
 			cancel()
 			return err
@@ -192,14 +209,15 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		c.Response.Flush()
 		return nil
 	}
-	if call.emit(call.state) != nil {
+	if call.emit() != nil {
 		return nil
 	}
-	err = call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice), snapshot, in.History, in.ReplaceOwner)
+	err = call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel), snapshot, in.History, in.ReplaceOwner)
 	if call.state.Phase != "summarizing" && !call.started.IsZero() {
 		call.state.Seconds = int(time.Since(call.started).Seconds())
 	}
 	call.state.Phase = "ended"
+	call.state.Thinking = false
 	call.state.Speaking = false
 	call.state.Level = 0
 	if ctx.Err() == nil && err != nil {
@@ -221,7 +239,7 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 			call.state.Error = "live_record"
 		}
 	}
-	return call.emit(call.state)
+	return call.emit()
 }
 
 func (a *assistantCall) run(ctx context.Context, service *voice.Service, client *live.Client, snapshot *store.AssistantSnapshot, history bool, replace string) error {
@@ -283,9 +301,10 @@ func (a *assistantCall) run(ctx context.Context, service *voice.Service, client 
 		}
 		retry++
 		a.state.Phase = "reconnecting"
+		a.state.Thinking = false
 		a.state.Speaking = false
 		a.state.Level = 0
-		if err = a.emit(a.state); err != nil {
+		if err = a.emit(); err != nil {
 			return err
 		}
 		select {
@@ -313,7 +332,7 @@ func (h *liveHangup) observe(ev live.Event) {
 		}
 	}
 	if ev.ServerContent.TurnComplete {
-		h.complete = true
+		h.complete = ev.InteractionDone()
 	}
 }
 
@@ -349,7 +368,7 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 	quietAfter := time.Now()
 	skipOutput := false
 	newOutput := true
-	if err := a.emit(a.state); err != nil {
+	if err := a.emit(); err != nil {
 		return err
 	}
 	finish := func() error {
@@ -360,7 +379,8 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			a.state.Speaking = false
 			a.state.Level = 0
 			a.state.Phase = "summarizing"
-			if a.emit(a.state) == nil {
+			a.state.Thinking = false
+			if a.emit() == nil {
 				a.dialogue.summary = finishCallNotes(ctx, socket, events, failure)
 			}
 		}
@@ -387,7 +407,7 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 		case progress := <-d.poll:
 			a.applyWork(progress)
 		case result := <-d.done:
-			reply := d.finishDirect(result)
+			reply := a.finishDirect(result)
 			replies := append([]live.FunctionResult{reply}, a.update(ctx, live.Event{})...)
 			if err := socket.Results(ctx, replies); err != nil {
 				return err
@@ -404,7 +424,7 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				if speaking || input > 0.05 {
 					quietAfter = now.Add(600 * time.Millisecond)
 				}
-				if len(d.notices) > 0 && d.done == nil && newOutput && (!d.listening || d.stopped) && now.After(quietAfter) {
+				if len(d.notices) > 0 && d.done == nil && newOutput && !a.state.Thinking && (!d.listening || d.stopped) && now.After(quietAfter) {
 					// A notification is not a new utterance or authorization.
 					d.hasPriorSpeech = d.hasPriorSpeech || d.stopped
 					d.resetUtterance()
@@ -420,7 +440,7 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			if speaking {
 				a.state.Level = output
 			}
-			if err := a.emit(a.state); err != nil {
+			if err := a.emit(); err != nil {
 				return err
 			}
 		case cmd := <-a.controls:
@@ -428,7 +448,7 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				continue
 			}
 			if cmd == "interrupt" {
-				skipOutput = !newOutput
+				skipOutput = !newOutput || a.state.Thinking
 				audio.Interrupt()
 			} else {
 				a.state.Muted = cmd == "mute"
@@ -464,6 +484,9 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				skipOutput = false
 				newOutput = true
 			}
+			if ev.VoiceActivity.Type == "ACTIVITY_START" {
+				skipOutput = false
+			}
 			if results := a.update(ctx, ev); len(results) > 0 {
 				if a.dialogue.hangup != nil {
 					audio.Pause(true)
@@ -497,13 +520,16 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 					}
 				}
 			}
+			// Flush every spoken segment, but a local Stop applies to the whole answer.
 			if content.TurnComplete {
 				if !skipOutput {
 					if err := audio.Play(nil, true); err != nil {
 						return err
 					}
 				}
-				skipOutput = false
+				if ev.InteractionDone() {
+					skipOutput = false
+				}
 				newOutput = true
 			}
 		}

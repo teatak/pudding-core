@@ -46,6 +46,12 @@ func (s *Store) recordNotice(ctx context.Context, in store.WidgetNoticeInput, ki
 		if err := insertMessageTx(ctx, tx, msg); err != nil {
 			return err
 		}
+		if len(in.AssistantParts) != 0 {
+			turn := &store.Turn{ID: tid, SessionID: in.SessionID}
+			if _, err := appendTurnOutputSegmentsTx(ctx, tx, turn, msg.TurnIndex, store.AssistantOutputSegments(in.AssistantParts), false, now, false); err != nil {
+				return err
+			}
+		}
 		ev := &event.Event{SessionID: in.SessionID, Kind: kind, TurnID: tid, UserMessageID: msg.ID, ClientMessageID: in.ClientMessageID}
 		if err := insertEventTx(ctx, tx, ev); err != nil {
 			return err

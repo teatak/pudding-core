@@ -7,7 +7,7 @@
 | 厂商 | 预设变化 | 官方依据 |
 | --- | --- | --- |
 | DeepSeek | 维持 `deepseek-flash`（V4.1-Flash-1017，支持图像）与 `deepseek-v4-pro`（纯文本）；1M 上下文、384K 输出，支持 Responses / OpenAI / Anthropic | [模型说明](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)、[Responses API](https://api-docs.deepseek.com/zh-cn/api/create-response/) |
-| OpenAI | Responses 增加 `gpt-6.3-astra`（工具调用继续限定 Responses；直连暂不标音频因 Responses 内联音频格式待适配）；保留 `gpt-6.2-astra`、`gpt-6-astra` 与 Sol/Terra/Luna 及 5.6/5.5/5.4 系列 | [模型目录](https://developers.openai.com/api/docs/models)、[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
+| OpenAI | Responses 增加 `gpt-6.3-astra`（支持工具调用和[原音输入](https://developers.openai.com/api/docs/guides/audio-understanding)，录音以 WAV 数据 URL 发送）；保留 `gpt-6.2-astra`、`gpt-6-astra` 与 Sol/Terra/Luna 及 5.6/5.5/5.4 系列 | [模型目录](https://developers.openai.com/api/docs/models)、[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
 | Anthropic | 对齐官方直连 API ID 连字符写法：`claude-fable-5-2`、`claude-opus-5-5`、`claude-opus-5`、`claude-sonnet-5-5`、`claude-haiku-5-5`（保留易读显示名与 1M/128K 限额） | [模型目录](https://platform.claude.com/docs/en/models/overview)、[ID 规范](https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions) |
 | Gemini | 移除将于 2026-12-15 下线并自动路由至 Carbon 的 `gemini-4-argon`；保留 `gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-3.8-flash` | [模型目录](https://ai.google.dev/gemini-api/docs/models)、[下线计划](https://ai.google.dev/gemini-api/docs/deprecations) |
 | Qwen | 增加 `qwen4-35b-a3b`；将 `qwen4-max` 与 `qwen4-35b-a3b` 输出上限对齐官方思考模式 262,144；保留 `qwen3.8-flash`、`qwen3.8-max` | [更新记录](https://help.aliyun.com/zh/model-studio/newly-released-models)、[Qwen4-Max](https://help.aliyun.com/zh/model-studio/qwen4-max)、[Qwen4-35B-A3B](https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b) |
@@ -18,7 +18,7 @@
 
 同一模型的能力与限额跨协议共享；输出限制直接放在 `limits.maxOutputTokens`，由适配器转换为协议字段。预设和模型导入均不再指定 `temperature=0.2`，遵循供应商默认采样行为；用户可关闭“使用供应商默认”后通过滑块设置温度，重新开启则移除温度参数。
 
-Astra 的工具调用要求 Responses，所以仅加入 Responses 模板。MiMo 包含 V2.6 Flash / Pro / Pro Ultraspeed；Buzz/Ollama 继续动态发现模型。
+Astra 的工具调用要求 Responses，所以仅加入 Responses 模板。已有 OpenAI 直连配置可在 `gpt-6.3-astra` 的模型能力中开启音频。Codex 使用的 [ChatGPT 套餐授权](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) 不接受音频输入，录音仍走转写。MiMo 包含 V2.6 Flash / Pro / Pro Ultraspeed；Buzz/Ollama 继续动态发现模型。
 
 ## MiMo V2.6（2026-09-22）
 

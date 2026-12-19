@@ -20,9 +20,10 @@ import (
 // Slow tools and permission prompts must not block sending PCM, interruption,
 // or hang-up. Only the websocket loop mutates dialogue and writes responses.
 type liveToolResult struct {
-	call  live.FunctionCall
-	data  map[string]any
-	frame []byte
+	call     live.FunctionCall
+	data     map[string]any
+	frame    []byte
+	captures []store.Attachment
 }
 
 func (a *assistantCall) prepareTools(ctx context.Context, client *live.Client) error {
@@ -58,13 +59,14 @@ func (a *assistantCall) startDirect(ctx context.Context, call live.FunctionCall,
 	}
 	d.called[directKey(call)] = true
 	go func() {
-		data, frame := a.server.runLiveTool(ctx, a.sessionID, call, text)
-		done <- liveToolResult{call, data, frame}
+		done <- a.server.runLiveTool(ctx, a.sessionID, call, text)
 	}()
 }
 
-func (d *liveDialogue) finishDirect(result liveToolResult) live.FunctionResult {
+func (a *assistantCall) finishDirect(result liveToolResult) live.FunctionResult {
+	d := &a.dialogue
 	d.stopTool()
+	a.state.NewCaptures = append(a.state.NewCaptures, result.captures...)
 	reply := d.reply(result.call, result.data, result.data == nil)
 	// Bind the frame to this exact tool response. A realtime video
 	// stream can lag by a turn. Do not keep image bytes in replay state.
@@ -83,40 +85,59 @@ func (d *liveDialogue) stopTool() {
 	}
 }
 
-func (s *Server) runLiveTool(ctx context.Context, sid string, call live.FunctionCall, text string) (map[string]any, []byte) {
+func (s *Server) runLiveTool(ctx context.Context, sid string, call live.FunctionCall, text string) liveToolResult {
+	out := liveToolResult{call: call}
 	r, inspect, err := s.engine.CallAssistantLiveTool(ctx, sid, call.Name, text, call.Args)
 	if err != nil || !r.Ok {
 		// Never send a provider error body, paths or plugin credentials to Live.
 		var failure struct{ Reason string }
 		if errors.Is(err, store.ErrTurnRunning) {
 			failure.Reason = "conversation_busy"
+		} else if call.Name == tool.MediaRead && errors.Is(err, store.ErrNotFound) {
+			failure.Reason = "image_not_found"
 		} else if err == nil {
 			_ = json.Unmarshal([]byte(r.Content), &failure)
 		}
 		if failure.Reason == "" {
 			failure.Reason = "operation_unavailable"
 		}
-		return map[string]any{"error": liveExcerpt(failure.Reason, 80), "message": "Explain that the request could not be completed. Check chat for details. Do not retry or hand off automatically."}, nil
+		message := "Report only the returned error. If the cause is unknown, say so. Do not invent a device fault, retry or hand off automatically."
+		switch failure.Reason {
+		case "conversation_busy":
+			message = "The chat assistant is busy with another task. This operation did not run. Do not retry or hand off automatically."
+		case "image_not_found", "attachment_not_found":
+			message = "No matching image was found. Ask which image to use. Do not claim the camera failed or capture again."
+		}
+		out.data = map[string]any{"error": liveExcerpt(failure.Reason, 80), "message": message}
+		return out
 	}
-	if call.Name == tool.CameraCapture || call.Name == tool.DesktopScreenshot || call.Name == tool.MediaRead {
-		result := map[string]any{"inChat": true, "imageSent": false}
-		if !inspect {
-			return result, nil
-		}
-		if len(r.Attachments) != 1 {
-			result["error"] = "expected_one_image"
-			return result, nil
-		}
-		item := r.Attachments[0]
-		frame, err := liveFrame(s.home, sid, item)
-		if err != nil {
-			result["error"] = "image_unavailable"
-			return result, nil
-		}
-		result["imageSent"] = true
-		return result, frame
+	// Local preview and model inspection are independent. Re-reading an
+	// existing attachment must not create a new photo in this call.
+	if call.Name == tool.CameraCapture || call.Name == tool.DesktopScreenshot {
+		out.captures = r.Attachments
+	} else if call.Name != tool.MediaRead {
+		out.data = liveToolContent(call.Name, r.Content)
+		return out
 	}
-	return liveToolContent(call.Name, r.Content), nil
+	out.data = map[string]any{"inChat": true, "imageSent": false}
+	if !inspect {
+		out.data["message"] = "Capture succeeded. The image is available in the live call and chat. Confirm briefly. Do not capture again."
+		return out
+	}
+	if len(r.Attachments) != 1 {
+		out.data["error"] = "expected_one_image"
+		out.data["message"] = "A single image was required for inspection. No pixels were sent. Do not describe the image or recapture."
+		return out
+	}
+	frame, err := liveFrame(s.home, sid, r.Attachments[0])
+	if err != nil {
+		out.data["error"] = "image_unavailable"
+		out.data["message"] = "The image is in chat but could not be prepared for inspection. Do not describe it or claim the capture failed."
+		return out
+	}
+	out.data["imageSent"] = true
+	out.frame = frame
+	return out
 }
 
 func liveFrame(home, sid string, item store.Attachment) ([]byte, error) {
