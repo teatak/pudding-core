@@ -285,3 +285,63 @@ func TestDirectToolEngineDispatchAndSessionScope(t *testing.T) {
 		t.Fatalf("assistant engine call failed: %+v, %v", result, err)
 	}
 }
+
+func TestAssistantLiveToolsUseSessionScopeWithoutModel(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	runner := tool.NewBuiltinRunner(tool.WithHomeDir(t.TempDir()))
+	defer runner.Close()
+	eng, db := newDirectToolEngine(t, WithTools(runner), WithPlugins(directPluginSource{}))
+	profile, err := db.OpenAssistant(ctx, "Puddy", "configured", "configured-model", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := profile.Assistant.SessionID
+	defs, err := eng.AssistantLiveTools(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{tool.TimeGetCurrent, tool.WeatherGet, tool.AssistantTaskList, tool.AssistantMemory, tool.AssistantProject, tool.ScheduledTask, tool.MediaRead, tool.SessionRead} {
+		if !tool.HasDefinition(defs, name) {
+			t.Errorf("missing %s", name)
+		}
+	}
+	for _, name := range []string{tool.CameraCapture, tool.DesktopScreenshot, tool.WebFetch, tool.AssistantRename, tool.FileWrite, tool.PluginLoad, tool.CommandRun, tool.SessionSend, tool.AssistantTaskDispatch} {
+		if tool.HasDefinition(defs, name) {
+			t.Errorf("unexpected %s", name)
+		}
+	}
+	for _, c := range []struct{ name, args string }{
+		{tool.AssistantMemory, `{"action":"save","content":"hello"}`},
+		{tool.AssistantMemory, `{"action":"search","Action":"delete"}`},
+		{tool.AssistantProject, `{"action":"create","name":"new"}`},
+		{tool.ScheduledTask, `{"action":"run","taskID":"other"}`},
+		{tool.MediaRead, `{"source":"file","path":"private"}`},
+		{tool.HistoryGetMessage, `{"session_id":"other","message_id":"secret"}`},
+		{tool.CommandRun, `{}`}, {tool.PluginLoad, `{"plugin_id":"capture"}`},
+		{tool.WeatherGet, `{}`},
+	} {
+		if _, _, err := eng.CallAssistantLiveTool(ctx, sid, c.name, "question", json.RawMessage(c.args)); !errors.Is(err, errLiveOperation) {
+			t.Fatalf("%s %s allowed: %v", c.name, c.args, err)
+		}
+	}
+	result, inspect, err := eng.CallAssistantLiveTool(ctx, sid, tool.TimeGetCurrent, "What time is it?", json.RawMessage(`{"timezone":"UTC"}`))
+	if err != nil || !result.Ok || inspect || !strings.Contains(result.Content, "UTC") {
+		t.Fatalf("time: %+v %v", result, err)
+	}
+	msgs, err := db.ListMessages(ctx, sid, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	users := 0
+	for _, m := range msgs {
+		if m.Role == store.RoleUser {
+			users++
+			if m.Text != "What time is it?" {
+				t.Fatalf("unexpected user input %q", m.Text)
+			}
+		}
+	}
+	if users != 1 {
+		t.Fatalf("got %d requests for one valid operation", users)
+	}
+}

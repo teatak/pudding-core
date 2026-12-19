@@ -1,8 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -12,12 +15,15 @@ import (
 
 	"github.com/teatak/pudding-core/internal/audio/live"
 	"github.com/teatak/pudding-core/internal/audio/voice"
+	"github.com/teatak/pudding-core/internal/desktopcamera"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider/mock"
 	"github.com/teatak/pudding-core/internal/provider/registry"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/storetest"
+	"github.com/teatak/pudding-core/internal/tool"
 )
 
 func TestAssistantLiveRemoteCannotControlMicrophone(t *testing.T) {
@@ -103,6 +109,9 @@ func TestAssistantLiveHangupWaitsForSeparateAudioTurn(t *testing.T) {
 func TestAssistantLiveFinalSpeechAndCallReceipt(t *testing.T) {
 	ctx := engine.WithRequestSource(context.Background(), "desktop")
 	st := storetest.New(t)
+	if err := st.PutProviderProfile(ctx, &store.ProviderProfile{ID: "mock", Protocol: "openai-compatible"}); err != nil {
+		t.Fatal(err)
+	}
 	hub := event.NewHub()
 	eng := engine.New(st, hub, registry.Static(mock.New(mock.WithScript([]string{"done"}))), st, engine.WithAttachmentHome(t.TempDir()))
 	defer eng.Stop()
@@ -131,6 +140,11 @@ func TestAssistantLiveFinalSpeechAndCallReceipt(t *testing.T) {
 		t.Fatalf("bad receipt %v", results)
 	}
 	eng.Wait()
+	a.checkWork(ctx, time.Now())
+	a.applyWork(<-a.dialogue.poll)
+	if len(a.dialogue.work) != 0 || len(a.dialogue.notices) != 1 || a.dialogue.notices[0].Answer != "done" || a.dialogue.notices[0].Status != "completed" {
+		t.Fatalf("missing handoff answer: %s", a.dialogue.workMessage())
+	}
 	a.state.Answer = "已转交处理"
 	feed(start)
 	feed(`{"serverContent":{"inputTranscription":{"text":"private casual chat"}}}`)
@@ -275,5 +289,189 @@ func TestAssistantLiveNotesRestoreWithoutReplayingTranscript(t *testing.T) {
 	last, _ := bg["lastCall"].(string)
 	if !strings.Contains(last, a.dialogue.summary) {
 		t.Fatalf("lost the last useful summary after a silent call: %q", last)
+	}
+}
+
+func TestAssistantLiveQueuedRequestTracksOnlyAssignedResult(t *testing.T) {
+	ctx := engine.WithRequestSource(context.Background(), "desktop")
+	db := storetest.New(t)
+	hub := event.NewHub()
+	eng := engine.New(db, hub, registry.Static(mock.New()), db, engine.WithAttachmentHome(t.TempDir()))
+	defer eng.Stop()
+	sid := openLiveAssistant(t, db).Assistant.SessionID
+	a := &assistantCall{server: New(eng, db, db, hub), sessionID: sid, state: liveState{ID: store.NewID("live")}}
+	begin := func(sid, id string) {
+		t.Helper()
+		if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: id, UserMessageID: "msg-" + id, ClientMessageID: "input-" + id, UserText: "other", Provider: "mock", Model: "mock"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish := func(id, text string) {
+		t.Helper()
+		if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: id, Status: store.TurnCompleted, AssistantParts: store.TextPart(text)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	promote := func(sid, id string) {
+		t.Helper()
+		p, err := db.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: sid, TurnID: id, UserMessageID: "msg-" + id})
+		if err != nil || p == nil || p.Turn == nil {
+			t.Fatalf("promotion: %+v %v", p, err)
+		}
+	}
+	poll := func() {
+		t.Helper()
+		p, err := a.server.liveProgress(ctx, sid, a.dialogue.work[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.applyWork([]liveProgress{p})
+	}
+	begin(sid, "busy")
+	reply := a.tool(ctx, live.FunctionCall{Name: "handoff", ID: "action"}, "prepare the report")
+	if reply.Response["status"] != "queued" || len(a.state.TurnIDs) != 0 {
+		t.Fatal(reply)
+	}
+	poll()
+	if len(a.dialogue.notices) != 0 {
+		t.Fatal("queue receipt announced as a result")
+	}
+	finish("busy", "unrelated answer")
+	promote(sid, "source")
+	poll()
+	if len(a.state.TurnIDs) != 1 || a.state.TurnIDs[0] != "source" {
+		t.Fatal(a.state.TurnIDs)
+	}
+	target := &store.Session{ID: "worker", Title: "Report", Provider: "mock", Model: "mock"}
+	_, err := db.AssignAssistantTask(ctx, store.AssignAssistantTaskInput{AssistantSessionID: sid, SourceTurnID: "source", CallID: "dispatch", Title: target.Title, Session: target, CreateSession: true, Input: store.QueueInputInput{SessionID: target.ID, ClientMessageID: "assigned", Text: "Prepare report", Provider: "mock", Model: "mock", Mode: store.ModeChat}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish("source", "I sent it")
+	poll()
+	if len(a.dialogue.notices) != 0 || len(a.dialogue.work) != 1 {
+		t.Fatal("assignment is not completion")
+	}
+	promote(target.ID, "worker-turn")
+	finish("worker-turn", "the exact result")
+	begin(target.ID, "other")
+	finish("other", "unrelated answer")
+	poll()
+	if len(a.dialogue.work) != 0 || len(a.dialogue.notices) != 1 || a.dialogue.notices[0].Answer != "the exact result" || len(a.state.TurnIDs) != 1 {
+		t.Fatal(a.dialogue.workMessage(), a.state.TurnIDs)
+	}
+	if err := a.record(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := db.ListMessages(ctx, sid, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.ClientMessageID == a.state.ID && strings.Contains(string(m.Metadata), `"turnIDs":["source"]`) {
+			return
+		}
+	}
+	t.Fatal("promoted handoff did not reach the saved task cards")
+}
+
+func TestAssistantLiveToolOutputScope(t *testing.T) {
+	for _, tc := range []struct{ name, content, want string }{
+		{"builtin_assistant_task_list", `{"tasks":[{"status":"failed","summary":"private","collectResult":true},{"status":"completed","summary":"private","collectResult":false},{"status":"completed","summary":"delivered","collectResult":true}]}`, "delivered"},
+		{"builtin_assistant_project", `{"projects":[{"id":"p","name":"Docs","rootDirs":["private"]}]}`, "Docs"},
+		{"builtin_scheduled_task", `{"result":[{"name":"morning","prompt":"private","enabled":true}]}`, "morning"},
+		{"builtin_history_get_message", `{"role":"assistant","kind":"text","text":"visible","parts":[{"args":"private"}]}`, "visible"},
+		{"builtin_history_search", `{"messages":[{"role":"tool","text":"private"},{"role":"user","text":"visible"}]}`, "visible"},
+	} {
+		b, err := json.Marshal(liveToolContent(tc.name, tc.content))
+		if err != nil || strings.Contains(string(b), "private") || !strings.Contains(string(b), tc.want) {
+			t.Errorf("%s = %s %v", tc.name, b, err)
+		}
+	}
+}
+
+func TestAssistantLiveHangupWhileQueued(t *testing.T) {
+	ctx := context.Background()
+	db := storetest.New(t)
+	sid := openLiveAssistant(t, db).Assistant.SessionID
+	a := &assistantCall{server: New(nil, db, db, event.NewHub()), sessionID: sid, state: liveState{ID: store.NewID("live")}}
+	if _, err := db.QueueInput(ctx, store.QueueInputInput{SessionID: sid, ClientMessageID: "spoken_wait", Text: "report", Provider: "mock", Model: "mock", Mode: store.ModeChat}); err != nil {
+		t.Fatal(err)
+	}
+	a.dialogue.work = []*liveWork{{clientID: "spoken_wait"}}
+	a.dialogue.requests = []string{"report"}
+	if err := a.record(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PromoteNextQueuedInput(ctx, store.PromoteQueuedInputInput{SessionID: sid, TurnID: "after", UserMessageID: "aftermsg"}); err != nil {
+		t.Fatal(err)
+	}
+	turn, _, err := db.LookupSubmission(ctx, sid, a.state.ID)
+	if err != nil || turn == nil {
+		t.Fatalf("missing receipt: %v", err)
+	}
+	record, err := db.GetConversationTurn(ctx, sid, turn.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.server.linkQueuedCallTurns(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(record.Messages[0].Metadata), `"turnIDs":["after"]`) {
+		t.Fatal(string(record.Messages[0].Metadata))
+	}
+}
+
+func TestAssistantLiveCaptureOnlySendsImageWhenRequested(t *testing.T) {
+	ctx := engine.WithRequestSource(context.Background(), "desktop")
+	home := t.TempDir()
+	db := storetest.New(t)
+	sid := openLiveAssistant(t, db).Assistant.SessionID
+	var photo bytes.Buffer
+	if err := jpeg.Encode(&photo, image.NewRGBA(image.Rect(0, 0, 64, 64)), nil); err != nil {
+		t.Fatal(err)
+	}
+	camera := fakeAPICamera{photo: &desktopcamera.Photo{Data: photo.Bytes(), MIME: "image/jpeg", Name: "test.jpg"}}
+	runner := tool.NewBuiltinRunner(tool.WithHomeDir(home), tool.WithCamera(camera))
+	defer runner.Close()
+	plugins := plugin.NewService(home, nil).WithSessionConnections(db).WithBuiltinToolAvailability(runner.ToolAvailable)
+	hub := event.NewHub()
+	eng := engine.New(db, hub, registry.Static(mock.New()), db, engine.WithAttachmentHome(home), engine.WithTools(runner), engine.WithPlugins(plugins))
+	defer eng.Stop()
+	s := New(eng, db, db, hub).WithHome(home).WithPlugins(plugins)
+	a := &assistantCall{server: s, sessionID: sid}
+	d := &a.dialogue
+	d.direct = map[string]bool{tool.CameraCapture: true}
+	var ev live.Event
+	ev.VoiceActivity.Type = "ACTIVITY_START"
+	ev.ServerContent.InputTranscription.Text = "take a photo for the chat"
+	a.update(ctx, ev)
+	ev = live.Event{}
+	ev.VoiceActivity.Type = "ACTIVITY_END"
+	capture := live.FunctionCall{Name: tool.CameraCapture, ID: "photo"}
+	ev.ToolCall.FunctionCalls = []live.FunctionCall{capture, {Name: "handoff", ID: "retry"}}
+	if replies := a.update(ctx, ev); len(replies) != 0 || d.done == nil {
+		t.Fatalf("missing direct call: %v", replies)
+	}
+	result := <-d.done
+	first := d.finishDirect(result)
+	if extra := a.update(ctx, live.Event{}); len(extra) != 1 || extra[0].Response["error"] == nil || len(d.work) > 0 {
+		t.Fatalf("resubmitted capture: %v", extra)
+	}
+	ev = live.Event{}
+	ev.ToolCall.FunctionCalls = []live.FunctionCall{capture}
+	if replay := a.update(ctx, ev); len(replay) != 1 || replay[0].Response["inChat"] != true || d.done != nil {
+		t.Fatalf("repeated capture: %v", replay)
+	}
+	data, frame := first.Response, result.frame
+	if data["inChat"] != true || data["imageSent"] != false || len(frame) != 0 {
+		t.Fatalf("capture: %v (%d bytes)", data, len(frame))
+	}
+	data, frame = s.runLiveTool(ctx, sid, live.FunctionCall{Name: tool.MediaRead}, "look at the photo")
+	if data["imageSent"] != true {
+		t.Fatal(data)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(frame)); err != nil {
+		t.Fatal(err)
 	}
 }

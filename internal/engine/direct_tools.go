@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -85,13 +86,26 @@ func (e *Engine) ToolDefinitions(ctx context.Context, sessionID string, mode sto
 // normal tool authorization, approvals, history and resource cleanup without
 // starting a model loop, generating a title or automatically compacting history.
 func (e *Engine) CallTool(ctx context.Context, sessionID string, mode store.AgentMode, name string, args json.RawMessage) (result tool.Result, callErr error) {
+	return e.runDirectTool(ctx, sessionID, mode, name, args, "")
+}
+
+func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store.AgentMode, name string, args json.RawMessage, speech string) (result tool.Result, callErr error) {
 	session, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return tool.Result{}, err
 	}
-	resolved, err := e.resolveModel(ctx, session)
-	if err != nil {
-		return tool.Result{}, err
+	// Live already has its own model. A local lookup must not require a
+	// second account or change the saved model via fallbackModel.
+	providerName, model := session.Provider, session.Model
+	var modelConfig json.RawMessage
+	if speech != "" {
+		mode = initialMode(session)
+	} else {
+		resolved, err := e.resolveModel(ctx, session)
+		if err != nil {
+			return tool.Result{}, err
+		}
+		providerName, model, modelConfig = resolved.providerName, resolved.model, resolved.configJSON
 	}
 	allowed, err := e.toolDefinitions(ctx, sessionID, mode)
 	if err != nil {
@@ -100,6 +114,10 @@ func (e *Engine) CallTool(ctx context.Context, sessionID string, mode store.Agen
 	call := tool.Call{
 		SessionID: sessionID, TurnID: store.NewID("turn"), CallID: store.NewID("call"),
 		Name: name, Args: append(json.RawMessage(nil), args...),
+	}
+	clientID, userText := "mcp:"+call.CallID, "MCP tool: "+name
+	if speech != "" {
+		clientID, userText = store.NewID("spoken"), speech
 	}
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -110,8 +128,8 @@ func (e *Engine) CallTool(ctx context.Context, sessionID string, mode store.Agen
 	}
 	_, err = e.store.BeginTurn(turnCtx, store.BeginTurnInput{
 		SessionID: sessionID, TurnID: call.TurnID, UserMessageID: store.NewID("msg"),
-		ClientMessageID: "mcp:" + call.CallID, UserText: "MCP tool: " + name,
-		Provider: resolved.providerName, Model: resolved.model, ModelConfig: resolved.configJSON, Mode: mode,
+		ClientMessageID: clientID, UserText: userText,
+		Provider: providerName, Model: model, ModelConfig: modelConfig, Mode: mode,
 	})
 	if err != nil {
 		e.mu.Unlock()
@@ -146,12 +164,24 @@ func (e *Engine) CallTool(ctx context.Context, sessionID string, mode store.Agen
 			return
 		}
 		// These are continuations of explicitly requested work, not a model step
-		// for the MCP call itself.
+		// for the direct call itself.
 		e.TryDrainQueued(sessionID)
 		e.childTurnFinished(sessionID, status)
 		e.wakeForAssistantTasks()
 	}()
 
+	// Capture is optional and lazy. Never expose a general plugin loader to Live.
+	if speech != "" && (name == tool.CameraCapture || name == tool.DesktopScreenshot) && !tool.HasDefinition(allowed, name) && e.plugins != nil {
+		load := tool.Call{SessionID: sessionID, TurnID: call.TurnID, CallID: store.NewID("call"), Name: tool.PluginLoad, Args: mustJSON(map[string]string{"plugin_id": plugin.BuiltinCaptureID})}
+		result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, load)
+		if callErr != nil || !result.Ok {
+			return result, callErr
+		}
+		allowed, err = e.toolDefinitions(turnCtx, sessionID, mode)
+		if err != nil {
+			return tool.Result{}, err
+		}
+	}
 	result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, call)
 	if callErr != nil || !result.Ok || call.Name != tool.CommandRun {
 		return result, callErr

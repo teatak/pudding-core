@@ -2066,6 +2066,12 @@ func (e *Engine) buildRoleRequest(ctx context.Context, sessionID string, resolve
 }
 
 func (e *Engine) toolDefinitions(ctx context.Context, sessionID string, mode store.AgentMode) ([]provider.ToolDef, error) {
+	return e.sessionToolDefinitions(ctx, sessionID, mode, false)
+}
+
+// Previewing capture for a voice call does not load or activate the plugin.
+// A requested shot will still have to load it and pass ordinary authorization.
+func (e *Engine) sessionToolDefinitions(ctx context.Context, sessionID string, mode store.AgentMode, previewCapture bool) ([]provider.ToolDef, error) {
 	if e.plugins == nil {
 		var defs []provider.ToolDef
 		if e.tools != nil {
@@ -2088,6 +2094,11 @@ func (e *Engine) toolDefinitions(ctx context.Context, sessionID string, mode sto
 	pluginStates, err := e.sessionPluginStates(ctx, sessionID)
 	if err != nil {
 		return nil, err
+	}
+	if previewCapture {
+		state := pluginStates[plugin.BuiltinCaptureID]
+		state.loaded = true
+		pluginStates[plugin.BuiltinCaptureID] = state
 	}
 	callableIDs := callablePluginIDs(pluginStates, mode)
 	var defs []provider.ToolDef

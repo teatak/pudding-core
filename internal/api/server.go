@@ -1598,6 +1598,11 @@ func (s *Server) listTurns(c *cart.Context) error {
 	if err != nil {
 		return s.fail(c, err)
 	}
+	for _, turn := range page.Turns {
+		if err := s.linkQueuedCallTurns(c.Request.Context(), turn); err != nil {
+			return s.fail(c, err)
+		}
+	}
 	c.Response.Header().Add("Vary", "Accept")
 	if c.Request.Header.Get("Accept") == compactTurnsAccept {
 		turns := make([]compactTurn, len(page.Turns))
@@ -1616,6 +1621,9 @@ func (s *Server) getTurn(c *cart.Context) error {
 	turnID, _ := c.Param("turnID")
 	turn, err := s.store.GetConversationTurn(c.Request.Context(), id, turnID)
 	if err != nil {
+		return s.fail(c, err)
+	}
+	if err := s.linkQueuedCallTurns(c.Request.Context(), turn); err != nil {
 		return s.fail(c, err)
 	}
 	c.Response.Header().Add("Vary", "Accept")

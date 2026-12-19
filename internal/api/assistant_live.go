@@ -234,6 +234,9 @@ func (a *assistantCall) run(ctx context.Context, service *voice.Service, client 
 		b, _ := json.Marshal(data)
 		background = "Background only, not a request:\n" + string(b)
 	}
+	if err := a.prepareTools(ctx, client); err != nil {
+		return live.ErrProtocol
+	}
 	audio, err := service.StartLive(ctx, a.sessionID, replace)
 	if err != nil {
 		return err
@@ -341,12 +344,16 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 	}()
 	tick := time.NewTicker(125 * time.Millisecond)
 	defer tick.Stop()
+	d := &a.dialogue
+	defer d.stopTool()
+	quietAfter := time.Now()
 	skipOutput := false
 	newOutput := true
 	if err := a.emit(a.state); err != nil {
 		return err
 	}
 	finish := func() error {
+		d.stopTool()
 		a.state.Seconds = int(time.Since(a.started).Seconds())
 		audio.Close()
 		if len(a.dialogue.transcript) > 0 {
@@ -377,11 +384,36 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			}
 		case err := <-failure:
 			return err
-		case <-tick.C:
+		case progress := <-d.poll:
+			a.applyWork(progress)
+		case result := <-d.done:
+			reply := d.finishDirect(result)
+			replies := append([]live.FunctionResult{reply}, a.update(ctx, live.Event{})...)
+			if err := socket.Results(ctx, replies); err != nil {
+				return err
+			}
+			quietAfter = time.Now().Add(time.Second)
+		case now := <-tick.C:
 			a.state.Seconds = int(time.Since(a.started).Seconds())
 			input, output, speaking := audio.Levels()
 			if h := a.dialogue.hangup; h != nil && h.ready(time.Now(), speaking) {
 				return finish()
+			}
+			if d.hangup == nil {
+				a.checkWork(ctx, now)
+				if speaking || input > 0.05 {
+					quietAfter = now.Add(600 * time.Millisecond)
+				}
+				if len(d.notices) > 0 && d.done == nil && newOutput && (!d.listening || d.stopped) && now.After(quietAfter) {
+					// A notification is not a new utterance or authorization.
+					d.hasPriorSpeech = d.hasPriorSpeech || d.stopped
+					d.resetUtterance()
+					if err := socket.SendText(ctx, d.workMessage()); err != nil {
+						return err
+					}
+					d.notices = nil
+					quietAfter = now.Add(2 * time.Second)
+				}
 			}
 			a.state.Speaking = speaking
 			a.state.Level = input
@@ -424,6 +456,9 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				a.resume = update.NewHandle
 			}
 			content := ev.ServerContent
+			if ev.VoiceActivity.Type != "" || len(ev.ToolCall.FunctionCalls) > 0 || content.InputTranscription.Text != "" || content.TurnComplete {
+				quietAfter = time.Now().Add(1500 * time.Millisecond)
+			}
 			if content.Interrupted {
 				audio.Interrupt()
 				skipOutput = false
