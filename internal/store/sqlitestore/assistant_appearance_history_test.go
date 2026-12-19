@@ -125,6 +125,39 @@ func TestAssistantAppearanceHistory(t *testing.T) {
 	}
 }
 
+func TestAssistantAppearanceVoiceOnlyEdit(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := t.Context()
+	in := assistantInput(0)
+	for _, voice := range []string{"Bodi", "Lumi"} {
+		in.Appearance["voice"] = voice
+		saved, err := s.SaveAssistant(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.ExpectedRevision = &saved.Assistant.Revision
+		if _, err := s.SaveAssistantAppearanceFavorite(ctx, in.Appearance); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot, err := s.GetAssistant(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := snapshot.Assistant
+	if a.Appearance["voice"] != "Lumi" || len(a.AppearanceHistory) != 1 || a.AppearanceHistory[0]["voice"] != "Bodi" {
+		t.Fatalf("voice-only edit lost current or previous voice: %v, %v", a.Appearance, a.AppearanceHistory)
+	}
+	voices := make(map[string]bool)
+	for _, favorite := range a.AppearanceFavorites {
+		voice, _ := favorite.Appearance["voice"].(string)
+		voices[voice] = true
+	}
+	if len(a.AppearanceFavorites) != 2 || !voices["Bodi"] || !voices["Lumi"] {
+		t.Fatalf("favorites lost distinct voices: %v", a.AppearanceFavorites)
+	}
+}
+
 func TestAssistantAppearanceHistoryMigrationFrom56(t *testing.T) {
 	s, path := openTestStore(t)
 	ctx := context.Background()
