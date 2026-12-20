@@ -24,7 +24,7 @@ func (c *Client) rtcRequest(name, history, offer string) map[string]any {
 }
 
 func (c *Client) ConnectRTC(ctx context.Context, name, history string, bridge *websocket.Conn) (Session, error) {
-	if c.model != GPTLive || !ValidModelVoice(c.model, c.voice) {
+	if !IsOpenAI(c.model) || !SupportsVideo(c.model) || !ValidModelVoice(c.model, c.voice) {
 		return nil, ErrProtocol
 	}
 	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)

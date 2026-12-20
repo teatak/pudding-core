@@ -156,7 +156,7 @@ func TestToolModelReviewAndApprovalHistory(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, _, err := eng.executeDirectToolCall(ctx, store.ModeCode, calls.defs, &turnPartAccumulator{}, call)
+				_, _, err := eng.executeDirectToolCall(ctx, store.ModeCode, calls.defs, &turnPartAccumulator{}, call, true)
 				done <- err
 			}()
 			var manual bool

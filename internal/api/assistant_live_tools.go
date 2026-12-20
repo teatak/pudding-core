@@ -166,15 +166,25 @@ func liveToolContent(name, content string) map[string]any {
 	}
 	fields := func(row map[string]any, keys string) map[string]any {
 		out := map[string]any{}
+		truncated := row["truncated"] == true
 		for _, k := range strings.Fields(keys) {
+			// Failed task summaries contain the provider's raw error body.
+			if name == tool.AssistantTaskList && k == "summary" && (row["status"] != string(store.TurnCompleted) || row["collectResult"] != true) {
+				continue
+			}
 			if v, ok := row[k]; ok {
 				// Core has already bounded these reads. Trimming the page again
 				// would skip text before nextOffset.
 				if text, ok := v.(string); ok && !(name == tool.PageRead && k == "body" || name == tool.WebFetch && k == "content") {
-					v = liveExcerpt(text, 480)
+					clipped := liveExcerpt(text, 480)
+					truncated = truncated || clipped != strings.TrimSpace(text)
+					v = clipped
 				}
 				out[k] = v
 			}
+		}
+		if truncated {
+			out["truncated"] = true
 		}
 		return out
 	}
@@ -184,6 +194,7 @@ func liveToolContent(name, content string) map[string]any {
 	list := func(key, keys string) map[string]any {
 		rows, _ := data[key].([]any)
 		out := []map[string]any{}
+		truncated := data["truncated"] == true || data["hasMore"] == true
 		for _, entry := range rows {
 			row, ok := entry.(map[string]any)
 			if !ok || key == "messages" && !visible(row) {
@@ -193,13 +204,10 @@ func liveToolContent(name, content string) map[string]any {
 				return map[string]any{key: out, "truncated": true}
 			}
 			item := fields(row, keys)
-			// Failed task summaries contain the provider's raw error body.
-			if key == "tasks" && (row["status"] != string(store.TurnCompleted) || row["collectResult"] != true) {
-				delete(item, "summary")
-			}
+			truncated = truncated || item["truncated"] == true
 			out = append(out, item)
 		}
-		return map[string]any{key: out, "truncated": data["truncated"] == true}
+		return map[string]any{key: out, "truncated": truncated}
 	}
 	switch name {
 	case tool.TimeGetCurrent:
@@ -240,7 +248,8 @@ func liveToolContent(name, content string) map[string]any {
 	case tool.PageRead:
 		return fields(data, "body nextOffset")
 	case tool.SheetRead:
-		return map[string]any{"excerpt": liveExcerpt(content, 1600)}
+		excerpt := liveExcerpt(content, 1600)
+		return map[string]any{"excerpt": excerpt, "truncated": data["nextOffset"] != nil || excerpt != strings.TrimSpace(content)}
 	}
 	return nil
 }

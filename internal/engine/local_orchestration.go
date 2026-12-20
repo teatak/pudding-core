@@ -83,13 +83,13 @@ func confirmAgyModel(options []acp.ConfigOption, model string) error {
 	return errors.New("Antigravity did not confirm a supported orchestration model")
 }
 
-func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, model string, executing bool) (agentAdapter, error) {
+func (e *Engine) hostedAdapter(ctx context.Context, name, model string, executing bool) (agentAdapter, error) {
 	adapter, err := e.agentAdapter(name)
 	if err != nil {
 		return agentAdapter{}, err
 	}
-	if e.localHostEndpoint == "" || s.ProjectID == "" {
-		return agentAdapter{}, fmt.Errorf("%w: local orchestration requires a supported agent and a project with Pudding tools", ErrProviderConfig)
+	if e.localHostEndpoint == "" {
+		return agentAdapter{}, fmt.Errorf("%w: local orchestration requires Pudding tools", ErrProviderConfig)
 	}
 	if !interactiveAgentRequest(ctx) {
 		return agentAdapter{}, ErrLocalAgentDesktop
@@ -98,7 +98,7 @@ func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, mode
 		return agentAdapter{}, fmt.Errorf("%w: %s does not support the selected handoff role", ErrProviderConfig, adapter.brand)
 	}
 	if adapter.acpAgent != nil && !acp.SupportsReadOnlyProjects() {
-		return agentAdapter{}, fmt.Errorf("%w: %s requires a read-only project sandbox", ErrProviderConfig, adapter.brand)
+		return agentAdapter{}, fmt.Errorf("%w: %s requires a read-only workspace sandbox", ErrProviderConfig, adapter.brand)
 	}
 	if name == acp.Provider && !regularAgyModel(model, "") {
 		return agentAdapter{}, fmt.Errorf("%w: Antigravity requires a standard model", ErrProviderConfig)
@@ -107,8 +107,13 @@ func (e *Engine) hostedAdapter(ctx context.Context, s *store.Session, name, mode
 }
 
 func (e *Engine) localExecutionSnapshot(ctx context.Context, s *store.Session) (*executionSnapshot, error) {
+	// An API planner skips local preflight. Its executor must still respect
+	// the same conversation boundary, including Puddy's desktop-only access.
+	if err := e.checkLocalAgentOwner(ctx, s.ID); err != nil {
+		return nil, err
+	}
 	m := s.ExecutionModel
-	adapter, err := e.hostedAdapter(ctx, s, m.Provider, m.Model, true)
+	adapter, err := e.hostedAdapter(ctx, m.Provider, m.Model, true)
 	if err != nil {
 		return nil, err
 	}

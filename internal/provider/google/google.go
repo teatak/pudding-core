@@ -682,14 +682,29 @@ func contentsForMessage(msg provider.Message, registry *functionRegistry) []cont
 	return out
 }
 
-// ListModels 拉取支持 generateContent 的模型目录。包级函数,
-// 不进 provider.Client 流式契约(与 openai.ListModels 同理)。
-func ListModels(ctx context.Context, cfg Config) ([]provider.ModelCandidate, error) {
+// ModelPage preserves generation methods for consumers such as Live that
+// cannot use the generateContent-only text model list.
+type ModelPage struct {
+	Models []struct {
+		Name             string
+		DisplayName      string
+		InputTokenLimit  int
+		OutputTokenLimit int
+		Methods          []string `json:"supportedGenerationMethods"`
+	}
+	NextPageToken string
+}
+
+func FetchModelPage(ctx context.Context, cfg Config, pageToken string) (*ModelPage, error) {
 	base := strings.TrimRight(cfg.BaseURL, "/")
 	if base == "" {
 		base = defaultBaseURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1beta/models?pageSize=200", nil)
+	endpoint := base + "/v1beta/models?pageSize=200"
+	if pageToken != "" {
+		endpoint += "&pageToken=" + url.QueryEscape(pageToken)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -704,17 +719,19 @@ func ListModels(ctx context.Context, cfg Config) ([]provider.ModelCandidate, err
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("google: status %d: %s", resp.StatusCode, provider.HTTPErrorSummary(resp.Body, cfg.APIKey))
 	}
-	var payload struct {
-		Models []struct {
-			Name             string   `json:"name"`
-			DisplayName      string   `json:"displayName"`
-			InputTokenLimit  int      `json:"inputTokenLimit"`
-			OutputTokenLimit int      `json:"outputTokenLimit"`
-			Methods          []string `json:"supportedGenerationMethods"`
-		} `json:"models"`
-	}
+	var payload ModelPage
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("google: parse models: %w", err)
+	}
+	return &payload, nil
+}
+
+// ListModels 拉取支持 generateContent 的模型目录。包级函数,
+// 不进 provider.Client 流式契约(与 openai.ListModels 同理)。
+func ListModels(ctx context.Context, cfg Config) ([]provider.ModelCandidate, error) {
+	payload, err := FetchModelPage(ctx, cfg, "")
+	if err != nil {
+		return nil, err
 	}
 	models := make([]provider.ModelCandidate, 0, len(payload.Models))
 	for _, m := range payload.Models {

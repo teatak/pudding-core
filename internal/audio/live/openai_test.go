@@ -16,6 +16,20 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
+func TestLiveDiscoveredOpenAIModelOnEveryTransport(t *testing.T) {
+	const id = "gpt-live-1.3"
+	c := New("", id, "tanyang", "high", "zh-CN")
+	for _, req := range []map[string]any{c.openAISetup("", "", true), c.openAISetup("", "", false), c.rtcRequest("", "", "v=0")} {
+		session := req["session"].(map[string]any)
+		if session["model"] != id {
+			t.Fatal("lost the selected model", session["model"])
+		}
+	}
+	if !SupportsVideo(id) || SupportsVideo("gpt-live-1.1") || !Matches(&store.ProviderProfile{Protocol: "openai-responses", Brand: "openai", APIKey: "key"}, id) {
+		t.Fatal("unexpected transport or provider")
+	}
+}
+
 func TestLiveOpenAIRouterThinkingLevels(t *testing.T) {
 	for _, invalid := range []string{"minimal", "max", "turbo"} {
 		if ValidThinkingLevel(GPTLive, invalid) {
@@ -224,6 +238,50 @@ func TestLiveOpenAIStreamAndLateTranscript(t *testing.T) {
 	call.Event.Item.CallID = "old-call"
 	if ev, ok, _ := d.decode(call); !ok || len(ev.ToolCall.FunctionCalls) != 1 || ev.ToolCall.FunctionCalls[0].Name != "" {
 		t.Fatal("old delegation used new speech")
+	}
+	// A plain spoken response can finish before the caller's next words
+	// are separated by the 1.2 s transcript gap. End that turn too.
+	if ev, ok, _ := d.decode(audio(data)); !ok || len(ev.ServerContent.ModelTurn.Parts) == 0 {
+		t.Fatal("missing unassisted reply")
+	}
+	for range 6 {
+		d.decode(silence)
+	}
+	if ev, ok, _ := d.decode(silence); !ok || !ev.InteractionDone() || ev.VoiceActivity.Type != "ACTIVITY_END" {
+		t.Fatal("plain reply did not end")
+	}
+	followup := openAIEvent{Type: "session.input_transcript.delta", Delta: "几点了？", StartMS: 1650, EndMS: 2150}
+	if ev, ok, _ := d.decode(followup); !ok || ev.VoiceActivity.Type != "ACTIVITY_START" || ev.ServerContent.InputTranscription.Text != followup.Delta {
+		t.Fatal("quick follow-up reused the previous utterance")
+	}
+	// The user starts a new request 300 ms into the previous reply's
+	// trailing silence. Its end must not split the request in two.
+	for range 16 {
+		d.decode(audio(data))
+	}
+	for range 3 {
+		d.decode(silence)
+	}
+	request := openAIEvent{Type: "session.input_transcript.delta", Delta: "只查看", StartMS: 4050, EndMS: 4300}
+	if ev, ok, _ := d.decode(request); !ok || ev.VoiceActivity.Type != "ACTIVITY_START" {
+		t.Fatal("missing new request during reply tail")
+	}
+	for range 4 {
+		if ev, _, err := d.decode(silence); err != nil || ev.VoiceActivity.Type == "ACTIVITY_END" || ev.InteractionDone() {
+			t.Fatal("previous reply ended a new request")
+		}
+	}
+	request.StartMS, request.EndMS, request.Delta = 4350, 4700, "不要修改"
+	if ev, ok, _ := d.decode(request); !ok || ev.VoiceActivity.Type != "" || ev.ServerContent.InputTranscription.Text != request.Delta {
+		t.Fatal("split the instruction at the previous reply's end")
+	}
+	delegation.Delegation.ID = "read-only"
+	quiet(delegation)
+	for range 4 {
+		quiet(silence)
+	}
+	if ev, ok, _ := d.decode(silence); !ok || ev.VoiceActivity.Type != "ACTIVITY_END" {
+		t.Fatal("new request did not settle after delegation")
 	}
 	if _, _, err := d.decode(audio([]byte{1})); err != ErrProtocol {
 		t.Fatal("invalid PCM accepted")

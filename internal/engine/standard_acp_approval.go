@@ -75,7 +75,7 @@ func (e *Engine) reviewStandardACP(ctx context.Context, call tool.Call, u acp.Up
 	if session.ApprovalMode != store.ApprovalAuto && session.ApprovalMode != store.ApprovalFull {
 		return false, nil, ""
 	}
-	roots, err := e.agentReviewRoots(ctx, call)
+	_, roots, err := e.localAgentWorkspace(ctx, call.SessionID, call.TurnID)
 	if err != nil {
 		return false, nil, "unverified"
 	}

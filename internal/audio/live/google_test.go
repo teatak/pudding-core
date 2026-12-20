@@ -2,6 +2,9 @@ package live
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -86,7 +89,7 @@ func TestLiveThinkingAndAsyncTools(t *testing.T) {
 					t.Fatalf("missing tools %v", names)
 				}
 			}
-			if _, ok := c.generation()["thinkingConfig"]; ok {
+			if _, ok := c.previewGeneration()["thinkingConfig"]; ok {
 				t.Fatal("call thinking leaked into preview")
 			}
 		}
@@ -156,6 +159,103 @@ func TestLiveOnlyUsesDirectGoogleProfilesAndExplicitContext(t *testing.T) {
 			if !strings.Contains(text, `"voiceName":"Bodi"`) || !Supported(model) || !strings.Contains(text, "models/"+model) || strings.Contains(text, "test-api-secret") || strings.Contains(text, "remember the weather") != (history != "") {
 				t.Fatalf("bad setup for %s", model)
 			}
+		}
+	}
+}
+
+type modelTransport func(*http.Request) (*http.Response, error)
+
+func (rt modelTransport) RoundTrip(r *http.Request) (*http.Response, error) { return rt(r) }
+
+func TestLiveModelDiscovery(t *testing.T) {
+	google := &store.ProviderProfile{Protocol: "google", APIKey: "google-key"}
+	oa := &store.ProviderProfile{Protocol: "openai-responses", BaseURL: "https://api.openai.com/v1", APIKey: "oa-key"}
+	calls := 0
+	client := &http.Client{Transport: modelTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls > 3 || r.Method != "GET" || r.URL.Scheme != "https" {
+			t.Fatal("unexpected request", r.URL)
+		}
+		var body string
+		switch r.URL.Host + r.URL.Path {
+		case "generativelanguage.googleapis.com/v1beta/models":
+			if r.Header.Get("X-Goog-Api-Key") != "google-key" || r.Header.Get("Authorization") != "" {
+				t.Fatal("wrong Google credentials")
+			}
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				body = `{"models":[{"name":"models/gemini-live-1"},{"name":"models/gemini-5-live","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-live-duplex-1"},{"name":"models/gemini-4-live-translate","supportedGenerationMethods":["bidiGenerateContent"]},{"name":"models/gemini-4-pro"},{"name":"models/gemini-transcribe-live-1"}],"nextPageToken":"p+2"}`
+			case "p+2":
+				body = `{"models":[{"name":"models/gemini-5-live"},{"name":"models/gemini-3.8-live"},{"name":"models/gemini-6-live","supportedGenerationMethods":["generateContent"]},{"name":"models/gpt-live-1.2"}]}`
+			default:
+				t.Fatal("wrong page")
+			}
+		case "api.openai.com/v1/models":
+			if r.Header.Get("Authorization") != "Bearer oa-key" || r.Header.Get("X-Goog-Api-Key") != "" {
+				t.Fatal("wrong OpenAI credentials")
+			}
+			body = `{"data":[{"id":"gpt-live-1.1"},{"id":"gpt-live-1.3"},{"id":"gpt-live-transcribe"},{"id":"gpt-realtime"},{"id":"gpt-6-luna"},{"id":"gemini-4-live"}]}`
+		default:
+			t.Fatal("unexpected host", r.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	for _, tc := range []struct {
+		p   *store.ProviderProfile
+		ids []string
+	}{
+		{google, []string{"gemini-live-1", "gemini-5-live", "gemini-3.8-live"}},
+		{oa, []string{"gpt-live-1.1", "gpt-live-1.3"}},
+	} {
+		models, err := listModels(t.Context(), tc.p, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, m := range models {
+			got = append(got, m.ID)
+			if m.Video == (m.ID == "gpt-live-1.1") || (m.ID == "gemini-3.8-live") != (len(m.ThinkingLevels) == 0) {
+				t.Fatalf("incorrect capabilities: %+v", m)
+			}
+		}
+		if !slices.Equal(got, tc.ids) {
+			t.Fatal("wrong Live catalog", got)
+		}
+	}
+	oa.BaseURL = "https://proxy.example/v1"
+	if _, err := listModels(t.Context(), oa, client); err != ErrCredentials || calls != 3 {
+		t.Fatal("unauthorized discovery")
+	}
+}
+
+func TestLiveDiscoveredModelSettings(t *testing.T) {
+	if ValidThinkingLevel("gemini-3.8-live", "medium") || ValidThinkingLevel("gemini-3.8-live-extended-thinking", "minimal") {
+		t.Fatal("unsupported thinking levels")
+	}
+	if ValidModelVoice("gemini-3.1-flash-live-preview", "Lumi") || !ValidModelVoice("gemini-3.1-flash-live-preview", "Achird") {
+		t.Fatal("wrong voice catalog")
+	}
+	for _, tc := range []struct {
+		id              string
+		thinking, async bool
+	}{
+		{"gemini-3.8-live", false, false}, {"gemini-3.8-live-extended-thinking", true, true},
+		{"gemini-3.1-flash-live-preview", true, false}, {"gemini-5-live", true, true},
+	} {
+		c := New("", tc.id, "Achird", "", "zh-CN")
+		preview, _ := c.previewGeneration()["thinkingConfig"].(map[string]string)
+		if tc.id == "gemini-3.8-live-extended-thinking" {
+			if preview["thinkingLevel"] != "LOW" {
+				t.Fatal("extended preview needs the lowest supported level")
+			}
+		} else if preview != nil {
+			t.Fatalf("unexpected preview thinking for %s", tc.id)
+		}
+		setup := c.setup("", "", "")["setup"].(map[string]any)
+		cfg := setup["generationConfig"].(map[string]any)
+		tools := setup["tools"].([]any)[0].(map[string]any)["functionDeclarations"].([]map[string]any)
+		if setup["model"] != "models/"+tc.id || (cfg["thinkingConfig"] != nil) != tc.thinking || (tools[0]["behavior"] == "NON_BLOCKING") != tc.async {
+			t.Fatalf("wrong settings for %s", tc.id)
 		}
 	}
 }

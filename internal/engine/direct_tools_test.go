@@ -286,6 +286,38 @@ func TestDirectToolEngineDispatchAndSessionScope(t *testing.T) {
 	}
 }
 
+func TestAssistantLiveSearchBeforeMCPPreview(t *testing.T) {
+	ctx := WithRequestSource(context.Background(), "desktop")
+	content := `{"results":[{"title":"first","snippet":"` + strings.Repeat("a", tool.ModelPreviewBytes) + `"},{"title":"second"}]}`
+	runner := directToolRunner{
+		defs: []provider.ToolDef{{Name: tool.WebSearch, Capability: store.ModeChat}, {Name: tool.HistoryGetMessage, Capability: store.ModeChat}},
+		run: func(_ context.Context, call tool.Call) tool.Result {
+			return tool.Result{CallID: call.CallID, Name: call.Name, Ok: true, Content: content, SummaryKind: tool.SummaryReturnedItems, SummaryCount: 2}
+		},
+	}
+	eng, db := newDirectToolEngine(t, WithTools(runner), WithPlugins(&mutablePluginSource{defs: []*plugin.Definition{
+		{ID: plugin.BuiltinWebSearchFetchID, Enabled: true, RequiredMode: "chat"},
+	}}))
+	p, err := db.OpenAssistant(ctx, "Puddy", "configured", "configured-model", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := p.Assistant.SessionID
+	loaded, err := eng.CallTool(ctx, sid, store.ModeChat, tool.PluginLoad, mustJSON(map[string]string{"plugin_id": plugin.BuiltinWebSearchFetchID}))
+	if err != nil || !loaded.Ok {
+		t.Fatalf("load search plugin: %s %v", loaded.Content, err)
+	}
+	args := json.RawMessage(`{"query":"example"}`)
+	mcp, err := eng.CallTool(ctx, sid, store.ModeChat, tool.WebSearch, args)
+	if err != nil || !mcp.Ok || !strings.Contains(mcp.Content, `"preview_only":true`) || !strings.Contains(mcp.Content, `"result_ref"`) {
+		t.Fatalf("MCP did not receive a readback preview: ok=%v length=%d err=%v", mcp.Ok, len(mcp.Content), err)
+	}
+	got, _, err := eng.CallAssistantLiveTool(ctx, sid, "live_test", tool.WebSearch, "search example", args)
+	if err != nil || !got.Ok || got.Content != content {
+		t.Fatalf("Live lost results before filtering: ok=%v length=%d err=%v", got.Ok, len(got.Content), err)
+	}
+}
+
 func TestAssistantLiveToolsUseSessionScopeWithoutModel(t *testing.T) {
 	ctx := WithRequestSource(context.Background(), "desktop")
 	runner := tool.NewBuiltinRunner(tool.WithHomeDir(t.TempDir()))

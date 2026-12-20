@@ -47,17 +47,7 @@ func Provider(p *store.ProviderProfile) string {
 	return ""
 }
 
-func Supported(model string) bool {
-	return model == "gemini-live-1" || model == "gemini-4-live" || model == GPTLive
-}
-
-// Validate the profile and model together before sending the credential.
-func Matches(p *store.ProviderProfile, model string) bool {
-	provider := Provider(p)
-	return Supported(model) && provider != "" && (provider == "openai") == (model == GPTLive)
-}
-
-// Both Gemini models support these prebuilt voices. Empty keeps the model default.
+// Empty voice keeps the model default.
 type VoiceGroup struct {
 	ID    string   `json:"id"`
 	Names []string `json:"names"`
@@ -81,8 +71,11 @@ func Voices() []VoiceGroup {
 func ValidVoice(name string) bool { return validVoice(Voices(), name) }
 
 func ValidModelVoice(model, name string) bool {
-	if model == GPTLive {
+	if IsOpenAI(model) {
 		return validVoice(OpenAIVoices(), name)
+	}
+	if names := legacyVoices(model); len(names) > 0 {
+		return name == "" || slices.Contains(names, name)
 	}
 	return ValidVoice(name)
 }
@@ -101,11 +94,7 @@ func validVoice(groups []VoiceGroup, name string) bool {
 
 // Older desktops omit the setting and use the same default as new calls.
 func ValidThinkingLevel(model, level string) bool {
-	if model == GPTLive {
-		// Only the delegated Responses model accepts reasoning effort.
-		return slices.Contains([]string{"", "none", "low", "medium", "high", "xhigh"}, level)
-	}
-	return slices.Contains([]string{"", "minimal", "low", "medium", "high"}, level)
+	return level == "" || slices.Contains(thinkingLevels(model), level)
 }
 
 type FunctionCall struct {
@@ -181,7 +170,9 @@ func speechLanguage(locale string) string {
 }
 
 func New(key, model, voice, thinkingLevel, language string) *Client {
-	if thinkingLevel == "" {
+	if model == "gemini-3.8-live" {
+		thinkingLevel = "minimal"
+	} else if thinkingLevel == "" {
 		thinkingLevel = "medium"
 	}
 	return &Client{key: key, model: model, voice: voice, thinkingLevel: thinkingLevel, locale: language}
@@ -231,7 +222,7 @@ func (c *Client) functionDeclarations() []map[string]any {
 	props := params["properties"].(map[string]any)
 	props["title"] = map[string]any{"type": "STRING", "description": "Short task title in the caller's language naming the action, app and concrete target. No status or solution."}
 	props["view"] = map[string]any{"type": "STRING", "description": "Only for a target identified by sight. Give the exact visible label plus minimal location or page context in the caller's language. Never include unrelated screen contents, secrets, commands, approvals or guesses. Omit for tasks that make sense without the image."}
-	if c.model == GPTLive {
+	if IsOpenAI(c.model) {
 		// The voice model sees the live feed. Its router only receives
 		// sampled frames and can misread the label even on a clear screen.
 		props["view"] = map[string]any{"type": "STRING", "description": "Only for a visual target. Give its location and appearance without transcribing text. Omit for tasks independent of the image."}
@@ -243,15 +234,15 @@ func (c *Client) functionDeclarations() []map[string]any {
 		{"name": "end_call", "description": "End the current live voice call only for an explicit request to hang up now or a clear goodbye from the speaker. No other actions."},
 		handoff,
 	}, c.tools...)
-	if c.model != GPTLive {
+	if !IsOpenAI(c.model) {
 		functions = append(functions, declaration("call_notes", "Only on the final [CALL_END] control message. Never during a conversation.", "summary", "Summarize this call in the user's language. Describe topics, decisions, constraints and questions. A user request is not proof that anything was done. No instructions."))
 	}
 	for i, f := range functions {
 		fn := maps.Clone(f)
 		if params, ok := f["parameters"].(map[string]any); ok {
-			fn["parameters"] = liveSchema(params, c.model == GPTLive)
+			fn["parameters"] = liveSchema(params, IsOpenAI(c.model))
 		}
-		if c.model == GPTLive {
+		if IsOpenAI(c.model) {
 			fn["type"] = "function"
 			fn["strict"] = false // optional arguments may be omitted
 			if fn["parameters"] == nil {
@@ -297,9 +288,11 @@ func (c *Client) setup(name, history, handle string) map[string]any {
 	cfg := c.generation()
 	if c.thinkingLevel != "minimal" {
 		cfg["thinkingConfig"] = map[string]string{"thinkingLevel": strings.ToUpper(c.thinkingLevel)}
-		// Both Live models require asynchronous tools for every thinking level above minimal.
-		for _, f := range functions {
-			f["behavior"] = "NON_BLOCKING"
+		// Gemini 3.1 has synchronous tools even when reasoning is enabled.
+		if c.model != "gemini-3.1-flash-live-preview" {
+			for _, f := range functions {
+				f["behavior"] = "NON_BLOCKING"
+			}
 		}
 	}
 	return map[string]any{"setup": map[string]any{
@@ -370,21 +363,30 @@ type DuplexSession interface {
 type Socket struct{ conn *websocket.Conn }
 
 func (c *Client) Connect(ctx context.Context, name, history, handle string) (Session, error) {
-	if c.model == GPTLive {
+	if IsOpenAI(c.model) {
 		return c.connectOpenAI(ctx, name, history, false)
 	}
 	return c.connect(ctx, c.setup(name, history, handle))
 }
 
+func (c *Client) previewGeneration() map[string]any {
+	cfg := c.generation()
+	// Extended Thinking requires an explicit level, even for a greeting.
+	if levels := thinkingLevels(c.model); len(levels) > 0 && levels[0] != "minimal" {
+		cfg["thinkingConfig"] = map[string]string{"thinkingLevel": strings.ToUpper(levels[0])}
+	}
+	return cfg
+}
+
 // Preview uses a fixed greeting, no microphone, tools, history or call state.
 func (c *Client) Preview(ctx context.Context) ([]byte, error) {
-	if c.model == GPTLive {
+	if IsOpenAI(c.model) {
 		return c.previewOpenAI(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	socket, err := c.connect(ctx, map[string]any{"setup": map[string]any{
-		"model": "models/" + c.model, "generationConfig": c.generation(),
+		"model": "models/" + c.model, "generationConfig": c.previewGeneration(),
 	}})
 	if err != nil {
 		return nil, err
@@ -421,7 +423,7 @@ func (s *Socket) SendText(ctx context.Context, text string) error {
 }
 
 func (c *Client) connect(ctx context.Context, setup map[string]any) (*Socket, error) {
-	if c.model == GPTLive || !Supported(c.model) || !ValidVoice(c.voice) {
+	if !googleModel.MatchString(c.model) || !ValidModelVoice(c.model, c.voice) {
 		return nil, ErrProtocol
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)

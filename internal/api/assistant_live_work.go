@@ -299,15 +299,23 @@ func (d *liveDialogue) resultPage(answer string) (string, string) {
 }
 
 func (n liveNotice) commentary() string {
-	// Only visible results from the submitted turn can be read aloud.
-	if n.Answer != "" {
-		prefix := "[WORK_UPDATE] " + n.Status
-		if n.Next != "" {
-			prefix += " next=" + n.Next
-		}
-		return prefix + "\n" + n.Answer
+	prefix := "[WORK_UPDATE] " + n.Status
+	if n.Next != "" {
+		prefix += " next=" + n.Next
 	}
-	return "Pudding task status: " + n.Status + ". Report only this status. For approval or input, ask the user to check chat."
+	// Results may arrive out of order. Identify the assignment without
+	// displacing the cursor or the 140-rune answer in a 220-rune update.
+	title := n.Task
+	if title == "" {
+		title = n.Request
+	}
+	if title != "" {
+		prefix += " task=“" + liveExcerpt(strings.Join(strings.Fields(title), " "), 28) + "”"
+	}
+	if n.Answer == "" {
+		return prefix + "\nReport only this status. For approval or input, ask the user to check chat."
+	}
+	return prefix + "\n" + n.Answer
 }
 func (d *liveDialogue) workMessage() string {
 	payload, _ := json.Marshal(d.notices)

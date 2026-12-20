@@ -28,6 +28,7 @@ import (
 	"github.com/teatak/pudding-core/internal/engine"
 	fixturehost "github.com/teatak/pudding-core/internal/engine/testdata/host"
 	"github.com/teatak/pudding-core/internal/event"
+	puddinghome "github.com/teatak/pudding-core/internal/home"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/prompt"
 	"github.com/teatak/pudding-core/internal/provider"
@@ -558,7 +559,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			lead, worker source
 			action       string
 		}
-		var cases []scenario
+		cases := []scenario{{api, cli, "projectless-apply"}}
 		for _, lead := range sources {
 			if lead != api {
 				for _, action := range []string{"shared-apply", "shared-rework", "shared-steer", "same-direct"} {
@@ -573,6 +574,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		cases = append(cases, scenario{api, cli, "direct-deny"}, scenario{api, cli, "deny"}, scenario{api, cli, "revise"}, scenario{cli, api, "steer"})
 		if runtime.GOOS == "darwin" {
+			cases = append(cases, scenario{agy, cli, "puddy-apply"}, scenario{api, agy, "projectless-apply"})
 			for _, lead := range sources {
 				cases = append(cases, scenario{lead, cn, "apply"}, scenario{cn, lead, "apply"})
 			}
@@ -592,6 +594,8 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			lead, worker := test.lead, test.worker
 			action, shared := strings.CutPrefix(test.action, "shared-")
 			action, same := strings.CutPrefix(action, "same-")
+			action, puddy := strings.CutPrefix(action, "puddy-")
+			action, projectless := strings.CutPrefix(action, "projectless-")
 			name := lead.name + "-to-" + worker.name + "-" + test.action
 			t.Run(name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(engine.WithRequestSource(context.Background(), "desktop"), 12*time.Second)
@@ -600,14 +604,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					t.Setenv("PUDDING_TEST_ACP_RPC_LOG", filepath.Join(t.TempDir(), "acp.log"))
 				}
 				dir, sid := t.TempDir(), "pair-"+name
-				file := filepath.Join(dir, "notes.txt")
-				if err := os.WriteFile(file, []byte("original\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				if err := db.CreateProject(ctx, &store.Project{ID: sid, Name: sid, RootDirs: []string{dir}}); err != nil {
-					t.Fatal(err)
-				}
-				sess := &store.Session{ID: sid, ProjectID: sid, Provider: lead.provider, Model: lead.model, ApprovalMode: store.ApprovalAsk,
+				sess := &store.Session{ID: sid, Provider: lead.provider, Model: lead.model, ApprovalMode: store.ApprovalAsk,
 					ExecutionModel: &store.ExecutionModel{Provider: worker.provider, Model: worker.model, ReasoningEffort: worker.effort}}
 				input := "handoff fixture " + action
 				switch {
@@ -633,7 +630,40 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				if action == "unfinished" {
 					sess.ApprovalMode = store.ApprovalFull
 				}
-				if err := db.CreateSession(ctx, sess); err != nil {
+				switch {
+				case puddy:
+					assistant, err := db.OpenAssistant(ctx, "Puddy", lead.provider, lead.model, store.AssistantAppearance{"version": 1})
+					if err != nil {
+						t.Fatal(err)
+					}
+					sid = assistant.Assistant.SessionID
+					mode, lease := store.ModeCode, store.ModeLeaseSession
+					if _, err := db.UpdateSession(ctx, sid, store.SessionUpdate{ActiveMode: &mode, ModeLease: &lease, ApprovalMode: &sess.ApprovalMode, ExecutionModel: sess.ExecutionModel}); err != nil {
+						t.Fatal(err)
+					}
+					dir, err = puddinghome.PrepareSessionWorkspace(home, sid)
+					if err != nil {
+						t.Fatal(err)
+					}
+				case projectless:
+					sess.ActiveMode, sess.ModeLease = store.ModeCode, store.ModeLeaseSession
+					if err := db.CreateSession(ctx, sess); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := host.SetSessionDirectories(ctx, sid, []string{dir}); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					sess.ProjectID = sid
+					if err := db.CreateProject(ctx, &store.Project{ID: sid, Name: sid, RootDirs: []string{dir}}); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.CreateSession(ctx, sess); err != nil {
+						t.Fatal(err)
+					}
+				}
+				file := filepath.Join(dir, "notes.txt")
+				if err := os.WriteFile(file, []byte("original\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: sid, TurnID: "prior-" + sid, ClientMessageID: "intro", UserMessageID: "intro-" + sid, UserText: "private lead history"}); err != nil {

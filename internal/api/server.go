@@ -200,6 +200,7 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/assistant").GET(s.getAssistant).PUT(s.saveAssistant).DELETE(s.deleteAssistant)
 	app.Route("/assistant/open").POST(s.openAssistant)
 	app.Route("/assistant/live").GET(s.assistantLiveProfiles).POST(s.startAssistantLive)
+	app.Route("/assistant/live/models").GET(s.assistantLiveModels)
 	app.Route("/assistant/live/control").POST(s.controlAssistantLive)
 	app.Route("/assistant/live/frame").POST(s.shareLiveFrame)
 	app.Route("/assistant/live/rtc").GET(s.liveRTC)

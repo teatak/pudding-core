@@ -12,7 +12,6 @@ import (
 	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/projectpath"
-	"github.com/teatak/pudding-core/internal/sessionworkspace"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
 )
@@ -91,7 +90,7 @@ func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command
 	if err != nil || session.ApprovalMode != store.ApprovalAuto || session.ApprovalModel == nil || !session.ApprovalModel.Enabled {
 		return nil
 	}
-	roots, err := e.agentReviewRoots(ctx, call)
+	_, roots, err := e.localAgentWorkspace(ctx, call.SessionID, call.TurnID)
 	if err != nil {
 		return nil
 	}
@@ -100,17 +99,6 @@ func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command
 		return nil
 	}
 	return e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
-}
-
-func (e *Engine) agentReviewRoots(ctx context.Context, call tool.Call) ([]string, error) {
-	workspace, err := e.SessionWorkspace(ctx, call.SessionID, call.TurnID, sessionworkspace.ScratchExisting)
-	if err != nil {
-		return nil, err
-	}
-	if e.attachmentHome != "" && (workspace.Project == nil || len(workspace.Project.RootDirs) == 0) {
-		workspace.AddRoots("agent", []string{e.localWorkspace(call.SessionID)})
-	}
-	return workspace.RootDirs, nil
 }
 
 var errUnverifiedOperation = errors.New("incomplete or unsupported agent operation")

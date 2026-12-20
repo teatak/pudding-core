@@ -177,7 +177,11 @@ func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store
 		e.wakeForAssistantTasks()
 	}()
 
-	result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, call)
+	// Live projects the original result onto a small field allowlist. A saved
+	// MCP preview might drop even the first item and requires result_ref
+	// readback, which isn't available to the voice model.
+	mcpPreview := speech == ""
+	result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, call, mcpPreview)
 	if callErr != nil || !result.Ok || call.Name != tool.CommandRun {
 		return result, callErr
 	}
@@ -205,7 +209,7 @@ func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store
 			SessionID: sessionID, TurnID: call.TurnID, CallID: store.NewID("call"), Name: tool.CommandSession,
 			Args: mustJSON(map[string]any{"action": "poll", "process_id": command.ProcessID, "offset": command.NextOffset, "wait_ms": 10000}),
 		}
-		result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, poll)
+		result, mode, callErr = e.executeDirectToolCall(turnCtx, mode, allowed, &parts, poll, mcpPreview)
 		result.CallID, result.Name = call.CallID, call.Name
 		if callErr != nil || !result.Ok {
 			return result, callErr
@@ -234,7 +238,7 @@ func directForegroundCommandResult(result tool.Result, reason string) (tool.Resu
 	return result, nil
 }
 
-func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode, allowed []provider.ToolDef, parts *turnPartAccumulator, call tool.Call) (tool.Result, store.AgentMode, error) {
+func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode, allowed []provider.ToolDef, parts *turnPartAccumulator, call tool.Call, mcpPreview bool) (tool.Result, store.AgentMode, error) {
 	parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: call.CallID, Name: call.Name, ArgsDelta: string(call.Args)})
 	if err := e.commitTurnParts(call.TurnID, parts, true); err != nil {
 		return tool.Result{}, mode, err
@@ -249,7 +253,7 @@ func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode
 	}
 	call.Name = tool.NormalizeLegacyContentTool(call.Name)
 	err := e.completeToolCall(call.SessionID, call.TurnID, allowed, parts, call, result)
-	if err == nil && result.Ok {
+	if mcpPreview && err == nil && result.Ok {
 		// Build previews only after saving the original. Searches and command
 		// polling use their own presentation after the session call completes.
 		switch call.Name {

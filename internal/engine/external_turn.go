@@ -229,7 +229,7 @@ func (e *Engine) executeSessionTool(ctx context.Context, sid string, active *act
 		ReadOnlyRoots: append([]tool.ReadOnlyRoot(nil), req.readOnlyRoots...),
 	}
 	previousMode := mode
-	reply.Result, mode, err = e.executeDirectToolCall(ctx, mode, defs, parts, call)
+	reply.Result, mode, err = e.executeDirectToolCall(ctx, mode, defs, parts, call, true)
 	if reply.Result.EndpointPluginID != "" {
 		reply.PluginID = reply.Result.EndpointPluginID
 	}

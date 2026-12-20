@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/teatak/pudding-core/internal/audio/driver"
 	"github.com/teatak/pudding-core/internal/audio/dsp/resample"
 	"github.com/teatak/pudding-core/internal/audio/frame"
+	"github.com/teatak/pudding-core/internal/audio/prompt"
 )
 
 var ErrInputBusy = errors.New("voice: microphone already in use")
@@ -325,12 +325,7 @@ func (l *LiveStream) Interrupt() {
 }
 
 func (l *LiveStream) Chime() {
-	const n = 2880
-	data := make([]byte, n*2)
-	for i := range n {
-		v := math.Sin(2*math.Pi*740*float64(i)/24000) * math.Sin(math.Pi*float64(i)/n)
-		binary.LittleEndian.PutUint16(data[i*2:], uint16(int16(v*2600)))
-	}
+	data := prompt.Chime()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_ = l.enqueueLocked(data, true)

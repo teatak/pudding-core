@@ -33,7 +33,7 @@ import (
 func TestAssistantLiveRemoteCannotControlMicrophone(t *testing.T) {
 	st := storetest.New(t)
 	srv := New(nil, st, st, event.NewHub()).WithVoice(voice.NewService(voice.ServiceConfig{})).Handler(testToken, nil)
-	for _, target := range []string{"GET /assistant/live", "POST /assistant/live", "POST /assistant/live/control", "POST /assistant/live/preview", "GET /assistant/live/rtc", "POST /assistant/live/frame"} {
+	for _, target := range []string{"GET /assistant/live", "GET /assistant/live/models?profileID=oa", "POST /assistant/live", "POST /assistant/live/control", "POST /assistant/live/preview", "GET /assistant/live/rtc", "POST /assistant/live/frame"} {
 		method, path, _ := strings.Cut(target, " ")
 		r := httptest.NewRequest(method, path, nil)
 		r.Header.Set("Authorization", "Bearer "+testToken)
@@ -185,6 +185,7 @@ func TestAssistantLiveCredentialStorage(t *testing.T) {
 	}
 	cfg.WithCredentialCipher(unavailableCredentialCipher{})
 	check("GET", "/assistant/live", http.StatusServiceUnavailable, "credential_storage_unavailable")
+	check("GET", "/assistant/live/models?profileID=google", http.StatusServiceUnavailable, "credential_storage_unavailable")
 	check("POST", "/assistant/live/preview", http.StatusServiceUnavailable, "credential_storage_unavailable")
 	check("POST", "/assistant/live", http.StatusServiceUnavailable, "credential_storage_unavailable")
 }
@@ -482,7 +483,15 @@ func TestAssistantLiveResponsesTaskDescription(t *testing.T) {
 	}
 	answer := strings.Repeat("one two three.", 32)
 	first, cursor := d.resultPage(answer)
-	notice := liveNotice{Status: "completed", Answer: first, Next: cursor}
+	notice := liveNotice{Request: d.requests[0], Status: "completed", Answer: first, Next: cursor}
+	if !strings.Contains(notice.commentary(), d.requests[0]) || !strings.HasSuffix(notice.commentary(), first) {
+		t.Fatal("missing task or result in voice update", notice.commentary())
+	}
+	pending := liveNotice{Task: "检查库存", Request: d.requests[0], Status: "approval_required"}
+	if got := pending.commentary(); !strings.Contains(got, pending.Task) || !strings.Contains(got, pending.Status) || strings.Contains(got, pending.Request) {
+		t.Fatal("approval reminder did not identify the assigned task", got)
+	}
+	notice.Task = strings.Repeat("查库存", 30)
 	if cursor == "" || !strings.Contains(notice.commentary(), cursor) || len([]rune(notice.commentary())) > 220 || first+d.pages[cursor] != answer {
 		t.Fatal("incomplete result", notice)
 	}
@@ -1070,6 +1079,24 @@ func TestAssistantLiveHandoffShowsPendingApprovalUntilResolved(t *testing.T) {
 }
 
 func TestAssistantLiveToolOutputScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		partial       bool
+	}{
+		{tool.SheetRead, `{"rows":[{},{},{},{},{}],"totalRows":6,"nextOffset":5}`, true},
+		{tool.SheetRead, `{"rows":[{}],"offset":5,"totalRows":6}`, false},
+		{tool.SessionRead, `{"messages":[{"role":"user","text":"hello"}],"hasMore":true}`, true},
+		{tool.HistorySearch, `{"messages":[{"role":"assistant","text":"partial","truncated":true}]}`, true},
+		{tool.HistoryGetMessage, `{"role":"assistant","text":"partial","truncated":true}`, true},
+		{tool.WebSearch, `{"results":[{"snippet":"` + strings.Repeat("文", 481) + `"}]}`, true},
+		{tool.SessionRead, `{"messages":[{"role":"user","text":"hello"}],"hasMore":false}`, false},
+		{tool.HistorySearch, `{"messages":[{"role":"user","text":"` + strings.Repeat("文", 480) + `"}]}`, false},
+	} {
+		got := liveToolContent(tc.name, tc.content)
+		if got == nil || got["truncated"] != tc.partial {
+			t.Errorf("%s: truncated=%v, want %t", tc.name, got["truncated"], tc.partial)
+		}
+	}
 	for _, tc := range []struct{ name, content, want string }{
 		{"builtin_assistant_task_list", `{"tasks":[{"status":"failed","summary":"private","collectResult":true},{"status":"completed","summary":"private","collectResult":false},{"status":"completed","summary":"delivered","collectResult":true}]}`, "delivered"},
 		{"builtin_assistant_project", `{"projects":[{"id":"p","name":"Docs","rootDirs":["private"]}]}`, "Docs"},

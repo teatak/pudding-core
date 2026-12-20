@@ -55,7 +55,7 @@ func (c *Client) openAISetup(name, history string, preview bool) map[string]any 
 		language = "en"
 	}
 	session := map[string]any{
-		"model": GPTLive, "store": false,
+		"model": c.model, "store": false,
 		"audio": map[string]any{"format": map[string]any{"type": "audio/pcm", "rate": 24000}, "output": map[string]string{"voice": voice}},
 	}
 	var seed string
@@ -93,7 +93,7 @@ func (c *Client) openAISetup(name, history string, preview bool) map[string]any 
 }
 
 func (c *Client) connectOpenAI(ctx context.Context, name, history string, preview bool) (*openAISession, error) {
-	if !ValidModelVoice(GPTLive, c.voice) || (!preview && !ValidThinkingLevel(GPTLive, c.thinkingLevel)) {
+	if !IsOpenAI(c.model) || !ValidModelVoice(c.model, c.voice) || (!preview && !ValidThinkingLevel(c.model, c.thinkingLevel)) {
 		return nil, ErrProtocol
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -255,6 +255,7 @@ type openAIDecoder struct {
 	heard        bool
 	endMS        int
 	speaking     bool
+	priorReply   bool
 	quietBytes   int
 	settled      bool
 	delegationID string
@@ -282,6 +283,7 @@ func (d *openAIDecoder) decode(in openAIEvent) (Event, bool, error) {
 		}
 		if !d.heard || in.StartMS-d.endMS > 1200 || d.settled {
 			ev.VoiceActivity.Type = "ACTIVITY_START"
+			d.priorReply = d.speaking
 			d.heard = true
 			d.settled = false
 			d.delegationID = ""
@@ -310,6 +312,9 @@ func (d *openAIDecoder) decode(in openAIEvent) (Event, bool, error) {
 			}
 		}
 		if audible(data) {
+			if !d.speaking || d.quietBytes > 0 {
+				d.priorReply = false
+			}
 			d.speaking = true
 			d.quietBytes = 0
 		} else {
@@ -320,7 +325,14 @@ func (d *openAIDecoder) decode(in openAIEvent) (Event, bool, error) {
 			if d.quietBytes >= 24000*2*7/10 {
 				d.speaking = false
 				c.TurnComplete = true
-				if d.delegationID == "" || d.settled {
+				if d.priorReply {
+					// Flush the old audio without ending the caller's new
+					// utterance or resolving its pending visual handoff.
+					c.InteractionStatus = "IN_PROGRESS"
+				} else if d.delegationID == "" || d.settled {
+					// After an ordinary reply, even a quick follow-up must
+					// start a new transcript and authorization scope.
+					d.settled = true
 					ev.VoiceActivity.Type = "ACTIVITY_END"
 				}
 				return ev, true, nil

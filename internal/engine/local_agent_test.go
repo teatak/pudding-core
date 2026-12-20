@@ -520,7 +520,6 @@ func TestLocalAgentQoder(t *testing.T) {
 		t.Fatalf("remote submit: %v", err)
 	}
 	e.SetLocalHostEndpoint("http://127.0.0.1:1234/local-agent-mcp")
-	project := &store.Session{ProjectID: "project"}
 	custom, err := db.SaveAgent("", config.AgentProfile{DisplayName: "Custom CLI", Command: binary, Args: []string{"--acp"}, Enabled: true})
 	if err != nil {
 		t.Fatal(err)
@@ -529,6 +528,14 @@ func TestLocalAgentQoder(t *testing.T) {
 	if _, err := e.ACPCatalog(remote, custom.ID, ""); !errors.Is(err, ErrLocalAgentDesktop) {
 		t.Fatalf("desktop route admitted raw remote source: %v", err)
 	}
+	assistant, err := db.OpenAssistant(ctx, "Puddy", "api", "planner", store.AssistantAppearance{"version": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	puddy := &store.Session{ID: assistant.Assistant.SessionID, ExecutionModel: &store.ExecutionModel{Provider: acp.QoderProvider, Model: "pro"}}
+	if _, err := e.localExecutionSnapshot(AllowRemoteConversation(remote), puddy); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("remote Puddy handoff to local executor: %v", err)
+	}
 	for _, id := range []string{acp.QoderProvider, acp.QoderCNProvider, custom.ID} {
 		eligible := acp.SupportsReadOnlyProjects()
 		list, err := e.ACPCatalog(ctx, id, "")
@@ -536,14 +543,14 @@ func TestLocalAgentQoder(t *testing.T) {
 			t.Fatalf("ACP handoff capabilities for %s: %+v %v", id, list, err)
 		}
 		for _, executing := range []bool{false, true} {
-			_, err := e.hostedAdapter(ctx, project, id, "pro", executing)
+			_, err := e.hostedAdapter(ctx, id, "pro", executing)
 			if eligible && err != nil || !eligible && !errors.Is(err, ErrProviderConfig) {
 				t.Fatalf("ACP handoff %s executing=%t: %v", id, executing, err)
 			}
-			if _, err := e.hostedAdapter(remote, project, id, "pro", executing); !errors.Is(err, ErrLocalAgentDesktop) {
+			if _, err := e.hostedAdapter(remote, id, "pro", executing); !errors.Is(err, ErrLocalAgentDesktop) {
 				t.Fatalf("raw remote ACP %s executing=%t: %v", id, executing, err)
 			}
-			_, err = e.hostedAdapter(AllowRemoteConversation(remote), project, id, "pro", executing)
+			_, err = e.hostedAdapter(AllowRemoteConversation(remote), id, "pro", executing)
 			if eligible && err != nil || !eligible && !errors.Is(err, ErrProviderConfig) {
 				t.Fatalf("paired ACP %s executing=%t: %v", id, executing, err)
 			}

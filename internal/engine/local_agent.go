@@ -429,22 +429,44 @@ func (e *Engine) closeLocalAgents(id string) {
 }
 
 func (e *Engine) localCWD(ctx context.Context, sess *store.Session) (string, error) {
+	var project *store.Project
 	if sess.ProjectID != "" {
-		project, err := e.store.GetProject(ctx, sess.ProjectID)
+		var err error
+		project, err = e.store.GetProject(ctx, sess.ProjectID)
 		if err != nil {
 			return "", err
 		}
-		if len(project.RootDirs) > 0 {
-			return project.RootDirs[0], nil
-		}
 	}
-	if e.attachmentHome == "" {
+	cwd := e.localAgentDir(sess.ID, project)
+	if cwd == "" {
 		return "", fmt.Errorf("%w: Pudding home is unavailable", ErrLocalAgent)
 	}
-	return e.localWorkspace(sess.ID), nil
+	return cwd, nil
 }
+
+func (e *Engine) localAgentDir(id string, project *store.Project) string {
+	if project != nil && len(project.RootDirs) > 0 {
+		return project.RootDirs[0]
+	}
+	return e.localWorkspace(id)
+}
+
 func (e *Engine) localWorkspace(id string) string {
 	return home.SessionWorkspacePath(e.attachmentHome, id)
+}
+
+// The CLI's private cwd may differ from the directories granted for tools.
+// Include both in the read-only sandbox and native command review.
+func (e *Engine) localAgentWorkspace(ctx context.Context, sessionID, turnID string) (string, []string, error) {
+	workspace, err := e.SessionWorkspace(ctx, sessionID, turnID, sessionworkspace.ScratchExisting)
+	if err != nil {
+		return "", nil, err
+	}
+	cwd := e.localAgentDir(sessionID, workspace.Project)
+	if cwd != "" {
+		workspace.AddRoots("agent", []string{cwd})
+	}
+	return cwd, workspace.RootDirs, nil
 }
 
 func (e *Engine) prepareLocalWorkspace(ctx context.Context, sessionID, turnID string, mode store.AgentMode) error {
@@ -624,14 +646,14 @@ func (e *Engine) prepareLocal(ctx context.Context, id, turnID string, resolved *
 	fullAccess := agy && sess.ApprovalMode == store.ApprovalFull && !hosted
 	var readOnlyProjects []string
 	if hosted {
-		project, err := e.store.GetProject(ctx, sess.ProjectID)
+		cwd, roots, err := e.localAgentWorkspace(ctx, id, turnID)
 		if err != nil {
 			return err
 		}
-		if e.localHostEndpoint == "" || !acp.SupportsReadOnlyProjects() || len(project.RootDirs) == 0 || project.RootDirs[0] != cfg.CWD {
-			return fmt.Errorf("%s requires a read-only workspace matching the queued project", agent.Name)
+		if e.localHostEndpoint == "" || !acp.SupportsReadOnlyProjects() || cwd == "" || cwd != cfg.CWD {
+			return fmt.Errorf("%s requires a read-only workspace matching the queued working directory", agent.Name)
 		}
-		readOnlyProjects = project.RootDirs
+		readOnlyProjects = roots
 	}
 	if !executor && r.state == nil {
 		state, err := e.store.GetLocalAgentState(ctx, id, agent.Provider, cfg.AccountID)

@@ -51,6 +51,33 @@ func (s *Server) assistantLiveProfiles(c *cart.Context) error {
 	return nil
 }
 
+// Model discovery runs separately from loading the local profiles so that
+// opening settings and redial never have to wait on either provider.
+func (s *Server) assistantLiveModels(c *cart.Context) error {
+	if !s.liveAllowed(c) {
+		return nil
+	}
+	id := c.Request.URL.Query().Get("profileID")
+	if id == "" {
+		return badRequest(c, "invalid_input")
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+	p, err := s.config.GetProviderProfile(ctx, id)
+	if err != nil || !live.Eligible(p) {
+		return s.liveCredentialError(c, err)
+	}
+	models, err := live.ListModels(ctx, p)
+	if err != nil || len(models) == 0 {
+		// Keep the last usable catalog in the desktop. Provider errors can contain credentials.
+		c.JSON(http.StatusBadGateway, map[string]string{"error": "live_catalog_unavailable"})
+		return nil
+	}
+	c.Response.Header().Set("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, map[string]any{"models": models})
+	return nil
+}
+
 func (s *Server) liveCredentialError(c *cart.Context, err error) error {
 	if errors.Is(err, credentialstore.ErrUnavailable) {
 		return s.fail(c, err)
@@ -206,8 +233,8 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		server: s, sessionID: in.SessionID, assistantName: snapshot.Assistant.Name, cancel: cancel, controls: make(chan string, 4),
 		state: liveState{ID: store.NewID("live"), Phase: "connecting"}, end: make(chan struct{}), keepNotes: in.KeepNotes,
 	}
-	if in.Model == live.GPTLive {
-		call.tryRTC = in.WebRTC
+	if live.IsOpenAI(in.Model) {
+		call.tryRTC = in.WebRTC && live.SupportsVideo(in.Model)
 	} else {
 		call.frames = make(chan []byte)
 	}
