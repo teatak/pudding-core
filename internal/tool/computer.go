@@ -48,9 +48,28 @@ func (r *BuiltinRunner) computerListApps(ctx context.Context, call Call) Result 
 	if ready := r.computerReady(call, out); ready != nil {
 		return *ready
 	}
+	var args struct {
+		Query *string `json:"query"`
+	}
+	if err := decodeStructToolArgs(call.Args, &args); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
+	if err := normalizeComputerQuery(args.Query); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
 	apps, err := r.computer.ListApps(ctx, call.SessionID)
 	if err != nil {
 		return computerToolError(out, err)
+	}
+	if args.Query != nil {
+		query := strings.ToLower(*args.Query)
+		matches := make([]computer.Application, 0)
+		for _, app := range apps.Apps {
+			if strings.Contains(strings.ToLower(app.Name), query) || strings.Contains(strings.ToLower(app.AppID), query) {
+				matches = append(matches, app)
+			}
+		}
+		apps.Apps = matches
 	}
 	out.Ok = true
 	out.Content = jsonString(map[string]any{"ok": true, "result": apps})
@@ -255,6 +274,16 @@ func computerToolError(out Result, err error) Result {
 	return out
 }
 
+func normalizeComputerQuery(query *string) error {
+	if query != nil {
+		*query = strings.TrimSpace(*query)
+		if *query == "" || utf8.RuneCountInString(*query) > 500 {
+			return fmt.Errorf("query must contain 1 to 500 characters")
+		}
+	}
+	return nil
+}
+
 func decodeComputerObserveArgs(raw []byte) (computerObserveArgs, error) {
 	var args computerObserveArgs
 	if err := decodeStructToolArgs(raw, &args); err != nil {
@@ -274,11 +303,9 @@ func decodeComputerObserveArgs(raw []byte) (computerObserveArgs, error) {
 		if args.IncludeAccessibility != nil && !*args.IncludeAccessibility {
 			return args, fmt.Errorf("query requires accessibility observation")
 		}
-		query := strings.TrimSpace(*args.Query)
-		if query == "" || utf8.RuneCountInString(query) > 500 {
-			return args, fmt.Errorf("query must contain 1 to 500 characters")
+		if err := normalizeComputerQuery(args.Query); err != nil {
+			return args, err
 		}
-		args.Query = &query
 	}
 	if args.MaxElements < 0 || args.MaxElements > 1000 {
 		return args, fmt.Errorf("maxElements must be between 1 and 1000 when provided")

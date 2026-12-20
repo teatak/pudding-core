@@ -26,11 +26,22 @@ type LiveVAD interface {
 	Close()
 }
 
+// LiveInput is built from one snapshot of the shared VAD settings per call.
+type LiveInput struct {
+	VAD       LiveVAD
+	Preroll   time.Duration
+	MinEnergy float64
+}
+
 // Keep the input clock running for server turn detection. Replay just the
 // onset once Silero confirms speech, never the whole stretch of background.
 type liveGate struct {
-	vad          LiveVAD
+	LiveInput
+	echo         liveEcho
+	inSpeech     bool
 	onset        []byte
+	heardSpeech  bool
+	openingGain  float64
 	protectUntil time.Time
 }
 
@@ -38,8 +49,11 @@ type liveGate struct {
 // never let protected samples come back through the VAD onset buffer.
 func (g *liveGate) firstReply(now time.Time) {
 	g.protectUntil = now.Add(500 * time.Millisecond)
+	g.inSpeech = false
+	g.heardSpeech = true
+	g.openingGain = 0
 	g.onset = nil
-	g.vad.Reset()
+	g.VAD.Reset()
 }
 
 func (g *liveGate) filter(pcm []byte, now time.Time, level float64, playing bool) []byte {
@@ -47,31 +61,60 @@ func (g *liveGate) filter(pcm []byte, now time.Time, level float64, playing bool
 		clear(pcm)
 		return pcm
 	}
-	if g.vad.Speech(pcm) {
-		// A faint echo can still open Silero just after warm-up. Only require
-		// stronger speech to start the first interruption, never to sustain it.
-		if !g.protectUntil.IsZero() {
-			if playing && now.Before(g.protectUntil.Add(1500*time.Millisecond)) && level < 0.02 {
-				g.onset = nil
-				clear(pcm)
-				return pcm
-			}
-			g.protectUntil = time.Time{}
-		}
-		if len(g.onset) == 0 {
+	if g.VAD.Speech(pcm) {
+		// Require more energy during first-reply warm-up. On all replies
+		// check for delayed speaker audio before accepting a new voice.
+		loud := level >= g.MinEnergy
+		weakStart := !g.protectUntil.IsZero() && playing && now.Before(g.protectUntil.Add(1500*time.Millisecond)) && !loud
+		if !g.inSpeech && (weakStart || g.echo.matches(loud)) {
+			// Silero can keep an echo marked as speech past playback.
+			g.VAD.Reset()
+			g.onset = nil
+			clear(pcm)
 			return pcm
 		}
-		speech := append(g.onset, pcm...)
-		g.onset = nil
-		return speech
+		g.protectUntil = time.Time{}
+		g.inSpeech = true
+		if len(g.onset) > 0 {
+			pcm = append(g.onset, pcm...)
+			g.onset = nil
+		}
+		g.adjustOpening(pcm, level, playing)
+		return pcm
 	}
-	const keep = 16000 * 2 * 320 / 1000 // 320 ms of mono PCM16
+	g.inSpeech = false
+	g.openingGain = 0
+	keep := int(g.Preroll.Milliseconds()) * 32 // 16 kHz mono PCM16
 	g.onset = append(g.onset, pcm...)
 	if len(g.onset) > keep {
 		g.onset = g.onset[len(g.onset)-keep:]
 	}
 	clear(pcm)
 	return pcm
+}
+
+// A quiet greeting can pass Silero but never trigger Live's detector.
+// Only lift the first confirmed utterance, never playback or later turns.
+func (g *liveGate) adjustOpening(pcm []byte, level float64, playing bool) {
+	const target = 0.02
+	if !g.heardSpeech {
+		g.heardSpeech = true
+		// Measure the whole onset, including syllables before confirmation.
+		f := frame.PCM16{Format: frame.Format{SampleRate: 16000, Channels: 1}, Data: pcm}
+		if peak := pcmPeakFrameRMSLevel(f, 20*time.Millisecond); peak > 0 && peak < target {
+			g.openingGain = min(4, target/peak)
+		}
+	}
+	if playing || level >= target {
+		g.openingGain = 0
+	}
+	if g.openingGain <= 1 {
+		return
+	}
+	for i := 0; i+1 < len(pcm); i += 2 {
+		sample := float64(int16(binary.LittleEndian.Uint16(pcm[i:]))) * g.openingGain
+		binary.LittleEndian.PutUint16(pcm[i:], uint16(int16(max(-32768, min(32767, sample)))))
+	}
 }
 
 // LiveStream holds the same capture lease as BindInput. Only the DSP is shared:
@@ -85,9 +128,9 @@ type LiveStream struct {
 	input              chan []byte
 	captureMu          sync.Mutex
 	gate               liveGate
+	diagnostics        liveDiagnostics
 	inputResampler     *resample.Linear
 	paused             bool
-	changed            chan struct{}
 	playbackGeneration atomic.Uint64
 	level              atomic.Int64
 	outputLevel        atomic.Int64
@@ -114,10 +157,10 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 	if s.live != nil || before.InputOwner != "" && before.InputOwner != replaceOwner {
 		return nil, ErrInputBusy
 	}
-	if s.newLiveVAD == nil {
+	if s.newLiveInput == nil {
 		return nil, ErrLiveVAD
 	}
-	vad, err := s.newLiveVAD(ctx)
+	input, err := s.newLiveInput(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrLiveVAD, err)
 	}
@@ -128,36 +171,46 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 	}
 	if !s.driverReady {
 		if err := d.Init(ctx); err != nil {
-			vad.Close()
+			input.VAD.Close()
 			return nil, err
 		}
 		s.driverReady = true
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	l := &LiveStream{service: s, session: session, ctx: ctx, cancel: cancel, done: make(chan struct{}), input: make(chan []byte, 10), changed: make(chan struct{}, 1), wake: make(chan struct{}, 1), output: resample.NewLinear(24000, d.OutputFormat().SampleRate)}
+	l := &LiveStream{service: s, session: session, ctx: ctx, cancel: cancel, done: make(chan struct{}), input: make(chan []byte, 10), wake: make(chan struct{}, 1), output: resample.NewLinear(24000, d.OutputFormat().SampleRate)}
 	l.paused = true
-	l.gate.vad = vad
+	l.gate.LiveInput = input
 	l.inputResampler = resample.NewLinear(d.InputFormat().SampleRate, 16000)
 	s.resetCaptureDSP()
 	if s.aec != nil {
 		s.aec.Reset()
 	}
-	// A new output route can also reopen the same input. Only a different
-	// microphone needs consent again. Keep the WebSocket and playback alive.
+	// A route refresh may reopen the same microphone. Discard buffered
+	// samples only for a different input, preserving the user's mute state.
 	var device string
 	observed := driver.WithInputObserver(ctx, func(name string) {
 		if device != "" && name != device {
-			l.Pause(true)
-			select {
-			case l.changed <- struct{}{}:
-			default:
-			}
+			l.captureMu.Lock()
+			l.resetInputLocked()
+			l.captureMu.Unlock()
 		}
 		device = name
 	})
+	var silence []byte
 	err = d.StartCapture(observed, func(pcm frame.PCM16) {
 		if ctx.Err() != nil {
 			return
+		}
+		// Keep WebRTC's render clock running between replies. Omitting these
+		// frames makes the next burst of speaker audio look like new speech.
+		if s.aec != nil && !l.playing.Load() {
+			if len(silence) != len(pcm.Data) {
+				silence = make([]byte, len(pcm.Data))
+			}
+			if err := s.aec.PushRender(frame.PCM16{Format: pcm.Format, Data: silence, Timestamp: pcm.Timestamp}); err != nil {
+				cancel()
+				return
+			}
 		}
 		processed, err := s.processCapture(pcm)
 		if err != nil {
@@ -166,15 +219,22 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 		}
 		l.captureMu.Lock()
 		defer l.captureMu.Unlock()
-		if l.paused || ctx.Err() != nil || len(l.changed) > 0 {
+		if l.paused || ctx.Err() != nil {
 			return
 		}
+		if d := &l.diagnostics; d.queue != nil {
+			at := time.Since(d.started)
+			d.push(micTrack, at, pcm.Data)
+			d.push(processedTrack, at, processed.Data)
+		}
 		level := pcmRMSLevel(processed)
+		playing := l.playing.Load()
+		l.gate.echo.capture(pcm, level >= l.gate.MinEnergy, playing)
 		l.level.Store(int64(level * inputLevelScale))
 		data := l.inputResampler.Process(processed.Data)
 		if len(data) > 0 {
 			select {
-			case l.input <- l.gate.filter(data, time.Now(), level, l.playing.Load()):
+			case l.input <- l.gate.filter(data, time.Now(), level, playing):
 			default:
 			} // never block PortAudio on network I/O
 		}
@@ -186,7 +246,7 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 		cancel()
 		_ = d.StopCapture(context.Background())
 		_ = d.StopPlayback(context.Background())
-		vad.Close()
+		input.VAD.Close()
 		return nil, err
 	}
 	s.live = l
@@ -194,9 +254,8 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 	return l, nil
 }
 
-func (l *LiveStream) InputChanged() <-chan struct{} { return l.changed }
-func (l *LiveStream) Done() <-chan struct{}         { return l.ctx.Done() }
-func (l *LiveStream) Input() <-chan []byte          { return l.input }
+func (l *LiveStream) Done() <-chan struct{} { return l.ctx.Done() }
+func (l *LiveStream) Input() <-chan []byte  { return l.input }
 func (l *LiveStream) Pause(paused bool) {
 	l.captureMu.Lock()
 	defer l.captureMu.Unlock()
@@ -204,8 +263,19 @@ func (l *LiveStream) Pause(paused bool) {
 		return
 	}
 	l.paused = paused
-	l.gate.vad.Reset()
+	l.resetInputLocked()
+	if !paused {
+		// Prime it locally with 160 ms of silence, never with pre-call audio.
+		l.gate.VAD.Speech(make([]byte, 16000*2*160/1000))
+	}
+}
+
+func (l *LiveStream) resetInputLocked() {
+	l.gate.VAD.Reset()
 	l.gate.onset = nil
+	l.gate.openingGain = 0
+	l.gate.inSpeech = false
+	l.gate.echo = liveEcho{}
 	l.inputResampler.Reset()
 	l.level.Store(0)
 	for {
@@ -299,6 +369,11 @@ func (l *LiveStream) playback() {
 		clear(buf[n:])
 		l.mu.Unlock()
 		f := frame.PCM16{Format: format, Data: buf, Timestamp: time.Now()}
+		if reply {
+			l.captureMu.Lock()
+			l.gate.echo.duck(f)
+			l.captureMu.Unlock()
+		}
 		level := pcmRMSLevel(f)
 		l.outputLevel.Store(int64(level * inputLevelScale))
 		// PortAudio detaches both streams while refreshing the device list.
@@ -327,12 +402,18 @@ func (l *LiveStream) playback() {
 		// Start once on audible model output, not the chime, leading
 		// silence, or packets still waiting for an output device.
 		const audibleRMS = 0.003 // about -50 dBFS
-		if firstReply && reply && level > audibleRMS {
-			firstReply = false
-			l.captureMu.Lock()
-			l.gate.firstReply(time.Now())
-			l.captureMu.Unlock()
+		l.captureMu.Lock()
+		if d := &l.diagnostics; d.queue != nil {
+			d.push(playbackTrack, time.Since(d.started), f.Data)
 		}
+		if reply {
+			if firstReply && level > audibleRMS {
+				firstReply = false
+				l.gate.firstReply(time.Now())
+			}
+			l.gate.echo.played(f)
+		}
+		l.captureMu.Unlock()
 		if s.aec != nil {
 			if err := s.aec.PushRender(frame.PCM16{Format: s.driver.InputFormat(), Data: ref.Process(buf), Timestamp: f.Timestamp}); err != nil {
 				l.cancel()
@@ -360,9 +441,17 @@ func (s *Service) stopLiveLocked() {
 	<-l.done
 	_ = s.driver.StopCapture(context.Background())
 	l.captureMu.Lock()
-	l.gate.vad.Close()
+	l.gate.VAD.Close()
+	d := &l.diagnostics
+	if d.queue != nil {
+		l.paused = true
+		close(d.queue)
+	}
 	l.captureMu.Unlock()
 	_ = s.driver.StopPlayback(context.Background())
+	if d.done != nil {
+		<-d.done
+	}
 	s.resetCaptureDSP()
 	if s.aec != nil {
 		s.aec.Reset()

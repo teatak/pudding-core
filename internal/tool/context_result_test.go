@@ -12,6 +12,39 @@ import (
 	"unicode/utf8"
 )
 
+func TestMCPListPreviewPreservesRecordsAndMetadata(t *testing.T) {
+	items := make([]string, 80)
+	for i := range items {
+		items[i] = fmt.Sprintf("%d %s", i, strings.Repeat("中文<&>", 12))
+	}
+	raw := jsonString(map[string]any{"ok": true, "entries": items, "nextCursor": "opaque", "truncated": true, "warnings": []string{"limited"}})
+	result := Result{Ok: true, SummaryKind: SummaryReturnedItems, SummaryCount: len(items), Content: raw}
+	ref := ResultReference{TurnID: "turn", CallID: "call"}
+	view := MCPListPreview(result, ref)
+	var page struct {
+		Ref        ResultReference `json:"result_ref"`
+		Entries    []string
+		Warnings   []string
+		NextCursor string
+		Truncated  bool
+	}
+	if len(view) > ModelPreviewBytes || json.Unmarshal([]byte(view), &page) != nil || page.Ref != ref || page.NextCursor != "opaque" || !page.Truncated || !reflect.DeepEqual(page.Warnings, []string{"limited"}) || len(page.Entries) == 0 || len(page.Entries) >= len(items) || !reflect.DeepEqual(page.Entries, items[:len(page.Entries)]) {
+		t.Fatalf("lost metadata or split an entry in %d bytes", len(view))
+	}
+	if MCPListPreview(result, ResultReference{}) != raw {
+		t.Fatal("shortened without a reference")
+	}
+	result.Ok = false
+	if MCPListPreview(result, ref) != raw {
+		t.Fatal("shortened execution failure")
+	}
+	result.Ok = true
+	result.MCPResult = json.RawMessage(`{"content":[{"type":"text","text":"raw"}]}`)
+	if MCPListPreview(result, ref) != raw {
+		t.Fatal("changed native MCP envelope")
+	}
+}
+
 func TestModelSearchNumbersCanonicalContextWithoutDuplicatingText(t *testing.T) {
 	base := t.TempDir()
 	realBase := filepath.Join(base, "real")

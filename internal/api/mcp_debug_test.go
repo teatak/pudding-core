@@ -887,6 +887,15 @@ type mcpObservedApp struct {
 	window computer.Observation
 }
 
+func (app mcpObservedApp) ListApps(context.Context, string) (computer.AppList, error) {
+	apps := make([]computer.Application, 0, 160)
+	for i := 0; i < 159; i++ {
+		apps = append(apps, computer.Application{AppID: fmt.Sprintf("com.example.Other%d", i), Name: fmt.Sprintf("应用 %d", i), Controllable: i != 0})
+	}
+	apps = append(apps, computer.Application{AppID: "com.example.Editor", Name: "编辑器", Active: true, Running: true, Controllable: true, Instances: []computer.ApplicationInstance{{PID: 24, AppPath: "/Applications/Editor.app", Active: true}}})
+	return computer.AppList{Apps: apps}, nil
+}
+
 func (app mcpObservedApp) Observe(context.Context, string, string, uint32, int) (computer.Observation, error) {
 	return app.window, nil
 }
@@ -922,6 +931,27 @@ func TestExternalMCPComputerObservationAndReadback(t *testing.T) {
 		return block["text"].(string)
 	}
 	call(tool.PluginLoad, map[string]any{"plugin_id": plugin.BuiltinComputerUseID})
+	for _, query := range []string{" 编辑 ", "EXAMPLE.editor"} {
+		var matches struct{ Result computer.AppList }
+		raw := call(tool.ComputerListApps, map[string]any{"query": query})
+		if json.Unmarshal([]byte(raw), &matches) != nil || len(matches.Result.Apps) != 1 || matches.Result.Apps[0].AppID != appID || len(matches.Result.Apps[0].Instances) != 1 || matches.Result.Apps[0].Instances[0].PID != 24 {
+			t.Fatalf("application query lost its exact instance: %.200s", raw)
+		}
+	}
+	var inventory struct {
+		Ref   tool.ResultReference `json:"result_ref"`
+		Total int                  `json:"total_apps"`
+		Apps  [][]string
+	}
+	raw := call(tool.ComputerListApps, map[string]any{})
+	if len(raw) > tool.ModelPreviewBytes || json.Unmarshal([]byte(raw), &inventory) != nil || inventory.Total != 160 || inventory.Ref.TurnID != turn || len(inventory.Apps) != 160 || !slices.Contains(inventory.Apps[0], "controllable=false") || !slices.Contains(inventory.Apps[159], "active") {
+		t.Fatalf("unexpected compact inventory: %d bytes %.160s", len(raw), raw)
+	}
+	var saved struct{ Items []computer.Application }
+	last := call(tool.HistoryGetMessage, map[string]any{"result_ref": inventory.Ref, "field": "/result/apps", "unit": "items", "offset": 159})
+	if json.Unmarshal([]byte(last), &saved) != nil || len(saved.Items) != 1 || saved.Items[0].AppID != appID || len(saved.Items[0].Instances) != 1 || saved.Items[0].Instances[0].AppPath != "/Applications/Editor.app" {
+		t.Fatalf("original app data lost: %s", last)
+	}
 	tree := call(tool.ComputerObserve, map[string]any{"appID": appID, "windowID": windowID})
 	if !strings.Contains(tree, "\n└─ #1 AXTextField\t") || !strings.Contains(tree, `"elementID":"field"`) {
 		t.Fatalf("missing actionable model-facing control: %s", tree)
@@ -945,6 +975,14 @@ func TestExternalMCPComputerObservationAndReadback(t *testing.T) {
 	filtered := call(tool.ComputerObserve, map[string]any{"appID": appID, "windowID": windowID, "query": "textfield"})
 	if !strings.Contains(filtered, `"match":true`) || !strings.Contains(filtered, `"elementID":"field"`) || !strings.Contains(filtered, "#0 AXWindow") {
 		t.Fatalf("MCP query lost matching field or parent: %s", filtered)
+	}
+	header, _, _ = strings.Cut(filtered, "\n")
+	if err := json.Unmarshal([]byte(header), &meta); err != nil {
+		t.Fatal(err)
+	}
+	controls := call(tool.HistoryGetMessage, map[string]any{"result_ref": meta.Ref, "field": "/observation/elements", "unit": "items", "offset": 1})
+	if !strings.Contains(controls, `"elementID":"field"`) || !strings.Contains(controls, `"total_items":2`) {
+		t.Fatalf("missing original AX control: %s", controls)
 	}
 }
 
@@ -993,6 +1031,27 @@ func TestExternalMCPFilePreviews(t *testing.T) {
 	items := page["items"].([]any)
 	if len(items) != 1 || items[0].(map[string]any)["text"] != "sample line 30" {
 		t.Fatalf("last canonical match missing: %v", page)
+	}
+	// A non-computer list uses the same snapshot machinery and preserves
+	// the tool's own truncation status, independent of the transport preview.
+	for i := 0; i < 90; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("entry-%03d.txt", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := call(tool.FileList, map[string]any{"scope": "project", "path": root, "max_entries": 100})
+	if list["preview_only"] != true || list["totalCount"] != float64(91) || list["truncated"] != false {
+		t.Fatalf("listing metadata lost: %v", list["totalCount"])
+	}
+	next := list["read_more"].(map[string]any)
+	args := next["arguments"].(map[string]any)
+	n := len(list["entries"].([]any))
+	if n == 0 || n >= 91 || args["offset"] != float64(n) || next["tool"] != tool.HistoryGetMessage {
+		t.Fatalf("bad listing continuation: %v", next)
+	}
+	more := call(tool.HistoryGetMessage, args)
+	if more["total_items"] != float64(91) || more["items"].([]any)[0].(map[string]any)["name"] != fmt.Sprintf("entry-%03d.txt", n) {
+		t.Fatalf("listing gap: %v", more)
 	}
 }
 

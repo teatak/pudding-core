@@ -2609,6 +2609,55 @@ func TestLocalAgentRestoreClassification(t *testing.T) {
 	})
 }
 
+func TestLocalAgentPendingHistoryVoiceCall(t *testing.T) {
+	ctx := context.Background()
+	db := storetest.New(t)
+	if err := db.CreateSession(ctx, &store.Session{ID: "voice"}); err != nil {
+		t.Fatal(err)
+	}
+	note, err := db.RecordAssistantCall(ctx, store.WidgetNoticeInput{SessionID: "voice", ClientMessageID: "live_saved", Text: "preview only", Metadata: json.RawMessage(`{"assistantCall":{"seconds":20,"summary":"约好晚餐","transcript":[{"role":"user","text":"吃什么？"},{"role":"assistant","text":"青团"}]}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{store: db}
+	history, err := e.localPendingHistory(ctx, "voice", "", "", "", true)
+	if err != nil || len(history) != 1 || !strings.Contains(history[0].Text, "青团") || !strings.Contains(history[0].Text, "吃什么？") || strings.Count(history[0].Text, "约好晚餐") != 1 || strings.Contains(history[0].Text, "preview only") {
+		t.Fatal("missing call transcript", history, err)
+	}
+	history, err = e.localPendingHistory(ctx, "voice", "", note.Message.TurnID, "", true)
+	if err != nil || len(history) != 0 {
+		t.Fatal("replayed acknowledged call", err)
+	}
+}
+
+func TestLocalAgentPendingHistoryVoiceCallAfterHandoff(t *testing.T) {
+	ctx := context.Background()
+	db := storetest.New(t)
+	if err := db.CreateSession(ctx, &store.Session{ID: "voice"}); err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{store: db}
+	save := func(meta string, parts ...store.ContentPart) {
+		t.Helper()
+		if _, err := db.RecordAssistantCall(ctx, store.WidgetNoticeInput{SessionID: "voice", ClientMessageID: "live_test", Text: "call", Metadata: json.RawMessage(meta), AssistantParts: parts}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(`{"assistantCall":{"pending":true,"seconds":0}}`)
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "voice", TurnID: "task", UserMessageID: "task_input", ClientMessageID: "spoken_task", UserText: "previous request"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "task", Status: store.TurnCompleted, AssistantParts: store.TextPart("previous answer")}); err != nil {
+		t.Fatal(err)
+	}
+	save("", store.ContentPart{Type: store.ContentPartToolResult, CallID: "camera", Name: tool.CameraCapture, Ok: true, Attachments: []store.Attachment{{ID: "photo", Name: "photo.jpg", MIME: "image/jpeg", AttachmentKey: "photo-key"}}})
+	save(`{"assistantCall":{"seconds":30,"turnIDs":["task"],"summary":"约定出行","transcript":[{"role":"user","text":"西湖集合"}]}}`)
+	history, err := e.localPendingHistory(ctx, "voice", "", "task", "", true)
+	if err != nil || len(history) != 1 || !strings.Contains(history[0].Text, "约定出行") || !strings.Contains(history[0].Text, "西湖集合") || !strings.Contains(history[0].Text, "photo-key") || strings.Contains(history[0].Text, "previous answer") {
+		t.Fatal("expected only the updated call after a voice handoff", history, err)
+	}
+}
+
 func TestLocalAgentPendingHistoryBounds(t *testing.T) {
 	ctx := context.Background()
 	ms := storetest.New(t)

@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"runtime"
 	"sync/atomic"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/audio/live"
 	"github.com/teatak/pudding-core/internal/audio/voice"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/credentialstore"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/store"
@@ -38,12 +42,12 @@ func (s *Server) assistantLiveProfiles(c *cart.Context) error {
 	}
 	list := []map[string]string{}
 	for _, p := range profiles {
-		if live.Eligible(p) {
-			list = append(list, map[string]string{"id": p.ProfileID(), "name": p.DisplayName})
+		if provider := live.Provider(p); provider != "" {
+			list = append(list, map[string]string{"id": p.ProfileID(), "name": p.DisplayName, "provider": provider})
 		}
 	}
 	c.Response.Header().Set("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, map[string]any{"profiles": list, "voices": live.Voices()})
+	c.JSON(http.StatusOK, map[string]any{"profiles": list, "voices": live.Voices(), "openaiVoices": live.OpenAIVoices()})
 	return nil
 }
 
@@ -59,15 +63,15 @@ func (s *Server) previewAssistantLive(c *cart.Context) error {
 		return nil
 	}
 	var in struct{ ProfileID, Model, Voice, Language string }
-	if decode(c, &in) != nil || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidVoice(in.Voice) {
+	if decode(c, &in) != nil || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidModelVoice(in.Model, in.Voice) {
 		return badRequest(c, "invalid_input")
 	}
 	ctx := c.Request.Context()
 	p, err := s.config.GetProviderProfile(ctx, in.ProfileID)
-	if err != nil || !live.Eligible(p) {
+	if err != nil || !live.Matches(p, in.Model) {
 		return s.liveCredentialError(c, err)
 	}
-	pcm, err := live.New(p.APIKey, in.Model, in.Voice, "minimal").Preview(ctx, in.Language)
+	pcm, err := live.New(p.APIKey, in.Model, in.Voice, "minimal", in.Language).Preview(ctx)
 	if err != nil {
 		return badRequest(c, err.Error())
 	}
@@ -77,42 +81,55 @@ func (s *Server) previewAssistantLive(c *cart.Context) error {
 }
 
 type liveState struct {
-	ID            string             `json:"id"`
-	Phase         string             `json:"phase"`
-	Error         string             `json:"error,omitempty"`
-	Seconds       int                `json:"seconds"`
-	Muted         bool               `json:"muted"`
-	DeviceChanged bool               `json:"deviceChanged,omitempty"`
-	Speaking      bool               `json:"speaking"`
-	Thinking      bool               `json:"thinking,omitempty"`
-	Level         float64            `json:"level"`
-	User          string             `json:"user"`
-	Answer        string             `json:"answer"`
-	Receipt       string             `json:"receipt"`
-	TurnIDs       []string           `json:"turnIDs,omitempty"`
-	Activities    []liveActivity     `json:"activities,omitempty"`
-	NewCaptures   []store.Attachment `json:"newCaptures,omitempty"`
+	Video            string             `json:"video,omitempty"`
+	AudioDiagnostics string             `json:"audioDiagnostics,omitempty"`
+	ID               string             `json:"id"`
+	Phase            string             `json:"phase"`
+	Error            string             `json:"error,omitempty"`
+	Seconds          int                `json:"seconds"`
+	Muted            bool               `json:"muted"`
+	Speaking         bool               `json:"speaking"`
+	Thinking         bool               `json:"thinking,omitempty"`
+	Level            float64            `json:"level"`
+	User             string             `json:"user"`
+	Answer           string             `json:"answer"`
+	Receipt          string             `json:"receipt"`
+	TurnIDs          []string           `json:"turnIDs,omitempty"`
+	Activities       []liveActivity     `json:"activities,omitempty"`
+	NewCaptures      []store.Attachment `json:"newCaptures,omitempty"`
 }
 
 type assistantCall struct {
-	server     *Server
-	sessionID  string
-	cancel     context.CancelFunc
-	controls   chan string
-	connected  atomic.Bool
-	end        chan struct{}
-	keepNotes  bool
-	resume     string
-	state      liveState
-	started    time.Time
-	dialogue   liveDialogue
-	writeState func(liveState) error
+	frames          chan []byte
+	tryRTC          bool
+	rtc             chan *websocket.Conn // guarded by server.liveMu
+	diagnosticAudio *voice.LiveStream
+	server          *Server
+	sessionID       string
+	cancel          context.CancelFunc
+	controls        chan string
+	connected       atomic.Bool
+	end             chan struct{}
+	keepNotes       bool
+	assistantName   string
+	resume          string
+	state           liveState
+	started         time.Time
+	dialogue        liveDialogue
+	writeState      func(liveState) error
 }
 
 // The local stream is ordered and lasts for the entire call, including Gemini
 // reconnects. Send each new attachment once, not on every audio level update.
 func (a *assistantCall) emit() error {
 	state := a.state
+	if a.diagnosticAudio != nil {
+		if a.diagnosticAudio.DiagnosticsFailed() {
+			state.AudioDiagnostics = "failed"
+		} else if state.Phase == "connected" {
+			state.AudioDiagnostics = "recording"
+		}
+	}
 	for _, w := range a.dialogue.work {
 		state.Activities = append(state.Activities, w.activities...)
 	}
@@ -166,10 +183,10 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		return nil
 	}
 	var in struct {
-		SessionID, ProfileID, ReplaceOwner, Model, Voice, ThinkingLevel string
-		History, KeepNotes                                              bool
+		SessionID, ProfileID, ReplaceOwner, Model, Voice, ThinkingLevel, Language string
+		History, KeepNotes, WebRTC                                                bool
 	}
-	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidVoice(in.Voice) || !live.ValidThinkingLevel(in.ThinkingLevel) {
+	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidModelVoice(in.Model, in.Voice) || !live.ValidThinkingLevel(in.ThinkingLevel) {
 		return badRequest(c, "invalid_input")
 	}
 	ctx, cancel := context.WithCancel(c.Request.Context())
@@ -182,12 +199,17 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		return badRequest(c, "invalid_assistant")
 	}
 	p, err := s.config.GetProviderProfile(ctx, in.ProfileID)
-	if err != nil || !live.Eligible(p) {
+	if err != nil || !live.Matches(p, in.Model) {
 		return s.liveCredentialError(c, err)
 	}
 	call := &assistantCall{
-		server: s, sessionID: in.SessionID, cancel: cancel, controls: make(chan string, 4),
+		server: s, sessionID: in.SessionID, assistantName: snapshot.Assistant.Name, cancel: cancel, controls: make(chan string, 4),
 		state: liveState{ID: store.NewID("live"), Phase: "connecting"}, end: make(chan struct{}), keepNotes: in.KeepNotes,
+	}
+	if in.Model == live.GPTLive {
+		call.tryRTC = in.WebRTC
+	} else {
+		call.frames = make(chan []byte)
 	}
 	s.liveMu.Lock()
 	if s.liveCall != nil {
@@ -212,7 +234,7 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	if call.emit() != nil {
 		return nil
 	}
-	err = call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel), snapshot, in.History, in.ReplaceOwner)
+	err = call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel, in.Language), snapshot, in.History, in.ReplaceOwner)
 	if call.state.Phase != "summarizing" && !call.started.IsZero() {
 		call.state.Seconds = int(time.Since(call.started).Seconds())
 	}
@@ -227,7 +249,7 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 			call.state.Error = "live_vad"
 		case errors.Is(err, voice.ErrInputBusy):
 			call.state.Error = "live_busy"
-		case errors.Is(err, live.ErrQuota), errors.Is(err, live.ErrCredentials), errors.Is(err, live.ErrConnection), errors.Is(err, live.ErrProtocol):
+		case errors.Is(err, errLiveRecord), errors.Is(err, live.ErrQuota), errors.Is(err, live.ErrCredentials), errors.Is(err, live.ErrConnection), errors.Is(err, live.ErrProtocol):
 			call.state.Error = err.Error()
 		default:
 			call.state.Error = "live_device"
@@ -236,11 +258,13 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	if !call.started.IsZero() {
 		if err := call.record(context.WithoutCancel(ctx), snapshot.Assistant.Name); err != nil {
 			call.state.Phase = "failed"
-			call.state.Error = "live_record"
+			call.state.Error = errLiveRecord.Error()
 		}
 	}
 	return call.emit()
 }
+
+var errLiveRecord = errors.New("live_record")
 
 func (a *assistantCall) run(ctx context.Context, service *voice.Service, client *live.Client, snapshot *store.AssistantSnapshot, history bool, replace string) error {
 	var background string
@@ -262,20 +286,40 @@ func (a *assistantCall) run(ctx context.Context, service *voice.Service, client 
 	defer audio.Close()
 	retry := 0
 	for ctx.Err() == nil {
-		socket, err := client.Connect(ctx, snapshot.Assistant.Name, background, a.resume)
+		socket, err := a.connect(ctx, client, snapshot.Assistant.Name, background)
 		if err == nil {
-			if a.started.IsZero() {
+			first := a.started.IsZero()
+			if first {
+				if err := a.beginRecord(ctx); err != nil {
+					socket.Close()
+					return errLiveRecord
+				}
 				a.started = time.Now()
+				settings, settingsErr := a.server.config.Settings(ctx)
+				if settingsErr != nil {
+					slog.Warn("could not read live audio diagnostics preference", "error", settingsErr)
+				} else if settings[config.SettingDeveloperLiveAudioDiagnostics] == "true" {
+					audio.StartDiagnostics()
+					a.diagnosticAudio = audio
+				}
+			}
+			audio.Pause(a.state.Muted)
+			if first {
 				audio.Chime()
 			}
 			a.state.Phase = "connected"
-			audio.Pause(a.state.Muted)
 			before := time.Now()
 			a.connected.Store(true)
-			err = a.exchange(ctx, audio, socket)
+			if a.state.Muted {
+				err = socket.SetMuted(ctx, true)
+			}
+			if err == nil {
+				err = a.exchange(ctx, audio, socket)
+			}
 			a.connected.Store(false)
 			// A lost connection after a confirmed hang-up must not redial.
 			if a.dialogue.hangup != nil && errors.Is(err, live.ErrConnection) {
+				socket.Close()
 				return nil
 			}
 			select {
@@ -300,6 +344,7 @@ func (a *assistantCall) run(ctx context.Context, service *voice.Service, client 
 			return err
 		}
 		retry++
+		a.state.Video = ""
 		a.state.Phase = "reconnecting"
 		a.state.Thinking = false
 		a.state.Speaking = false
@@ -342,7 +387,25 @@ func (h *liveHangup) ready(now time.Time, playing bool) bool {
 	return elapsed >= 8*time.Second || (!playing && h.complete && (h.hasAudio || elapsed >= 2500*time.Millisecond))
 }
 
-func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, socket *live.Socket) error {
+// Bridge brief gaps between audio packets for the UI only. Echo control,
+// work notifications and hang-up still depend on actual playback.
+type liveSpeechIndicator struct {
+	lastAudio time.Time
+	complete  bool
+}
+
+func (s *liveSpeechIndicator) speaking(now time.Time, playing bool) bool {
+	if s.lastAudio.IsZero() {
+		return false // No model audio yet (e.g. the connection chime).
+	}
+	if playing {
+		s.lastAudio = now
+		return true
+	}
+	return !s.complete && now.Sub(s.lastAudio) < 500*time.Millisecond
+}
+
+func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, socket live.Session) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	events := make(chan live.Event)
@@ -364,10 +427,18 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 	tick := time.NewTicker(125 * time.Millisecond)
 	defer tick.Stop()
 	d := &a.dialogue
+	duplex, fullDuplex := socket.(live.DuplexSession)
+	d.duplex = fullDuplex
 	defer d.stopTool()
 	quietAfter := time.Now()
 	skipOutput := false
 	newOutput := true
+	var speech liveSpeechIndicator
+	var nextFrame time.Time
+	interruptPlayback := func() {
+		audio.Interrupt()
+		speech = liveSpeechIndicator{}
+	}
 	if err := a.emit(); err != nil {
 		return err
 	}
@@ -380,8 +451,24 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			a.state.Level = 0
 			a.state.Phase = "summarizing"
 			a.state.Thinking = false
-			if a.emit() == nil {
+			if a.emit() == nil && !fullDuplex {
 				a.dialogue.summary = finishCallNotes(ctx, socket, events, failure)
+			}
+		}
+		if fullDuplex && duplex.End(ctx) == nil {
+			// Drain the terminal event while the websocket reader is still active.
+			timeout := time.NewTimer(1500 * time.Millisecond)
+			defer timeout.Stop()
+			for {
+				select {
+				case <-events:
+				case <-failure:
+					return nil
+				case <-ctx.Done():
+					return nil
+				case <-timeout.C:
+					return nil
+				}
 			}
 		}
 		return nil
@@ -392,20 +479,19 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			return finish()
 		case <-audio.Done():
 			return voice.ErrInputUnavailable
-		case <-audio.InputChanged():
-			if a.dialogue.hangup != nil {
-				continue
-			}
-			a.state.DeviceChanged = true
-			a.state.Muted = true
-			audio.Pause(true)
-			if err := socket.Pause(ctx); err != nil {
-				return err
-			}
 		case err := <-failure:
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			return err
 		case progress := <-d.poll:
 			a.applyWork(progress)
+		case <-d.viewWait:
+			if replies := a.expireViewWait(ctx); len(replies) > 0 {
+				if err := socket.Results(ctx, replies); err != nil {
+					return err
+				}
+			}
 		case result := <-d.done:
 			reply := a.finishDirect(result)
 			replies := append([]live.FunctionResult{reply}, a.update(ctx, live.Event{})...)
@@ -415,29 +501,35 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			quietAfter = time.Now().Add(time.Second)
 		case now := <-tick.C:
 			a.state.Seconds = int(time.Since(a.started).Seconds())
-			input, output, speaking := audio.Levels()
-			if h := a.dialogue.hangup; h != nil && h.ready(time.Now(), speaking) {
+			input, output, playing := audio.Levels()
+			if h := a.dialogue.hangup; h != nil && h.ready(time.Now(), playing) {
 				return finish()
 			}
 			if d.hangup == nil {
 				a.checkWork(ctx, now)
-				if speaking || input > 0.05 {
+				if playing || input > 0.05 {
 					quietAfter = now.Add(600 * time.Millisecond)
 				}
-				if len(d.notices) > 0 && d.done == nil && newOutput && !a.state.Thinking && (!d.listening || d.stopped) && now.After(quietAfter) {
+				if len(d.notices) > 0 && d.done == nil && d.viewWait == nil && newOutput && !a.state.Thinking && (!d.listening || d.stopped) && now.After(quietAfter) {
 					// A notification is not a new utterance or authorization.
 					d.hasPriorSpeech = d.hasPriorSpeech || d.stopped
 					d.resetUtterance()
-					if err := socket.SendText(ctx, d.workMessage()); err != nil {
+					if fullDuplex {
+						for _, notice := range d.notices {
+							if err := socket.SendText(ctx, notice.commentary()); err != nil {
+								return err
+							}
+						}
+					} else if err := socket.SendText(ctx, d.workMessage()); err != nil {
 						return err
 					}
 					d.notices = nil
 					quietAfter = now.Add(2 * time.Second)
 				}
 			}
-			a.state.Speaking = speaking
+			a.state.Speaking = speech.speaking(now, playing)
 			a.state.Level = input
-			if speaking {
+			if a.state.Speaking {
 				a.state.Level = output
 			}
 			if err := a.emit(); err != nil {
@@ -449,23 +541,28 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 			}
 			if cmd == "interrupt" {
 				skipOutput = !newOutput || a.state.Thinking
-				audio.Interrupt()
+				interruptPlayback()
 			} else {
 				a.state.Muted = cmd == "mute"
-				if !a.state.Muted {
-					a.state.DeviceChanged = false
-				}
 				audio.Pause(a.state.Muted)
-				if a.state.Muted {
-					if err := socket.Pause(ctx); err != nil {
-						return err
-					}
+				if err := socket.SetMuted(ctx, a.state.Muted); err != nil {
+					return err
+				}
+			}
+		case frame := <-a.frames:
+			if now := time.Now(); d.hangup == nil && !now.Before(nextFrame) {
+				nextFrame = now.Add(time.Second)
+				if err := socket.SendVideo(ctx, frame); err != nil {
+					return err
 				}
 			}
 		case pcm := <-audio.Input():
 			if !a.state.Muted {
 				if err := socket.SendPCM(ctx, pcm); err != nil {
 					return err
+				}
+				if a.diagnosticAudio != nil {
+					audio.RecordSent(pcm)
 				}
 			}
 		case ev := <-events:
@@ -480,15 +577,23 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				quietAfter = time.Now().Add(1500 * time.Millisecond)
 			}
 			if content.Interrupted {
-				audio.Interrupt()
+				interruptPlayback()
 				skipOutput = false
 				newOutput = true
 			}
 			if ev.VoiceActivity.Type == "ACTIVITY_START" {
+				speech.complete = true
 				skipOutput = false
 			}
-			if results := a.update(ctx, ev); len(results) > 0 {
+			results := a.update(ctx, ev)
+			if len(results) > 0 {
 				if a.dialogue.hangup != nil {
+					a.state.Video = ""
+					if fullDuplex && !a.state.Muted {
+						if err := socket.SetMuted(ctx, true); err != nil {
+							return err
+						}
+					}
 					audio.Pause(true)
 					a.state.Muted = true
 				}
@@ -517,11 +622,13 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 						if err := audio.Play(data, false); err != nil {
 							return err
 						}
+						speech = liveSpeechIndicator{lastAudio: time.Now()}
 					}
 				}
 			}
 			// Flush every spoken segment, but a local Stop applies to the whole answer.
 			if content.TurnComplete {
+				speech.complete = true
 				if !skipOutput {
 					if err := audio.Play(nil, true); err != nil {
 						return err
@@ -529,6 +636,7 @@ func (a *assistantCall) exchange(ctx context.Context, audio *voice.LiveStream, s
 				}
 				if ev.InteractionDone() {
 					skipOutput = false
+					a.publishCallProgress(ctx)
 				}
 				newOutput = true
 			}

@@ -84,7 +84,9 @@ func TestManagerPersistsSettingsAndProfiles(t *testing.T) {
 		audio.ASRSaveAudio() ||
 		audio.ASRUseITN() ||
 		audio.ASR.VAD.Threshold != 0.6 ||
-		audio.ASR.VAD.PrerollMillis != 500 ||
+		audio.ASR.VAD.PrerollMillis != 640 ||
+		audio.ASR.VAD.MinEnergy != 0.01 ||
+		audio.ASR.VAD.MinSpeechMillis != 96 ||
 		!audio.AECEnabled() ||
 		audio.AEC.Model != "webrtc" ||
 		!audio.NSEnabled() ||
@@ -107,7 +109,9 @@ func TestManagerPersistsSettingsAndProfiles(t *testing.T) {
 		"save_audio: false",
 		"language: zh",
 		"use_itn: false",
-		"preroll_millis: 500",
+		"preroll_millis: 640",
+		"min_energy: 0.01",
+		"min_speech_millis: 96",
 		"level: moderate",
 	} {
 		if !strings.Contains(audioYAML, want) {
@@ -547,6 +551,57 @@ func TestManagerResetSettingsOnlyRewritesSettingsYAML(t *testing.T) {
 		strings.Contains(settingsYAML, "tail_input_turns: 9") ||
 		strings.Contains(settingsYAML, "show_preview_versions: true") {
 		t.Fatalf("settings.yaml was not rewritten to defaults:\n%s", settingsYAML)
+	}
+}
+
+func TestSharedVADUpgradePreservesUserSettings(t *testing.T) {
+	ctx := context.Background()
+	m := newTestManager(t.TempDir())
+	if err := m.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	old := DefaultAudioConfig()
+	old.Version = 1
+	old.ASR.Language = "en"
+	old.NS.Level = "high"
+	old.ASR.VAD.PrerollMillis = 500
+	old.ASR.VAD.MinSpeechMillis = 300
+	for _, key := range []string{"defaults", "preroll", "energy", "min_speech"} {
+		t.Run(key, func(t *testing.T) {
+			before := old
+			switch key {
+			case "preroll":
+				before.ASR.VAD.PrerollMillis = 720
+			case "energy":
+				before.ASR.VAD.MinEnergy = 0.025
+			case "min_speech":
+				before.ASR.VAD.MinSpeechMillis = 220
+			}
+			if err := writeYAML(m.path(audioFile), before); err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Audio(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := before
+			want.Version = DefaultAudioConfig().Version
+			if key == "defaults" {
+				want.ASR.VAD = DefaultAudioConfig().ASR.VAD
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("unexpected upgrade: %+v, want %+v", got, want)
+			}
+			// Explicitly entering the old numbers must work after upgrading.
+			got.ASR.VAD = old.ASR.VAD
+			if _, err := m.SetAudio(ctx, got); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := m.Audio(ctx)
+			if err != nil || !reflect.DeepEqual(saved, got) {
+				t.Fatalf("explicit choice lost: %+v, %v", saved, err)
+			}
+		})
 	}
 }
 

@@ -320,11 +320,11 @@ func TestAssistantLiveToolsUseSessionScopeWithoutModel(t *testing.T) {
 		{tool.CommandRun, `{}`}, {tool.PluginLoad, `{"plugin_id":"capture"}`},
 		{tool.WeatherGet, `{}`},
 	} {
-		if _, _, err := eng.CallAssistantLiveTool(ctx, sid, c.name, "question", json.RawMessage(c.args)); !errors.Is(err, errLiveOperation) {
+		if _, _, err := eng.CallAssistantLiveTool(ctx, sid, "live_test", c.name, "question", json.RawMessage(c.args)); !errors.Is(err, errLiveOperation) {
 			t.Fatalf("%s %s allowed: %v", c.name, c.args, err)
 		}
 	}
-	result, inspect, err := eng.CallAssistantLiveTool(ctx, sid, tool.TimeGetCurrent, "What time is it?", json.RawMessage(`{"timezone":"UTC"}`))
+	result, inspect, err := eng.CallAssistantLiveTool(ctx, sid, "live_test", tool.TimeGetCurrent, "What time is it?", json.RawMessage(`{"timezone":"UTC"}`))
 	if err != nil || !result.Ok || inspect || !strings.Contains(result.Content, "UTC") {
 		t.Fatalf("time: %+v %v", result, err)
 	}

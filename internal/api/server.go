@@ -201,6 +201,8 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/assistant/open").POST(s.openAssistant)
 	app.Route("/assistant/live").GET(s.assistantLiveProfiles).POST(s.startAssistantLive)
 	app.Route("/assistant/live/control").POST(s.controlAssistantLive)
+	app.Route("/assistant/live/frame").POST(s.shareLiveFrame)
+	app.Route("/assistant/live/rtc").GET(s.liveRTC)
 	app.Route("/assistant/live/preview").POST(s.previewAssistantLive)
 	app.Route("/sessions/:id/assistant-tasks").GET(s.listAssistantTasks)
 	app.Route("/assistant/appearance-history/finish").POST(s.finishAssistantAppearanceEdit)
@@ -1735,6 +1737,10 @@ func (s *Server) putSettings(c *cart.Context) error {
 	var kv map[string]string
 	if err := decode(c, &kv); err != nil {
 		return badRequest(c, "invalid json body")
+	}
+	if _, changed := kv[config.SettingDeveloperLiveAudioDiagnostics]; changed && !engine.IsDesktopRequest(c.Request.Context()) {
+		c.JSON(http.StatusForbidden, map[string]string{"error": "desktop_required"})
+		return nil
 	}
 	settings, ok := s.config.(interface {
 		SetSettings(context.Context, map[string]string) error

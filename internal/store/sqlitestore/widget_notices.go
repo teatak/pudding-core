@@ -1,6 +1,7 @@
 package sqlitestore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/teatak/pudding-core/internal/event"
+	"github.com/teatak/pudding-core/internal/searchtext"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -28,31 +30,35 @@ func (s *Store) recordNotice(ctx context.Context, in store.WidgetNoticeInput, ki
 		if _, err := getSessionTx(ctx, tx, in.SessionID); err != nil {
 			return err
 		}
-		existing, err := getUserMessageByClientMessageIDTx(ctx, tx, in.SessionID, in.ClientMessageID)
-		if err == nil {
-			out = &store.WidgetNoticeResult{Message: existing}
-			return nil
-		}
-		if !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
 		now := time.Now()
-		tid := store.NewID("notice")
-		_, err = tx.ExecContext(ctx, `INSERT INTO turns(id,session_id,client_message_id,status,provider,model,mode,model_config,error,created_at,updated_at) VALUES(?,?,?,'completed','','','chat','{}','',?,?)`, tid, in.SessionID, in.ClientMessageID, unixMS(now), unixMS(now))
-		if err != nil {
-			return err
-		}
-		msg := &store.Message{ID: store.NewID("msg"), SessionID: in.SessionID, TurnID: tid, Role: store.RoleUser, Kind: store.MessageKindText, Text: in.Text, Parts: store.TextPart(in.Text), ClientMessageID: in.ClientMessageID, Metadata: in.Metadata, CreatedAt: now}
-		if err := insertMessageTx(ctx, tx, msg); err != nil {
-			return err
-		}
-		if len(in.AssistantParts) != 0 {
-			turn := &store.Turn{ID: tid, SessionID: in.SessionID}
-			if _, err := appendTurnOutputSegmentsTx(ctx, tx, turn, msg.TurnIndex, store.AssistantOutputSegments(in.AssistantParts), false, now, false); err != nil {
+		msg, err := getUserMessageByClientMessageIDTx(ctx, tx, in.SessionID, in.ClientMessageID)
+		switch {
+		case errors.Is(err, store.ErrNotFound) && len(in.AssistantParts) == 0:
+			tid := store.NewID("notice")
+			_, err = tx.ExecContext(ctx, `INSERT INTO turns(id,session_id,client_message_id,status,provider,model,mode,model_config,error,created_at,updated_at) VALUES(?,?,?,'completed','','','chat','{}','',?,?)`, tid, in.SessionID, in.ClientMessageID, unixMS(now), unixMS(now))
+			if err != nil {
 				return err
 			}
+			msg = &store.Message{ID: store.NewID("msg"), SessionID: in.SessionID, TurnID: tid, Role: store.RoleUser, Kind: store.MessageKindText, Text: in.Text, Parts: store.TextPart(in.Text), ClientMessageID: in.ClientMessageID, Metadata: in.Metadata, CreatedAt: now}
+			if err := insertMessageTx(ctx, tx, msg); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case kind != event.AssistantCall:
+			out = &store.WidgetNoticeResult{Message: msg}
+			return nil
+		default:
+			changed, err := updateCallReceiptTx(ctx, tx, msg, in, now)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				out = &store.WidgetNoticeResult{Message: msg}
+				return nil
+			}
 		}
-		ev := &event.Event{SessionID: in.SessionID, Kind: kind, TurnID: tid, UserMessageID: msg.ID, ClientMessageID: in.ClientMessageID}
+		ev := &event.Event{SessionID: in.SessionID, Kind: kind, TurnID: msg.TurnID, UserMessageID: msg.ID, ClientMessageID: in.ClientMessageID}
 		if err := insertEventTx(ctx, tx, ev); err != nil {
 			return err
 		}
@@ -63,6 +69,38 @@ func (s *Store) recordNotice(ctx context.Context, in store.WidgetNoticeInput, ki
 		return nil
 	})
 	return out, err
+}
+
+// The call owns a single completed notice from the moment it connects. Each
+// media operation appends its own parts. Captions and the final summary
+// replace only the header while it is pending.
+func updateCallReceiptTx(ctx context.Context, tx *sql.Tx, msg *store.Message, in store.WidgetNoticeInput, now time.Time) (bool, error) {
+	if len(in.AssistantParts) > 0 {
+		last, _, err := turnOutputStatsTx(ctx, tx, msg.SessionID, msg.TurnID)
+		if err != nil {
+			return false, err
+		}
+		turn := &store.Turn{ID: msg.TurnID, SessionID: msg.SessionID}
+		if _, err := appendTurnOutputSegmentsTx(ctx, tx, turn, last, store.AssistantOutputSegments(in.AssistantParts), false, now, false); err != nil {
+			return false, err
+		}
+	} else {
+		var prior struct{ AssistantCall struct{ Pending bool } }
+		if err := json.Unmarshal(msg.Metadata, &prior); err != nil {
+			return false, err
+		}
+		if !prior.AssistantCall.Pending || bytes.Equal(msg.Metadata, in.Metadata) {
+			return false, nil
+		}
+		msg.Text, msg.Parts, msg.Metadata = in.Text, store.TextPart(in.Text), in.Metadata
+		if _, err := tx.ExecContext(ctx, `UPDATE messages SET text=?, search_tokens=?, parts=?, metadata=? WHERE id=?`,
+			msg.Text, searchtext.IndexText(msg.Text), encodeParts(msg.Parts), string(store.EncodeMessageMetadataForStorage(msg.Metadata, msg.ProviderState)), msg.ID); err != nil {
+			return false, err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE turns SET prompt_preview=?, updated_at=? WHERE session_id=? AND id=?`,
+		truncateOutlinePreview(msg.Text), unixMS(now), msg.SessionID, msg.TurnID)
+	return true, err
 }
 
 // Wake from the already recorded notice, without inserting that input twice or

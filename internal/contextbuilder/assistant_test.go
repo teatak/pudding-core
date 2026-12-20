@@ -2,6 +2,7 @@ package contextbuilder
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,45 @@ import (
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/sqlitestore"
+	"github.com/teatak/pudding-core/internal/tool"
 )
+
+func TestAssistantCallLongTranscriptAndLegacyHistory(t *testing.T) {
+	record := func(id string, data map[string]any) *store.Message {
+		meta, _ := json.Marshal(map[string]any{"assistantCall": data})
+		return &store.Message{ID: id, TurnID: id, Role: store.RoleUser, Metadata: meta}
+	}
+	text := "早期原话" + strings.Repeat("花", voiceTranscriptBudget) + "刚才的约定"
+	long := record("long", map[string]any{"summary": "前文摘要", "transcript": []map[string]string{{"role": "user", "text": text}, {"role": "assistant", "text": "收到"}}})
+	legacy := record("legacy", map[string]any{"seconds": 20, "excerpt": "旧版通话摘录"})
+	history := AssistantCallHistory([]*store.Message{legacy, long}, false)
+	if !strings.Contains(history["legacy"], "旧版通话摘录") {
+		t.Fatal("missing legacy call")
+	}
+	got := history["long"]
+	if !strings.Contains(got, "前文摘要") || strings.Contains(got, "早期原话") || !strings.Contains(got, "刚才的约定") || !strings.Contains(got, "收到") || strings.Contains(got, "�") {
+		t.Fatal("incorrect transcript tail")
+	}
+}
+
+func TestAssistantCallLegacyCapture(t *testing.T) {
+	header := &store.Message{ID: "msg_saved", Role: store.RoleUser, TurnID: "notice_saved", ClientMessageID: "spoken_saved", Text: "拍张照片"}
+	result := &store.Message{Role: store.RoleTool, TurnID: header.TurnID, Parts: []store.ContentPart{{
+		Type: store.ContentPartToolResult, Ok: true, Name: tool.CameraCapture,
+		Attachments: []store.Attachment{{ID: "old", Name: "photo.jpg", MIME: "image/jpeg", AttachmentKey: "old-photo", URL: "/private/photo.jpg"}},
+	}}}
+	voice := func(id string) *store.Message {
+		return &store.Message{ID: id, TurnID: id, Role: store.RoleUser, Metadata: json.RawMessage(`{"assistantCall":{"summary":"摘要","transcript":[{"role":"user","text":"原话"}]}}`)}
+	}
+	history := AssistantCallHistory([]*store.Message{voice("first"), header, result, voice("second")}, false)
+	if got := history[header.TurnID]; !strings.Contains(got, "old-photo") || strings.Contains(got, "/private/") || !strings.Contains(history["first"], "原话") {
+		t.Fatalf("incorrect legacy photo history: %v", history)
+	}
+	header.TurnID, result.TurnID = "turn_task", "turn_task"
+	if _, ok := AssistantCallHistory([]*store.Message{header, result}, false)[header.TurnID]; ok {
+		t.Fatal("treated a normal handoff as a capture receipt")
+	}
+}
 
 func TestAssistantProfileIsCurrentAndLimitedToItsConversation(t *testing.T) {
 	ctx := context.Background()
@@ -75,6 +114,21 @@ func TestAssistantProfileIsCurrentAndLimitedToItsConversation(t *testing.T) {
 	}
 	if projected.System != req.System {
 		t.Fatal("summary projection lost the current profile")
+	}
+
+	// Only the current spoken request needs the Live target check.
+	history = append(history, &store.Message{ID: "button", ClientMessageID: "spoken_button", Role: store.RoleUser, Parts: store.TextPart("点击中间那个按钮")})
+	for _, spoken := range []bool{true, false} {
+		if !spoken {
+			history = append(history, &store.Message{ID: "next", Role: store.RoleUser, Parts: store.TextPart("今天几号？")})
+		}
+		request, err := b.BuildForProviderWithHistory(ctx, sid, "fixture", "second", "chat", nil, history, provider.ModelConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(request.System, voiceHandoffGuidance) != spoken {
+			t.Fatalf("wrong Live guidance for spoken=%v", spoken)
+		}
 	}
 
 	input.ExpectedRevision = &saved.Assistant.Revision

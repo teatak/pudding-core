@@ -19,10 +19,15 @@
 | 文件搜索 | 相同的 `text` / `excerpt` 去重；最多展示前 20 条命中，保留原 `matchCount` / `resultsCapped`，另标 `shown_matches` |
 | 长命令结果 | stdout / stderr 分别返回可读 head / tail 与 chars / omitted_chars，保留执行边界、shell、耗时、退出事实和验证提示 |
 | 长补丁结果 | 成功时保留 status、fileCount、files 及修改后的 lineRanges；shown_files 表示已展示文件数，lineRangesTruncated 标明某文件范围仅为前缀。失败时保留恢复坐标及可容纳的候选上下文；完整信息由 result_ref 回读 |
+| 电脑应用列表 | `list_apps` 支持用 `query` 匹配名称或应用标识。列表过长时，预览按原顺序展示名称、应用标识和状态，保留已展示数和总数。可按名称重查实例，也可回读当时的完整记录 |
+| 电脑窗口 | `observe` 优先保留查询命中及父级路径，无查询时优先保留焦点和编辑框。其余空间优先展示选中项和可操作控件。省略数量与原生采集的 `truncated` 分开报告 |
+| MCP 列表 | 成功返回且能确定主列表时，按完整条目预览，保留原状态、总数和游标。用 `read_more` 的工具名和参数继续读历史快照 |
 | 其他大结果 | 去重后超过 12,000 Unicode 字符，返回前 6,000 / 后 2,000 字符的预览、结果引用和关键执行状态 |
 | 技能与显式历史读取 | 不套用大结果预览，避免截掉指令或对读取页再次缩略 |
 
 只有请求暴露历史读取工具且结果有 turn / call 标识时，才使用有损预览；否则仅作无损去重。搜索少展示的命中和大结果都标记 `preview_only=true`。没有该标记不代表源工具从未截断，仍须检查其 `truncated` 等字段。
+
+电脑操作预览、MCP 列表和历史回读页以 8,000 字节为目标，计入多字节字符和 JSON 转义。本地 Agent 的 `discover_tools` 按完整工具定义分批，未展开的工具名放在 `remainingTools`，将需要的名称传回 `queries` 即可。单个工具定义和更新的指令保持完整，可能超过目标。只查目录时可传 `includeInstructions:false`，无参数调用仍能恢复全部有效指令。
 
 ## 工具结果文本展开
 
@@ -98,13 +103,14 @@ text 与 structuredContent。此功能不执行摘要模型，也不改变工具
 }
 ```
 
-- `message_id` 和 `result_ref` 二选一；原消息读取方式保持不变。
+- 读取历史时从 `message_id`、`turn_id` 和 `result_ref` 中选一个，回读工具结果用 `result_ref`。
 - `session_id` 默认来自工具调用所属 session，存储查询始终显式带 sessionID；不能凭另一个 session 的 turn ID 读到内容。
 - `field` 可选，选择原结果 JSON 的一个顶层字段，例如 `stdout`、`stderr`、`numberedContent`、`matches`。省略时读取原结果字符串，不包含隐藏 provider state。
 - `unit` 默认 `chars`：字符串解码后按 Unicode 字符分页，返回 `content`；默认 4,000，最多 8,000 字符。数组/对象在此模式下按 JSON 文本读取。
 - `unit=lines` 按完整文本行读取，返回 `lines: [{line, text}]`，默认 40、最多 200 行。`text` 保留原换行符（含 CRLF），空文本没有行，末尾换行不额外产生空行。
 - `unit=items` 读取完整 JSON 数组记录，返回 `items`，默认 20、最多 200 条。用于 `field=matches` 时，不会把一条搜索结果截成半段 JSON。不是数组的字段明确报错。
-- 完整记录页另有 8,000 个编码后 Unicode 字符的记录数组预算；达到预算提前结束。单条记录已超限则返回 `record_too_large`，不截断、不跳过；可显式选择 `chars` 读取片段。
+- 嵌套的数组可用 JSON Pointer 指定，例如 `field=/result/apps` 和 `field=/observation/elements` 配合 `unit=items`。同名顶层字段优先。
+- 页大小达到字节目标时可提前结束。单条记录可以超过字节目标，整页记录数组仍限 8,000 个编码后的 Unicode 字符。单条记录已超限会返回 `record_too_large`，可用 `chars` 分段读取原始结果。
 - `query` 仅用于 `lines`，是区分大小写、非空的单行字面量（最多 500 字符），只返回匹配行。需要上下文时，省略 `query` 并读取该位置附近的行，不必遍历整个日志。
 - `offset` 始终是原字段中的零基位置，单位由 `unit` 决定；搜索不会把行重新编号。`lines[].line` 为该文本中的一基行号，并非源文件行号。`total_lines` 是原文本总行数，不是命中数。
 - 用 `has_more` / `next_offset` 翻页，保持同一个 `field`、`unit` 和 `query`，不要自己用 `offset+limit` 推算。搜索页的下一位置可以跳过不匹配的行。EOF 或没有命中时不返回 `next_offset`。

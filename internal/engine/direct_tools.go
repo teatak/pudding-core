@@ -85,10 +85,10 @@ func (e *Engine) ToolDefinitions(ctx context.Context, sessionID string, mode sto
 // normal tool authorization, approvals, history and resource cleanup without
 // starting a model loop, generating a title or automatically compacting history.
 func (e *Engine) CallTool(ctx context.Context, sessionID string, mode store.AgentMode, name string, args json.RawMessage) (result tool.Result, callErr error) {
-	return e.runDirectTool(ctx, sessionID, mode, name, args, "")
+	return e.runDirectTool(ctx, sessionID, mode, name, args, "", "")
 }
 
-func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store.AgentMode, name string, args json.RawMessage, speech string) (result tool.Result, callErr error) {
+func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store.AgentMode, name string, args json.RawMessage, speech, liveID string) (result tool.Result, callErr error) {
 	session, err := e.store.GetSession(ctx, sessionID)
 	if err != nil {
 		return tool.Result{}, err
@@ -114,10 +114,6 @@ func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store
 		SessionID: sessionID, TurnID: store.NewID("turn"), CallID: store.NewID("call"),
 		Name: name, Args: append(json.RawMessage(nil), args...),
 	}
-	clientID, userText := "mcp:"+call.CallID, "MCP tool: "+name
-	if speech != "" {
-		clientID, userText = store.NewID("spoken"), speech
-	}
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	e.mu.Lock()
@@ -131,7 +127,11 @@ func (e *Engine) runDirectTool(ctx context.Context, sessionID string, mode store
 		e.mu.Unlock()
 		defer e.wg.Done()
 		defer context.AfterFunc(e.auxCtx, cancel)()
-		return e.runLiveMedia(turnCtx, mode, allowed, call, clientID, speech)
+		return e.runLiveMedia(turnCtx, mode, allowed, call, liveID)
+	}
+	clientID, userText := "mcp:"+call.CallID, "MCP tool: "+name
+	if speech != "" {
+		clientID, userText = store.NewID("spoken"), speech
 	}
 	_, err = e.store.BeginTurn(turnCtx, store.BeginTurnInput{
 		SessionID: sessionID, TurnID: call.TurnID, UserMessageID: store.NewID("msg"),
@@ -249,9 +249,18 @@ func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode
 	}
 	call.Name = tool.NormalizeLegacyContentTool(call.Name)
 	err := e.completeToolCall(call.SessionID, call.TurnID, allowed, parts, call, result)
-	if err == nil && result.Ok && (call.Name == tool.ComputerObserve || call.Name == tool.BrowserObserve || call.Name == tool.FilePatch) {
-		// MCP clients receive the model view after the original snapshot is stored.
-		result.Content = tool.ModelResultContent(call.Name, result.Ok, result.Content, call.TurnID, call.CallID, tool.HasDefinition(allowed, tool.HistoryGetMessage))
+	if err == nil && result.Ok {
+		// Build previews only after saving the original. Searches and command
+		// polling use their own presentation after the session call completes.
+		switch call.Name {
+		case tool.ComputerListApps, tool.ComputerObserve, tool.BrowserObserve, tool.FilePatch:
+			result.Content = tool.ModelResultContent(call.Name, result.Ok, result.Content, call.TurnID, call.CallID, tool.HasDefinition(allowed, tool.HistoryGetMessage))
+		case tool.FileSearch, tool.CommandSession, tool.HistoryGetMessage:
+		default:
+			if result.SummaryKind == tool.SummaryReturnedItems && tool.HasDefinition(allowed, tool.HistoryGetMessage) {
+				result.Content = tool.MCPListPreview(result, tool.ResultReference{TurnID: call.TurnID, CallID: call.CallID})
+			}
+		}
 	}
 	return result, nextMode, err
 }

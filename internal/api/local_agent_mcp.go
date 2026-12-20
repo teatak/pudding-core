@@ -9,11 +9,13 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/teatak/pudding-core/internal/agenthost"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/prompt"
+	"github.com/teatak/pudding-core/internal/tool"
 )
 
 func localHostTools(antigravity bool) []debugMCPTool {
@@ -24,9 +26,34 @@ func localHostTools(antigravity bool) []debugMCPTool {
 		runDescription += ` In Code mode, to show a generated image from an authorized project or temp path in chat, call builtin_attachment_present once with {"scope":"project"|"temp","path":"<path>"}. Pudding displays it in chat; omit its local path and Markdown image from your reply.`
 	}
 	return []debugMCPTool{
-		{Name: agenthost.DiscoverTools, Description: "Discover tools, plugins and Skills on demand. Search text in query or queries returns matching tool names and short descriptions. An exact tool name returns its full description and inputSchema; queries can request up to 16 names at once. When a schema is missing, query the exact name before using run_tool. Omit query and queries for the catalog and full active instructions, including after compaction (set includeInstructions:false to list the catalog while skipping unchanged instructions). Reuse schemas already in context. No per-turn refresh is required: Pudding supplies projectInstructions and userInstructions initially and when changed, skipping unchanged repeats.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
+		{Name: agenthost.DiscoverTools, Description: "Discover tools, plugins and Skills on demand. Search text in query or queries returns matching tool names and short descriptions. Use exact names in queries (up to 16) for full descriptions and inputSchemas. Request needed names from remainingTools in a new query before using run_tool. Reuse known schemas. For the catalog alone set includeInstructions:false. Call without arguments only to restore all instructions after compaction. Pudding supplies projectInstructions and userInstructions initially and on changes.", InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"},"maxItems":16},"includeInstructions":{"type":"boolean"}},"additionalProperties":false}`)},
 		{Name: agenthost.RunTool, Description: runDescription, InputSchema: json.RawMessage(`{"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["tool","arguments"],"additionalProperties":false}`)},
 	}
+}
+
+// Keep whole schemas and all instruction updates. The first exact request
+// always gets through even when its definition alone exceeds the target.
+func marshalToolMatches(catalog map[string]any, items []map[string]any) ([]byte, error) {
+	catalog["matches"] = items
+	raw, err := json.Marshal(catalog)
+	if err != nil || len(raw) <= tool.ModelPreviewBytes || len(items) < 2 {
+		return raw, err
+	}
+	names := make([]string, len(items))
+	for i, item := range items {
+		names[i] = item["name"].(string)
+	}
+	// Exact matches are already ranked before keyword summaries. The caller
+	// can request deferred names directly, with no cursor state or re-execution.
+	n := sort.Search(len(items), func(i int) bool {
+		catalog["matches"], catalog["remainingTools"] = items[:i+1], names[i+1:]
+		// Each entry was already serialized successfully above.
+		b, _ := json.Marshal(catalog)
+		return len(b) > tool.ModelPreviewBytes
+	})
+	n = max(1, n)
+	catalog["matches"], catalog["remainingTools"] = items[:n], names[n:]
+	return json.Marshal(catalog)
 }
 
 func (s *Server) serveLocalAgentMCP(w http.ResponseWriter, r *http.Request) {
@@ -189,7 +216,8 @@ func (s *Server) localHostCall(ctx context.Context, secret, name string, args js
 				}
 				items = append(items, item)
 			}
-			catalog["matches"] = items
+			raw, err := marshalToolMatches(catalog, items)
+			return debugMCPText(string(raw)), err
 		}
 		raw, err := json.Marshal(catalog)
 		return debugMCPText(string(raw)), err

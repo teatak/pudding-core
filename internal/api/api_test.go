@@ -633,7 +633,9 @@ func TestDesktopAboutIncludesAudioConfig(t *testing.T) {
 		rows["asr.language"] != "zh" ||
 		rows["asr.use_itn"] != "off" ||
 		rows["asr_vad.threshold"] != "0.6" ||
-		rows["asr_vad.preroll_millis"] != "500" ||
+		rows["asr_vad.preroll_millis"] != "640" ||
+		rows["asr_vad.min_energy"] != "0.01" ||
+		rows["asr_vad.min_speech_millis"] != "96" ||
 		rows["aec.enabled"] != "on" ||
 		rows["aec.model"] != "webrtc" ||
 		rows["ns.enabled"] != "on" ||
@@ -695,6 +697,8 @@ func TestAudioConfigAPI(t *testing.T) {
 	next.ASR.UseInverseTextNormalization = &useITN
 	next.ASR.VAD.Threshold = 0.5
 	next.ASR.VAD.PrerollMillis = 650
+	next.ASR.VAD.MinEnergy = 0.018
+	next.ASR.VAD.MinSpeechMillis = 160
 	next.NS.Level = "high"
 	resp = req(t, http.MethodPut, srv.URL+"/settings/audio", next)
 	defer resp.Body.Close()
@@ -709,7 +713,7 @@ func TestAudioConfigAPI(t *testing.T) {
 	resp = req(t, http.MethodGet, srv.URL+"/settings/audio", nil)
 	defer resp.Body.Close()
 	reloaded := decodeJSON[audioPayload](t, resp)
-	if reloaded.Config.ASR.Language != "en" || reloaded.Config.NS.Level != "high" {
+	if reloaded.Config.ASR.Language != "en" || reloaded.Config.NS.Level != "high" || reloaded.Config.ASR.VAD != next.ASR.VAD {
 		t.Fatalf("audio config was not persisted: %+v", reloaded.Config)
 	}
 }

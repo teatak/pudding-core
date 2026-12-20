@@ -112,7 +112,7 @@ var errLiveOperation = errors.New("unavailable voice operation")
 
 // The audio model cannot choose a mode, a plugin, a file source or a write
 // action. Reject unexpected keys before decoding into case-insensitive structs.
-func (e *Engine) CallAssistantLiveTool(ctx context.Context, sessionID, name, speech string, args json.RawMessage) (tool.Result, bool, error) {
+func (e *Engine) CallAssistantLiveTool(ctx context.Context, sessionID, liveID, name, speech string, args json.RawMessage) (tool.Result, bool, error) {
 	op, ok := liveOperations[name]
 	if !ok || strings.TrimSpace(speech) == "" {
 		return tool.Result{}, false, errLiveOperation
@@ -201,14 +201,14 @@ func (e *Engine) CallAssistantLiveTool(ctx context.Context, sessionID, name, spe
 	case tool.PageRead:
 		input["limit"] = mustJSON(1200)
 	}
-	result, err := e.runDirectTool(ctx, sessionID, "", name, mustJSON(input), speech)
+	result, err := e.runDirectTool(ctx, sessionID, "", name, mustJSON(input), speech, liveID)
 	return result, inspect, err
 }
 
 // Live media must work while a handoff is running or awaiting approval. Dispatch
-// through the ordinary session policy and plugin checks, then commit a completed
-// entry atomically. Never replace e.running, consume steers or drain the queue.
-func (e *Engine) runLiveMedia(ctx context.Context, mode store.AgentMode, allowed []provider.ToolDef, call tool.Call, clientID, speech string) (tool.Result, error) {
+// through the ordinary session policy and plugin checks, then append to the call
+// receipt. Never replace e.running, consume steers or drain the queue.
+func (e *Engine) runLiveMedia(ctx context.Context, mode store.AgentMode, allowed []provider.ToolDef, call tool.Call, liveID string) (tool.Result, error) {
 	var parts turnPartAccumulator
 	dispatch := func(op tool.Call) tool.Result {
 		parts.AppendTool(provider.ToolCallChunk{Index: len(parts.parts), CallID: op.CallID, Name: op.Name, ArgsDelta: string(op.Args)})
@@ -243,7 +243,7 @@ func (e *Engine) runLiveMedia(ctx context.Context, mode store.AgentMode, allowed
 		result = dispatch(call)
 	}
 	note, err := e.store.RecordAssistantCall(context.WithoutCancel(ctx), store.WidgetNoticeInput{
-		SessionID: call.SessionID, ClientMessageID: clientID, Text: speech, AssistantParts: parts.UncommittedParts(),
+		SessionID: call.SessionID, ClientMessageID: liveID, AssistantParts: parts.UncommittedParts(),
 	})
 	if err != nil {
 		return tool.Result{}, err

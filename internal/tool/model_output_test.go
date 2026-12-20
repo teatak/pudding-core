@@ -365,6 +365,28 @@ func TestComputerObservationModelTreeBoundsWholeBranches(t *testing.T) {
 	}
 }
 
+func TestComputerPreviewKeepsLateActionsAndMatches(t *testing.T) {
+	controls := []map[string]any{{"role": "AXWindow", "elementID": "window"}}
+	for i := 0; i < 100; i++ {
+		controls = append(controls, map[string]any{"role": "AXStaticText", "elementID": fmt.Sprintf("text-%d", i), "parentIndex": 0, "label": strings.Repeat("信息", 12)})
+	}
+	controls = append(controls, map[string]any{"role": "AXGroup", "elementID": "group", "parentIndex": 0},
+		map[string]any{"role": "AXButton", "elementID": "target", "parentIndex": 101, "description": "设备", "actions": []string{"press"}})
+	for _, query := range []string{"", "设备"} {
+		raw := jsonString(map[string]any{"ok": true, "query": query, "observation": map[string]any{"elements": controls}, "screenshotError": map[string]string{"code": "permission_denied"}})
+		tree := ModelResultContent(ComputerObserve, true, raw, "t", "c", true)
+		if len(tree) > ModelPreviewBytes || !strings.Contains(tree, "#101 AXGroup") || !strings.Contains(tree, `"elementID":"target"`) || !strings.Contains(tree, `"actions":["press"]`) || !strings.Contains(tree, "permission_denied") {
+			t.Fatalf("missing target, path or channel error in %d bytes", len(tree))
+		}
+		if query == "" && (!strings.Contains(tree, "controls omitted") || !strings.Contains(tree, "/observation/elements")) {
+			t.Fatal("missing readback guidance")
+		}
+		if query != "" && (!strings.Contains(tree, `"match":true`) || strings.Contains(tree, "AXStaticText")) {
+			t.Fatal("query failed to focus the control")
+		}
+	}
+}
+
 func TestComputerObservationQueryKeepsMatchingRow(t *testing.T) {
 	const snapshot = `{"truncated":true,"elements":[
 		{"elementID":"table","role":"AXTable"},

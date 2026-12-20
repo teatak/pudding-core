@@ -53,17 +53,17 @@ type captureHealth interface {
 }
 
 type ServiceConfig struct {
-	Manager    *Manager
-	Submitter  Submitter
-	Events     EventPublisher
-	Driver     driver.Driver
-	ASR        asr.Client
-	NewLiveVAD func(context.Context) (LiveVAD, error)
-	AEC        aec.Processor
-	NS         ns.Processor
-	HomeDir    string
-	SaveAudio  bool
-	MinEnergy  float64
+	Manager      *Manager
+	Submitter    Submitter
+	Events       EventPublisher
+	Driver       driver.Driver
+	ASR          asr.Client
+	NewLiveInput func(context.Context) (LiveInput, error)
+	AEC          aec.Processor
+	NS           ns.Processor
+	HomeDir      string
+	SaveAudio    bool
+	MinEnergy    float64
 }
 
 // Service is the daemon-owned voice orchestrator. It routes ASR text into the
@@ -75,7 +75,7 @@ type Service struct {
 	publisher       EventPublisher
 	driver          driver.Driver
 	asr             asr.Client
-	newLiveVAD      func(context.Context) (LiveVAD, error)
+	newLiveInput    func(context.Context) (LiveInput, error)
 	aec             aec.Processor
 	ns              ns.Processor
 	homeDir         string
@@ -108,7 +108,7 @@ func NewService(cfg ServiceConfig) *Service {
 		publisher:       cfg.Events,
 		driver:          cfg.Driver,
 		asr:             cfg.ASR,
-		newLiveVAD:      cfg.NewLiveVAD,
+		newLiveInput:    cfg.NewLiveInput,
 		aec:             cfg.AEC,
 		ns:              cfg.NS,
 		homeDir:         strings.TrimSpace(cfg.HomeDir),
@@ -443,17 +443,18 @@ func wavFromPCM16(pcm frame.PCM16) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, errors.New("empty pcm data")
 	}
-	channels := pcm.Format.Channels
-	sampleRate := pcm.Format.SampleRate
+	return append(pcm16WAVHeader(pcm.Format, len(data)), data...), nil
+}
+
+func pcm16WAVHeader(format frame.Format, size int) []byte {
+	channels := format.Channels
+	sampleRate := format.SampleRate
 	blockAlign := channels * 2
 	byteRate := sampleRate * blockAlign
-	if channels <= 0 || sampleRate <= 0 || blockAlign <= 0 || byteRate <= 0 {
-		return nil, fmt.Errorf("invalid pcm format %dHz %dch", sampleRate, channels)
-	}
 	var buf bytes.Buffer
-	buf.Grow(44 + len(data))
+	buf.Grow(44)
 	buf.WriteString("RIFF")
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+len(data)))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+size))
 	buf.WriteString("WAVE")
 	buf.WriteString("fmt ")
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
@@ -464,9 +465,8 @@ func wavFromPCM16(pcm frame.PCM16) ([]byte, error) {
 	_ = binary.Write(&buf, binary.LittleEndian, uint16(blockAlign))
 	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
 	buf.WriteString("data")
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(data)))
-	buf.Write(data)
-	return buf.Bytes(), nil
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(size))
+	return buf.Bytes()
 }
 
 func (s *Service) startInput(sessionID string) error {

@@ -25,20 +25,21 @@ const (
 )
 
 const (
-	SettingToolResultCoolingEnabled     = "tool_result_cooling_enabled"
-	SettingToolResultCoolingKeepTurns   = "tool_result_cooling_keep_turns"
-	SettingCompactTailInputTurns        = "compact_tail_input_turns"
-	SettingCompactAutoThresholdPercent  = "compact_auto_threshold_percent"
-	SettingShowCompactSummary           = "show_compact_summary"
-	SettingShowReasoning                = "show_reasoning"
-	SettingShowRawToolInfo              = "show_raw_tool_info"
-	SettingShowPluginPreviewVersions    = "show_plugin_preview_versions"
-	SettingShowWidgetPreviewVersions    = "show_widget_preview_versions"
-	SettingToolOutputTextEnabled        = "tool_output_text_enabled"
-	SettingDeveloperApprovalDiagnostics = "developer_approval_diagnostics"
-	SettingEditorFontFamily             = "editor_font_family"
-	SettingEditorFontSize               = "editor_font_size"
-	SettingEditorLineHeight             = "editor_line_height"
+	SettingToolResultCoolingEnabled      = "tool_result_cooling_enabled"
+	SettingToolResultCoolingKeepTurns    = "tool_result_cooling_keep_turns"
+	SettingCompactTailInputTurns         = "compact_tail_input_turns"
+	SettingCompactAutoThresholdPercent   = "compact_auto_threshold_percent"
+	SettingShowCompactSummary            = "show_compact_summary"
+	SettingShowReasoning                 = "show_reasoning"
+	SettingShowRawToolInfo               = "show_raw_tool_info"
+	SettingShowPluginPreviewVersions     = "show_plugin_preview_versions"
+	SettingShowWidgetPreviewVersions     = "show_widget_preview_versions"
+	SettingToolOutputTextEnabled         = "tool_output_text_enabled"
+	SettingDeveloperApprovalDiagnostics  = "developer_approval_diagnostics"
+	SettingDeveloperLiveAudioDiagnostics = "developer_live_audio_diagnostics"
+	SettingEditorFontFamily              = "editor_font_family"
+	SettingEditorFontSize                = "editor_font_size"
+	SettingEditorLineHeight              = "editor_line_height"
 )
 
 const (
@@ -299,6 +300,7 @@ type settingsYAML struct {
 type developerSettingsYAML struct {
 	ToolOutputTextEnabled *bool `yaml:"tool_output_text_enabled,omitempty"`
 	ApprovalDiagnostics   bool  `yaml:"approval_diagnostics,omitempty"`
+	LiveAudioDiagnostics  bool  `yaml:"live_audio_diagnostics,omitempty"`
 }
 
 type compactSettingsYAML struct {
@@ -393,20 +395,21 @@ func defaultSettingsYAML() settingsYAML {
 
 func (s settingsYAML) asMap() map[string]string {
 	return map[string]string{
-		SettingToolOutputTextEnabled:        formatBoolSetting(s.Developer.ToolOutputTextEnabled == nil || *s.Developer.ToolOutputTextEnabled),
-		SettingDeveloperApprovalDiagnostics: formatBoolSetting(s.Developer.ApprovalDiagnostics),
-		SettingToolResultCoolingEnabled:     formatBoolSetting(s.Compact.ToolResultCoolingEnabled == nil || *s.Compact.ToolResultCoolingEnabled),
-		SettingToolResultCoolingKeepTurns:   strconv.Itoa(s.toolResultCoolingKeepTurns()),
-		SettingCompactTailInputTurns:        strconv.Itoa(s.compactTailInputTurns()),
-		SettingCompactAutoThresholdPercent:  strconv.Itoa(s.compactAutoThresholdPercent()),
-		SettingShowCompactSummary:           formatBoolSetting(s.showCompactSummary()),
-		SettingShowReasoning:                formatBoolSetting(s.showReasoning()),
-		SettingShowRawToolInfo:              formatBoolSetting(s.showRawToolInfo()),
-		SettingShowPluginPreviewVersions:    formatBoolSetting(s.showPluginPreviewVersions()),
-		SettingShowWidgetPreviewVersions:    formatBoolSetting(s.Widgets.ShowPreviewVersions != nil && *s.Widgets.ShowPreviewVersions),
-		SettingEditorFontFamily:             s.editorFontFamily(),
-		SettingEditorFontSize:               strconv.Itoa(s.editorFontSize()),
-		SettingEditorLineHeight:             strconv.Itoa(s.editorLineHeight()),
+		SettingToolOutputTextEnabled:         formatBoolSetting(s.Developer.ToolOutputTextEnabled == nil || *s.Developer.ToolOutputTextEnabled),
+		SettingDeveloperApprovalDiagnostics:  formatBoolSetting(s.Developer.ApprovalDiagnostics),
+		SettingDeveloperLiveAudioDiagnostics: formatBoolSetting(s.Developer.LiveAudioDiagnostics),
+		SettingToolResultCoolingEnabled:      formatBoolSetting(s.Compact.ToolResultCoolingEnabled == nil || *s.Compact.ToolResultCoolingEnabled),
+		SettingToolResultCoolingKeepTurns:    strconv.Itoa(s.toolResultCoolingKeepTurns()),
+		SettingCompactTailInputTurns:         strconv.Itoa(s.compactTailInputTurns()),
+		SettingCompactAutoThresholdPercent:   strconv.Itoa(s.compactAutoThresholdPercent()),
+		SettingShowCompactSummary:            formatBoolSetting(s.showCompactSummary()),
+		SettingShowReasoning:                 formatBoolSetting(s.showReasoning()),
+		SettingShowRawToolInfo:               formatBoolSetting(s.showRawToolInfo()),
+		SettingShowPluginPreviewVersions:     formatBoolSetting(s.showPluginPreviewVersions()),
+		SettingShowWidgetPreviewVersions:     formatBoolSetting(s.Widgets.ShowPreviewVersions != nil && *s.Widgets.ShowPreviewVersions),
+		SettingEditorFontFamily:              s.editorFontFamily(),
+		SettingEditorFontSize:                strconv.Itoa(s.editorFontSize()),
+		SettingEditorLineHeight:              strconv.Itoa(s.editorLineHeight()),
 	}
 }
 
@@ -424,6 +427,12 @@ func (s *settingsYAML) set(key, raw string) error {
 			return err
 		}
 		s.Developer.ApprovalDiagnostics = v
+	case SettingDeveloperLiveAudioDiagnostics:
+		v, err := parseBoolSetting(raw)
+		if err != nil {
+			return err
+		}
+		s.Developer.LiveAudioDiagnostics = v
 	case SettingToolResultCoolingEnabled:
 		v, err := parseBoolSetting(raw)
 		if err != nil {

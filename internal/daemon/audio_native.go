@@ -44,12 +44,17 @@ func newVoiceRuntime(dir string, cfg *config.Manager, audioCfg config.AudioConfi
 		Events:    hub,
 		Driver:    audioDriver,
 		ASR:       defaultASR(dir, audioCfg),
-		NewLiveVAD: func(ctx context.Context) (voice.LiveVAD, error) {
+		NewLiveInput: func(ctx context.Context) (voice.LiveInput, error) {
 			current, err := cfg.Audio(ctx)
 			if err != nil {
-				return nil, err
+				return voice.LiveInput{}, err
 			}
-			return sherpaasr.NewLiveVAD(sherpaConfig(dir, current))
+			detector := sherpaConfig(dir, current)
+			vad, err := sherpaasr.NewLiveVAD(detector)
+			if err != nil {
+				return voice.LiveInput{}, err
+			}
+			return voice.LiveInput{VAD: vad, Preroll: detector.PrerollDuration, MinEnergy: current.ASR.VAD.MinEnergy}, nil
 		},
 		AEC:       defaultAEC(audioCfg, audioDriver),
 		NS:        defaultNS(audioCfg, audioDriver),

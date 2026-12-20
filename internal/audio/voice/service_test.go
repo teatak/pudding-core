@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"github.com/teatak/pudding-core/internal/audio/asr"
 	"github.com/teatak/pudding-core/internal/audio/driver"
 	"github.com/teatak/pudding-core/internal/audio/frame"
+	"github.com/teatak/pudding-core/internal/config"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -504,23 +507,38 @@ type liveAEC struct {
 
 func (p *liveAEC) PushRender(pcm frame.PCM16) error {
 	select {
-	case p.rendered <- pcm:
+	case p.rendered <- frame.PCM16{Format: pcm.Format, Data: bytes.Clone(pcm.Data)}:
 	default:
 	}
 	return nil
 }
 
-type liveDetector struct{ speech, closed bool }
+type liveDetector struct {
+	speech, closed bool
+	trailing       bool // a VAD may still report speech after the sound has stopped
+	warmupBytes    int
+}
 
-func (v *liveDetector) Speech([]byte) bool              { return v.speech }
-func (v *liveDetector) Reset()                          {}
-func (v *liveDetector) Close()                          { v.closed = true }
-func testLiveDetector(context.Context) (LiveVAD, error) { return &liveDetector{speech: true}, nil }
+func (v *liveDetector) Speech(pcm []byte) bool {
+	v.warmupBytes = max(0, v.warmupBytes-len(pcm))
+	return (v.speech || v.trailing) && v.warmupBytes == 0
+}
+func (v *liveDetector) Reset() { v.trailing = false }
+func (v *liveDetector) Close() { v.closed = true }
+
+func liveTestInput(detector LiveVAD) LiveInput {
+	settings := config.DefaultAudioConfig().ASR.VAD
+	return LiveInput{VAD: detector, Preroll: time.Duration(settings.PrerollMillis) * time.Millisecond, MinEnergy: settings.MinEnergy}
+}
+
+func testLiveDetector(context.Context) (LiveInput, error) {
+	return liveTestInput(&liveDetector{speech: true}), nil
+}
 
 func TestLiveFirstReplySuppressesEchoWithoutReplayingIt(t *testing.T) {
 	now := time.Now()
 	detector := &liveDetector{}
-	gate := liveGate{vad: detector}
+	gate := liveGate{LiveInput: liveTestInput(detector)}
 	gate.filter([]byte{1, 2}, now, 0, false)
 	gate.firstReply(now)
 	detector.speech = true // even an echo classified as speech must stay local
@@ -536,6 +554,14 @@ func TestLiveFirstReplySuppressesEchoWithoutReplayingIt(t *testing.T) {
 	if got := gate.filter([]byte{1, 2}, now.Add(600*time.Millisecond), 0.002, true); !bytes.Equal(got, []byte{1, 2}) {
 		t.Fatal("clipped a quiet syllable during the interruption")
 	}
+
+	gate.firstReply(now)
+	detector.speech, detector.trailing = false, true
+	gate.filter([]byte{1, 2}, now.Add(800*time.Millisecond), 0.008, true)
+	if got := gate.filter([]byte{3, 4}, now.Add(820*time.Millisecond), 0.005, false); !bytes.Equal(got, []byte{0, 0}) {
+		t.Fatal("rejected echo still opened the microphone after playback stopped")
+	}
+	detector.speech = true
 
 	for _, tc := range []struct {
 		at      time.Duration
@@ -553,6 +579,305 @@ func TestLiveFirstReplySuppressesEchoWithoutReplayingIt(t *testing.T) {
 		if got := gate.filter([]byte{3, 4}, now.Add(tc.at), tc.level, tc.playing); !bytes.Equal(got, []byte{3, 4}) {
 			t.Fatalf("missing speech after soft guard: %+v %x", tc, got)
 		}
+	}
+}
+
+func TestLiveLaterReplyRejectsEchoButAcceptsInterruption(t *testing.T) {
+	now := time.Now()
+	detector := &liveDetector{}
+	gate := liveGate{LiveInput: liveTestInput(detector)}
+	gate.firstReply(now.Add(-10 * time.Second))
+	// The first-reply guard has expired and the user has asked a question.
+	drv, _ := testInputBackend()
+	detector.speech = true
+	gate.filter([]byte{1, 2}, now, 0.05, false)
+	detector.speech = false
+
+	// The same waveform reaches the mic 80 ms later, at a lower level.
+	// Use the two different sample rates of the Mac driver.
+	tone := func(rate, block, hz int, amplitude float64) frame.PCM16 {
+		f := constantPCM16(frame.Format{SampleRate: rate, Channels: 1}, 0, 20*time.Millisecond)
+		for i := range len(f.Data) / 2 {
+			at := float64(i+block*rate/50) / float64(rate)
+			binary.LittleEndian.PutUint16(f.Data[2*i:], uint16(int16(amplitude*math.Sin(2*math.Pi*float64(hz)*at))))
+		}
+		return f
+	}
+	feed := func(i int, mic frame.PCM16) []byte {
+		gate.echo.played(tone(24000, i, 320+i*29, 6800))
+		level := pcmRMSLevel(mic)
+		gate.echo.capture(mic, level >= gate.MinEnergy, true)
+		return gate.filter(mic.Data, now.Add(time.Duration(i)*20*time.Millisecond), level, true)
+	}
+	silence := constantPCM16(drv.format, 0, 20*time.Millisecond).Data
+	for i := range 14 {
+		detector.speech = i >= 9
+		mic := tone(16000, i-4, 320+(i-4)*29, 2200)
+		if i < 4 {
+			clear(mic.Data)
+		}
+		if !bytes.Equal(feed(i, mic), silence) {
+			t.Fatalf("played speech or its pre-roll reached Live at frame %d", i)
+		}
+	}
+	// A different voice is allowed even during playback, including its
+	// quiet continuation. None of the rejected onset should be replayed.
+	for i, amp := range []float64{6500, 120, 80} {
+		mic := tone(16000, i, 185, amp)
+		want := bytes.Clone(mic.Data)
+		if !bytes.Equal(feed(14+i, mic), want) {
+			t.Fatalf("interruption clipped or contaminated at frame %d", i)
+		}
+	}
+}
+
+func TestLivePlaybackEnergyDucksAndRestores(t *testing.T) {
+	const period = 20 * time.Millisecond
+	input := constantPCM16(frame.Format{SampleRate: 16000, Channels: 1}, 1000, period)
+	output := frame.Format{SampleRate: 24000, Channels: 1}
+	var echo liveEcho
+	minEnergy := config.DefaultAudioConfig().ASR.VAD.MinEnergy
+	play := func(level float64) int16 {
+		echo.capture(input, level >= minEnergy, true)
+		f := constantPCM16(output, 8000, period)
+		echo.duck(f)
+		echo.played(f)
+		return int16(binary.LittleEndian.Uint16(f.Data[len(f.Data)-2:]))
+	}
+	for _, level := range []float64{0, 0.04, 0, 0.04} {
+		if play(level) != 8000 {
+			t.Fatal("a single loud frame ducked playback")
+		}
+	}
+	if got := play(0.04); got >= 8000 || got <= 4000 {
+		t.Fatalf("expected a gradual fade, got %d", got)
+	}
+	for range 3 {
+		play(0.04)
+	}
+	if got := play(0); got != 4000 {
+		t.Fatalf("expected half volume, got %d", got)
+	}
+	for range 50 {
+		play(0)
+	}
+	if got := play(0); got != 8000 {
+		t.Fatalf("playback stayed attenuated: %d", got)
+	}
+}
+
+func TestLiveReadsSharedVADOnNextCall(t *testing.T) {
+	drv, _ := testInputBackend()
+	var input LiveInput
+	svc := NewService(ServiceConfig{Driver: drv, NewLiveInput: func(context.Context) (LiveInput, error) {
+		return input, nil
+	}})
+	defer svc.Close()
+
+	for _, tc := range []struct {
+		preroll time.Duration
+		energy  float64
+		want    []byte
+	}{
+		{120 * time.Millisecond, 0.025, []byte{0, 0}},
+		{240 * time.Millisecond, 0.008, []byte{1, 2}},
+	} {
+		detector := &liveDetector{}
+		input = LiveInput{VAD: detector, Preroll: tc.preroll, MinEnergy: tc.energy}
+		call, err := svc.StartLive(context.Background(), "personal", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		call.Pause(false)
+		const period = 20 * time.Millisecond
+		pcm := constantPCM16(drv.format, 2000, period)
+		for range 16 {
+			drv.handler(pcm)
+			<-call.Input()
+		}
+		detector.speech = true
+		drv.handler(pcm)
+		if got := <-call.Input(); !bytes.Equal(got, bytes.Repeat(pcm.Data, int(tc.preroll/period)+1)) {
+			t.Fatalf("pre-roll %s: got %d bytes including speech", tc.preroll, len(got))
+		}
+
+		now := time.Now()
+		call.gate.firstReply(now)
+		got := call.gate.filter([]byte{1, 2}, now.Add(800*time.Millisecond), 0.015, true)
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("interruption with energy threshold %v: got %x", tc.energy, got)
+		}
+		call.Close()
+	}
+}
+
+func TestLiveOpeningPreservesFirstSyllable(t *testing.T) {
+	drv, _ := testInputBackend()
+	// A cold detector can need 400 ms of input before it opens.
+	svc := NewService(ServiceConfig{Driver: drv, NewLiveInput: func(context.Context) (LiveInput, error) {
+		return liveTestInput(&liveDetector{speech: true, warmupBytes: drv.format.BytesPerSecond() * 400 / 1000}), nil
+	}})
+	defer svc.Close()
+	call, err := svc.StartLive(context.Background(), "personal", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call.Pause(false)
+	var want, got []byte
+	for i := range 20 {
+		pcm := constantPCM16(drv.format, int16(1000+i), 20*time.Millisecond)
+		want = append(want, pcm.Data...)
+		drv.handler(pcm)
+		out := <-call.Input()
+		if !bytes.Equal(out, make([]byte, len(out))) {
+			got = append(got, out...)
+		}
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("opening speech changed: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func TestLiveQuietOpeningAfterChime(t *testing.T) {
+	drv, _ := testInputBackend()
+	detector := &liveDetector{}
+	gate := liveGate{LiveInput: liveTestInput(detector)}
+	now := time.Now()
+	frameAt := func(sample int16) []byte {
+		pcm := constantPCM16(drv.format, sample, 20*time.Millisecond)
+		now = now.Add(20 * time.Millisecond)
+		return gate.filter(pcm.Data, now, pcmRMSLevel(pcm), false)
+	}
+	// A soft greeting 500 ms after the 120 ms chime. Silero may only
+	// confirm speech 360 ms into the greeting.
+	for range 31 {
+		frameAt(0)
+	}
+	silence := constantPCM16(drv.format, 0, 20*time.Millisecond).Data
+	for range 18 {
+		if !bytes.Equal(frameAt(100), silence) {
+			t.Fatal("unconfirmed audio reached Live")
+		}
+	}
+	detector.speech = true
+	want := constantPCM16(drv.format, 400, 380*time.Millisecond).Data
+	if got := frameAt(100); !bytes.HasSuffix(got, want) {
+		t.Fatal("lost or failed to lift the soft onset of the first greeting")
+	}
+	if !bytes.Equal(frameAt(2400), constantPCM16(drv.format, 2400, 20*time.Millisecond).Data) ||
+		!bytes.Equal(frameAt(100), constantPCM16(drv.format, 100, 20*time.Millisecond).Data) {
+		t.Fatal("opening gain persisted after normal speech")
+	}
+}
+
+type diagnosticNS struct{ lifecycleNS }
+
+func (*diagnosticNS) Process(pcm frame.PCM16) (frame.PCM16, error) {
+	return constantPCM16(pcm.Format, 1250, pcm.Duration()), nil
+}
+
+func TestLiveDiagnosticTracks(t *testing.T) {
+	home := t.TempDir()
+	drv, _ := testInputBackend()
+	aec := &liveAEC{rendered: make(chan frame.PCM16, 1)}
+	svc := NewService(ServiceConfig{Driver: drv, HomeDir: home, SaveAudio: true, AEC: aec, NS: &diagnosticNS{},
+		NewLiveInput: func(context.Context) (LiveInput, error) { return liveTestInput(&liveDetector{}), nil }})
+	defer svc.Close()
+	start := func() *LiveStream {
+		t.Helper()
+		call, err := svc.StartLive(context.Background(), "personal", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(call.Close)
+		return call
+	}
+	root := filepath.Join(home, "diagnostics", "live")
+	pcm := constantPCM16(drv.format, 2500, 20*time.Millisecond)
+	call := start()
+	call.Pause(false)
+	drv.handler(pcm)
+	call.Close()
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ordinary ASR saving triggered diagnostic recording: %v", err)
+	}
+	select {
+	case <-aec.rendered:
+	default:
+		t.Fatal("missing idle frame")
+	}
+	call = start()
+	call.StartDiagnostics()
+	muted := constantPCM16(drv.format, 9123, 20*time.Millisecond)
+	drv.handler(muted)
+	call.Pause(false)
+	drv.handler(pcm)
+	if len(call.Input()) != 1 {
+		t.Fatal("missing gated audio")
+	}
+	call.RecordSent(<-call.Input())
+	call.Pause(true)
+	drv.handler(muted)
+	select {
+	case <-aec.rendered:
+	default:
+		t.Fatal("missing idle frame")
+	}
+	call.Chime()
+	select {
+	case <-aec.rendered:
+	case <-time.After(time.Second):
+		t.Fatal("missing playback")
+	}
+	call.Close()
+	dirs, err := os.ReadDir(root)
+	if err != nil || len(dirs) != 1 || call.DiagnosticsFailed() {
+		t.Fatalf("call directories %v, err %v", dirs, err)
+	}
+	read := func(name string) []byte {
+		t.Helper()
+		wav, err := os.ReadFile(filepath.Join(root, dirs[0].Name(), name+".wav"))
+		if err != nil || len(wav) <= 44 || string(wav[:4]) != "RIFF" ||
+			int(binary.LittleEndian.Uint32(wav[40:])) != len(wav)-44 || binary.LittleEndian.Uint32(wav[24:]) != 16000 {
+			t.Fatalf("%s: invalid recording (%d bytes), %v", name, len(wav), err)
+		}
+		return wav[44:]
+	}
+	for name, expected := range map[string][]byte{
+		"mic":       pcm.Data,
+		"processed": constantPCM16(drv.format, 1250, 20*time.Millisecond).Data,
+		"sent":      make([]byte, len(pcm.Data)),
+	} {
+		if got := read(name); !bytes.Equal(got, expected) {
+			t.Fatalf("%s: wrong audio or captured while muted (%d bytes)", name, len(got))
+		}
+	}
+	if len(bytes.Trim(read("playback"), "\x00")) == 0 {
+		t.Fatal("chime not recorded")
+	}
+}
+
+func TestLiveDiagnosticsWriteFailureDoesNotEndCall(t *testing.T) {
+	drv, _ := testInputBackend()
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "diagnostics"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(ServiceConfig{Driver: drv, HomeDir: home, NewLiveInput: testLiveDetector})
+	defer svc.Close()
+	call, err := svc.StartLive(context.Background(), "personal", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call.StartDiagnostics()
+	call.Pause(false)
+	drv.handler(constantPCM16(drv.format, 2500, 20*time.Millisecond))
+	if len(call.Input()) != 1 {
+		t.Fatal("diagnostics affected the call")
+	}
+	call.Close()
+	if !call.DiagnosticsFailed() {
+		t.Fatal("failed to report recording error")
 	}
 }
 
@@ -574,7 +899,11 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 		t.Fatalf("missing VAD affected ordinary recording: %v", err)
 	}
 	detector := &liveDetector{speech: true}
-	svc.newLiveVAD = func(context.Context) (LiveVAD, error) { return detector, nil }
+	svc.newLiveInput = func(context.Context) (LiveInput, error) {
+		input := liveTestInput(detector)
+		input.Preroll = 320 * time.Millisecond
+		return input, nil
+	}
 	call, err := svc.StartLive(ctx, "personal", "ordinary")
 	if err != nil {
 		t.Fatal(err)
@@ -587,6 +916,14 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	drv.handler(pcm)
 	if len(call.Input()) != 0 {
 		t.Fatal("captured before connection")
+	}
+	select {
+	case f := <-aec.rendered:
+		if f.Format != drv.format || !bytes.Equal(f.Data, make([]byte, len(pcm.Data))) {
+			t.Fatal("idle AEC reference must match the capture period and contain only silence")
+		}
+	default:
+		t.Fatal("missing AEC reference while playback is idle")
 	}
 	call.Pause(false)
 	drv.handler(pcm)
@@ -618,10 +955,16 @@ func TestLiveCallOwnsMicrophoneWithoutFeedingRecordedInput(t *testing.T) {
 	if !bytes.Equal(<-call.Input(), pcm.Data) {
 		t.Fatal("pre-mute audio leaked after unmute")
 	}
+	// Discard the pending idle reference before checking actual playback.
+	select {
+	case <-aec.rendered:
+	default:
+		t.Fatal("AEC reference stopped during silence")
+	}
 	call.Chime()
 	select {
 	case f := <-aec.rendered:
-		if f.Format != drv.format || len(f.Data) == 0 {
+		if f.Format != drv.format || len(f.Data) == 0 || pcmRMSLevel(f) == 0 {
 			t.Fatal("AEC needs capture-rate reference")
 		}
 	case <-time.After(time.Second):
@@ -675,7 +1018,7 @@ func (d *switchingLiveDriver) WritePlayback(context.Context, frame.PCM16) error 
 func TestLiveCallKeepsConnectionAcrossDeviceSwitch(t *testing.T) {
 	base, _ := testInputBackend()
 	drv := &switchingLiveDriver{captureDriver: base, recovered: make(chan struct{})}
-	svc := NewService(ServiceConfig{Driver: drv, NewLiveVAD: testLiveDetector})
+	svc := NewService(ServiceConfig{Driver: drv, NewLiveInput: testLiveDetector})
 	defer svc.Close()
 	call, err := svc.StartLive(context.Background(), "personal", "")
 	if err != nil {
@@ -684,23 +1027,24 @@ func TestLiveCallKeepsConnectionAcrossDeviceSwitch(t *testing.T) {
 	defer call.Close()
 	call.Pause(false)
 	pcm := constantPCM16(drv.format, 2400, 20*time.Millisecond)
+	drv.handler(pcm)
 	driver.InputOpened(drv.input, "Built-in")
-	drv.handler(pcm)
-	if len(call.Input()) != 1 || len(call.InputChanged()) != 0 {
-		t.Fatal("output switch blocked the existing input")
+	if len(call.Input()) != 1 || !bytes.Equal(<-call.Input(), pcm.Data) {
+		t.Fatal("output switch dropped the existing input")
 	}
-	<-call.Input()
+	drv.handler(pcm)
 	driver.InputOpened(drv.input, "Headset")
-	drv.handler(pcm)
-	select {
-	case <-call.InputChanged():
-	default:
-		t.Fatal("missing input change")
-	}
-	if len(call.Input()) != 0 {
-		t.Fatal("uploaded a new mic before consent")
+	headset := constantPCM16(drv.format, 3600, 20*time.Millisecond)
+	drv.handler(headset)
+	if len(call.Input()) != 1 || !bytes.Equal(<-call.Input(), headset.Data) {
+		t.Fatal("new microphone did not resume immediately or replayed old audio")
 	}
 	call.Pause(true)
+	driver.InputOpened(drv.input, "Built-in")
+	drv.handler(pcm)
+	if len(call.Input()) != 0 {
+		t.Fatal("microphone switch lifted manual mute")
+	}
 	call.Chime()
 	select {
 	case <-drv.recovered:
@@ -711,7 +1055,7 @@ func TestLiveCallKeepsConnectionAcrossDeviceSwitch(t *testing.T) {
 	}
 	call.Pause(false)
 	drv.handler(pcm)
-	if len(call.Input()) != 1 || drv.startCount != 1 {
+	if len(call.Input()) != 1 || !bytes.Equal(<-call.Input(), pcm.Data) || drv.startCount != 1 {
 		t.Fatal("failed to continue call on new mic")
 	}
 }

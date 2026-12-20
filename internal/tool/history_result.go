@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/teatak/pudding-core/internal/modeloutput"
 	"github.com/teatak/pudding-core/internal/store"
 )
 
@@ -87,6 +90,17 @@ func (r *BuiltinRunner) historyReadResult(ctx context.Context, out Result, sessi
 			return toolJSONError(out, "invalid_field", "original tool result is not a JSON object; omit field to read raw text")
 		}
 		value, exists := fields[options.Field]
+		// Keep exact top-level names (even ones containing slashes) compatible.
+		// Nested array pages use the same JSON pointers as model output fields.
+		if !exists && unit == "items" && strings.HasPrefix(options.Field, "/") {
+			root, err := modeloutput.Decode(content)
+			if err != nil {
+				return toolJSONError(out, "invalid_field", err.Error())
+			}
+			if nested, ok := modeloutput.Get(root, options.Field); ok {
+				value, exists = resultJSON(nested), true
+			}
+		}
 		if !exists {
 			return toolJSONError(out, "invalid_field", "field does not exist in the original tool result")
 		}
@@ -115,12 +129,28 @@ func (r *BuiltinRunner) historyReadResult(ctx context.Context, out Result, sessi
 		return toolJSONError(out, "invalid_offset", "offset exceeds the selected result's total_chars")
 	}
 	end := offset + min(limit, len(runes)-offset)
-	payload["total_chars"], payload["content"] = len(runes), string(runes[offset:end])
+	payload["total_chars"] = len(runes)
+	budget := pageContentBudget(payload, "content", "", len(runes))
+	if len(jsonString(string(runes[offset:end])))-2 > budget {
+		// The wire budget counts encoded bytes, offsets count original runes.
+		n := sort.Search(end-offset, func(i int) bool {
+			return len(jsonString(string(runes[offset:offset+i+1])))-2 > budget
+		})
+		end = offset + max(1, n)
+	}
+	payload["content"] = string(runes[offset:end])
 	payload["has_more"] = end < len(runes)
 	if end < len(runes) {
 		payload["next_offset"] = end
 	}
 	return jsonToolResult(out, true, payload)
+}
+
+// Reserve the envelope and the widest continuation offset before filling the page.
+func pageContentBudget(payload map[string]any, field string, empty any, total int) int {
+	envelope := maps.Clone(payload)
+	envelope[field], envelope["has_more"], envelope["next_offset"] = empty, false, total
+	return max(0, ModelPreviewBytes-len(jsonString(envelope)))
 }
 
 // Pages contain complete records, bounded by both count and encoded size.
@@ -150,6 +180,7 @@ func resultRecordPage(ctx context.Context, out Result, payload map[string]any, c
 		payload["query"] = *query
 	}
 	records := make([]json.RawMessage, 0, min(limit, total-offset))
+	remaining := pageContentBudget(payload, unit, records, total)
 	size, next := 2, total // JSON array brackets; offsets always refer to the original snapshot.
 	for i := offset; i < total; i++ {
 		if err := ctx.Err(); err != nil {
@@ -174,7 +205,9 @@ func resultRecordPage(ctx context.Context, out Result, payload map[string]any, c
 		if len(records) > 0 {
 			separator = 1
 		}
-		if size+separator+recordSize > resultPageMaxChars {
+		// Keep records whole and allow one record up to the existing
+		// character limit, even when it alone exceeds the byte target.
+		if size+separator+recordSize > resultPageMaxChars || (len(records) > 0 && separator+len(record) > remaining) {
 			if len(records) == 0 {
 				payload["ok"], payload["reason"] = false, "record_too_large"
 				payload["offset"], payload["record_chars"] = i, recordSize
@@ -186,6 +219,7 @@ func resultRecordPage(ctx context.Context, out Result, payload map[string]any, c
 		}
 		records = append(records, record)
 		size += separator + recordSize
+		remaining -= separator + len(record)
 	}
 	payload[unit], payload["has_more"] = records, next < total
 	if next < total {

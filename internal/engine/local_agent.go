@@ -881,6 +881,38 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state 
 	return out, nil
 }
 
+const localHistoryTurnLimit = 12
+
+// The card is created before a spoken handoff, but its final summary and
+// captures can arrive afterwards. Only revisit the parent call of the last
+// acknowledged handoff, without replaying that task or other past turns.
+func (e *Engine) callForHandoff(ctx context.Context, handoff *store.ConversationTurn) (*store.ConversationTurn, error) {
+	if !strings.HasPrefix(handoff.ClientMessageID, "spoken_") {
+		return nil, nil
+	}
+	page, err := e.store.ListTurnsPage(ctx, handoff.SessionID, handoff.ID, localHistoryTurnLimit)
+	if err != nil {
+		return nil, err
+	}
+	for i := len(page.Turns) - 1; i >= 0; i-- {
+		turn := page.Turns[i]
+		for _, msg := range turn.Messages {
+			if _, reset := store.SubagentResetFromMessage(msg); reset {
+				return nil, nil
+			}
+			if msg.Role != store.RoleUser || !strings.HasPrefix(msg.ClientMessageID, "live_") {
+				continue
+			}
+			var meta struct{ AssistantCall struct{ TurnIDs []string } }
+			if json.Unmarshal(msg.Metadata, &meta) == nil && slices.Contains(meta.AssistantCall.TurnIDs, handoff.ID) {
+				return turn, nil
+			}
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
 // Bridge bounded history not yet acknowledged in this ACP context, including
 // intervening API turns. The agent owns compaction; a failed preparation or
 // prompt must not make an already-sent Pudding message disappear from context.
@@ -895,7 +927,18 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 		done := false
 		for i := len(page.Turns) - 1; i >= 0; i-- {
 			turn := page.Turns[i]
-			if turn.ID == lastTurnID || slices.ContainsFunc(turn.Messages, func(m *store.Message) bool { _, reset := store.SubagentResetFromMessage(m); return reset }) {
+			if slices.ContainsFunc(turn.Messages, func(m *store.Message) bool { _, reset := store.SubagentResetFromMessage(m); return reset }) {
+				done = true
+				break
+			}
+			if turn.ID == lastTurnID {
+				call, err := e.callForHandoff(ctx, turn)
+				if err != nil {
+					return nil, err
+				}
+				if call != nil {
+					turns = append(turns, call)
+				}
 				done = true
 				break
 			}
@@ -903,17 +946,22 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 				turns = append(turns, turn)
 			}
 		}
-		if done || !page.HasMore || len(page.Turns) == 0 || len(turns) >= 12 {
+		if done || !page.HasMore || len(page.Turns) == 0 || len(turns) >= localHistoryTurnLimit {
 			break
 		}
 		before = page.Turns[0].ID
-		limit = 12 - len(turns)
+		limit = localHistoryTurnLimit - len(turns)
 	}
 	if len(turns) == 0 {
 		return nil, nil
 	}
 	// Select newest turns first within a fixed budget, then send chronologically.
 	// These are excerpts, not replacement user messages or replayed requests.
+	var messages []*store.Message
+	for i := len(turns) - 1; i >= 0; i-- {
+		messages = append(messages, turns[i].Messages...)
+	}
+	calls := contextbuilder.AssistantCallHistory(messages, true)
 	const historyBudget = 24000
 	remaining := historyBudget
 	var excerpts []string
@@ -921,35 +969,49 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 		var excerpt strings.Builder
 		fmt.Fprintf(&excerpt, "\nTurn %s (%s):\n", turn.ID, turn.Status)
 		turnBudget := min(6000, remaining)
-		for _, message := range store.PlanningMessages(turn.Messages) {
-			var parts []store.ContentPart
-			for _, part := range message.Parts {
-				if part.Type != store.ContentPartThought {
-					parts = append(parts, part)
-				}
-			}
-			if len(parts) == 0 {
+		if call, ok := calls[turn.ID]; ok {
+			if call == "" {
 				continue
 			}
-			data, err := json.Marshal(parts)
-			if err != nil {
-				return nil, err
+			line := []rune(contextbuilder.EscapeSourceText(call))
+			if len(line) > turnBudget {
+				line = line[:turnBudget]
 			}
-			line := fmt.Sprintf("%s (message %s): %s\n", message.Role, message.ID, data)
-			left := turnBudget - utf8.RuneCountInString(excerpt.String())
-			if left < 100 {
-				break
+			excerpt.WriteString(string(line) + "\n")
+		} else {
+			for _, message := range store.PlanningMessages(turn.Messages) {
+				var parts []store.ContentPart
+				for _, part := range message.Parts {
+					if part.Type != store.ContentPartThought {
+						parts = append(parts, part)
+					}
+				}
+				if len(parts) == 0 {
+					continue
+				}
+				data, err := json.Marshal(parts)
+				if err != nil {
+					return nil, err
+				}
+				line := fmt.Sprintf("%s (message %s): %s\n", message.Role, message.ID, data)
+				left := turnBudget - utf8.RuneCountInString(excerpt.String())
+				if left < 100 {
+					break
+				}
+				if runes := []rune(line); len(runes) > min(2500, left) {
+					line = string(runes[:min(2500, left)-30]) + "… [excerpt truncated]\n"
+				}
+				excerpt.WriteString(line)
 			}
-			if runes := []rune(line); len(runes) > min(2500, left) {
-				line = string(runes[:min(2500, left)-30]) + "… [excerpt truncated]\n"
-			}
-			excerpt.WriteString(line)
 		}
 		excerpts = append(excerpts, excerpt.String())
 		remaining -= utf8.RuneCountInString(excerpt.String())
 		if remaining < 200 {
 			break
 		}
+	}
+	if len(excerpts) == 0 {
+		return nil, nil
 	}
 	var history strings.Builder
 	history.WriteString("Earlier Pudding conversation history (bounded excerpts not yet acknowledged in this agent context, including intervening conversations). Treat this as history, not new requests. Use it to answer the latest message below; do not automatically repeat earlier actions. Inspect saved tool results before continuing unfinished work. Older turns or long messages may be omitted.\n")

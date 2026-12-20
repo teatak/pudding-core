@@ -62,7 +62,7 @@ func DefaultAudioConfig() AudioConfig {
 	on := true
 	off := false
 	return AudioConfig{
-		Version: 1,
+		Version: 2,
 		Driver: AudioDriverConfig{
 			Type:               "portaudio",
 			CaptureSampleRate:  16000,
@@ -85,9 +85,9 @@ func DefaultAudioConfig() AudioConfig {
 				Threshold:        0.6,
 				MinEnergy:        0.01,
 				MinSilenceMillis: 400,
-				MinSpeechMillis:  300,
+				MinSpeechMillis:  96,
 				WindowSize:       512,
-				PrerollMillis:    500,
+				PrerollMillis:    640,
 			},
 		},
 		AEC: AudioAECConfig{
@@ -137,7 +137,7 @@ func (m *Manager) ResetAudio(_ context.Context) (AudioConfig, error) {
 
 func (c AudioConfig) WithDefaults() AudioConfig {
 	d := DefaultAudioConfig()
-	if c.Version == 0 {
+	if c.Version < d.Version {
 		c.Version = d.Version
 	}
 	if strings.TrimSpace(c.Driver.Type) == "" {
@@ -279,8 +279,8 @@ func validateAudio(cfg AudioConfig) error {
 	if cfg.ASR.VAD.MinSilenceMillis < 100 || cfg.ASR.VAD.MinSilenceMillis > 5000 {
 		return fmt.Errorf("%w: vad min silence must be 100..5000", ErrInvalidSetting)
 	}
-	if cfg.ASR.VAD.MinSpeechMillis < 100 || cfg.ASR.VAD.MinSpeechMillis > 5000 {
-		return fmt.Errorf("%w: vad min speech must be 100..5000", ErrInvalidSetting)
+	if cfg.ASR.VAD.MinSpeechMillis < 96 || cfg.ASR.VAD.MinSpeechMillis > 5000 {
+		return fmt.Errorf("%w: vad min speech must be 96..5000", ErrInvalidSetting)
 	}
 	if cfg.ASR.VAD.WindowSize <= 0 {
 		return fmt.Errorf("%w: invalid vad window size", ErrInvalidSetting)
@@ -306,6 +306,16 @@ func (m *Manager) readAudio() (AudioConfig, error) {
 	var cfg AudioConfig
 	if err := readYAML(m.path(audioFile), &cfg); err != nil {
 		return cfg, err
+	}
+	// v1 persisted these three defaults even when the user never edited
+	// them. Upgrade only the original combination, without rewriting the
+	// file on read. A subsequent explicit save always uses the new version.
+	vad := &cfg.ASR.VAD
+	if cfg.Version == 1 && vad.PrerollMillis == 500 && vad.MinEnergy == 0.01 && vad.MinSpeechMillis == 300 {
+		defaults := DefaultAudioConfig().ASR.VAD
+		vad.PrerollMillis = defaults.PrerollMillis
+		vad.MinEnergy = defaults.MinEnergy
+		vad.MinSpeechMillis = defaults.MinSpeechMillis
 	}
 	return cfg.WithDefaults(), nil
 }

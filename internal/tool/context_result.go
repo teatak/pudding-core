@@ -10,6 +10,8 @@ import (
 )
 
 const (
+	// ModelPreviewBytes is the target for inline MCP previews, including UTF-8 and JSON escaping.
+	ModelPreviewBytes      = 8000
 	modelResultMaxChars    = 12000
 	modelResultHeadChars   = 6000
 	modelResultTailChars   = 2000
@@ -25,7 +27,61 @@ type ResultReference struct {
 	CallID string `json:"call_id"`
 }
 
-// ModelResultContent builds a deterministic model-only view. Canonical history
+// MCPListPreview shortens only the primary array of a saved list result.
+// Leave status, cursors, diagnostics and any other fields intact. Never guess
+// which records are primary if the declared count is ambiguous.
+func MCPListPreview(result Result, ref ResultReference) string {
+	if len(result.Content) <= ModelPreviewBytes || result.SummaryKind != SummaryReturnedItems ||
+		!result.Ok || result.SummaryCount < 1 || ref.CallID == "" || ref.TurnID == "" || len(result.MCPResult) != 0 {
+		return result.Content
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(result.Content), &fields) != nil || fields["result_ref"] != nil || fields["preview_only"] != nil || fields["read_more"] != nil {
+		return result.Content
+	}
+	var key string
+	var rows []json.RawMessage
+	for name, raw := range fields {
+		if len(raw) == 0 || raw[0] != '[' {
+			continue
+		}
+		var records []json.RawMessage
+		if json.Unmarshal(raw, &records) != nil || len(records) != result.SummaryCount {
+			continue
+		}
+		if key != "" {
+			return result.Content
+		}
+		key, rows = name, records
+	}
+	if key == "" {
+		return result.Content
+	}
+	fields["result_ref"] = resultJSON(ref)
+	fields["preview_only"] = resultJSON(true)
+	fields[key] = json.RawMessage("[]")
+	readMore := func(offset int) json.RawMessage {
+		return resultJSON(map[string]any{"tool": HistoryGetMessage, "arguments": map[string]any{
+			"result_ref": ref, "field": key, "unit": "items", "offset": offset,
+		}})
+	}
+	fields["read_more"] = readMore(len(rows))
+	space := ModelPreviewBytes - len(jsonString(fields))
+	if space < 0 {
+		return result.Content
+	}
+	for i, row := range rows {
+		space -= len(resultJSON(row)) + 1
+		if space < 0 {
+			fields[key] = resultJSON(rows[:i])
+			fields["read_more"] = readMore(i)
+			return jsonString(fields)
+		}
+	}
+	return result.Content
+}
+
+// modelResultJSON builds a deterministic model-only view. Canonical history
 // and UI results remain unchanged. Only shorten results when a reader is in the
 // request's tool set; skill instructions and explicit readback pages stay intact.
 func modelResultJSON(name string, ok bool, content, turnID, callID string, canRead bool) string {
@@ -51,6 +107,11 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 	if name == BrowserScroll && ok && strings.Contains(content, `"textMode"`) {
 		if view, formatted := modelBrowserScroll(content, ref, canRead); formatted {
 			return view
+		}
+	}
+	if name == ComputerListApps && ok && canRead && len(content) > ModelPreviewBytes {
+		if apps, formatted := modelComputerApps(content, ref); formatted {
+			return apps
 		}
 	}
 	if name == ComputerObserve && ok {

@@ -121,8 +121,6 @@ func NewLiveVAD(cfg Config) (*LiveVAD, error) {
 	if info, err := os.Stat(cfg.VADModelPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, errors.New("sherpa: missing live VAD model")
 	}
-	// Detect short interjections promptly. The Live stream keeps the onset.
-	cfg.MinSpeechDuration = min(cfg.MinSpeechDuration, 96*time.Millisecond)
 	detector := newDetector(cfg)
 	if detector == nil {
 		return nil, errors.New("sherpa: cannot open live VAD")

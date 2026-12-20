@@ -180,6 +180,35 @@ func TestResultReadFocusedLinesAndItems(t *testing.T) {
 	}
 }
 
+func TestResultReadByteBudgetPreservesEscapedAndMultibyteText(t *testing.T) {
+	want := strings.Repeat("查询🙂\n\"<&>", 1800)
+	src := &fakeResultHistory{turn: &store.ConversationTurn{ID: "t", SessionID: "s", Messages: []*store.Message{{
+		Parts: []store.ContentPart{{Type: store.ContentPartToolResult, CallID: "c", Content: want}},
+	}}}}
+	runner := NewBuiltinRunner(WithHistorySearch(src))
+	var got strings.Builder
+	for offset := 0; ; {
+		args := resultJSON(map[string]any{"result_ref": ResultReference{TurnID: "t", CallID: "c"}, "offset": offset, "limit": 8000})
+		res := runner.Call(context.Background(), Call{Name: HistoryGetMessage, SessionID: "s", Args: args})
+		if !res.Ok || len(res.Content) > ModelPreviewBytes {
+			t.Fatalf("invalid readback page: %d bytes", len(res.Content))
+		}
+		page := decodeToolResult(t, res)
+		got.WriteString(page["content"].(string))
+		if page["has_more"] == false {
+			break
+		}
+		next := int(page["next_offset"].(float64))
+		if next <= offset {
+			t.Fatal("no progress")
+		}
+		offset = next
+	}
+	if got.String() != want {
+		t.Fatal("byte limit split or lost characters")
+	}
+}
+
 func TestResultReadCompleteRecordsRespectBudget(t *testing.T) {
 	for _, unit := range []string{"lines", "items"} {
 		t.Run(unit, func(t *testing.T) {
@@ -209,6 +238,9 @@ func TestResultReadCompleteRecordsRespectBudget(t *testing.T) {
 				}
 				page := decodeToolResult(t, result)
 				encoded, _ := json.Marshal(page[unit])
+				if len(result.Content) > ModelPreviewBytes {
+					t.Fatalf("expected one complete multilingual record in an inline page: %d bytes", len(result.Content))
+				}
 				if utf8.RuneCount(encoded) > resultPageMaxChars {
 					t.Fatal("encoded records exceeded the page budget")
 				}

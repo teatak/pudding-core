@@ -6,10 +6,48 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/computer"
 )
+
+// Compact only the model view. Keep original order so offsets line up with
+// /result/apps in the saved inventory, including instances and exact paths.
+func modelComputerApps(content string, ref ResultReference) (string, bool) {
+	var inventory struct {
+		Result computer.AppList `json:"result"`
+	}
+	if json.Unmarshal([]byte(content), &inventory) != nil || inventory.Result.Apps == nil {
+		return "", false
+	}
+	apps := inventory.Result.Apps
+	rows := make([]json.RawMessage, 0, len(apps))
+	view := map[string]any{
+		"ok": true, "preview_only": true, "result_ref": ref, "total_apps": len(apps), "apps": rows,
+		"format": "[name, appID, ...flags]. Use list_apps with query for exact instances, or builtin_history_get_message with result_ref, field=/result/apps and unit=items for the full snapshot.",
+	}
+	view["shown_apps"] = len(apps)
+	remaining := ModelPreviewBytes - len(jsonString(view))
+	for _, app := range apps {
+		fields := []string{app.Name, app.AppID}
+		if app.Running {
+			fields = append(fields, "running")
+		}
+		if app.Active {
+			fields = append(fields, "active")
+		}
+		if !app.Controllable {
+			fields = append(fields, "controllable=false")
+		}
+		row := resultJSON(fields)
+		remaining -= len(row) + 1
+		if remaining < 0 {
+			break
+		}
+		rows = append(rows, row)
+	}
+	view["apps"], view["shown_apps"] = rows, len(rows)
+	return jsonString(view), true
+}
 
 type computerControlRow struct {
 	line     string
@@ -78,13 +116,16 @@ func modelComputerObservation(content string, ref ResultReference, canRead bool)
 	}
 	header := fmt.Sprintf("%s\nFocused: %s\nControls (%s), frame=[x,y,width,height]:", jsonString(envelope), focus, scope)
 
-	// Measure before drawing the branches. Every level costs three runes, but
-	// the last visible sibling may change after filtering or fitting the budget.
+	// Count UTF-8 bytes, including branch glyphs. The widest ancestor
+	// prefix is "│  ". A last sibling uses fewer bytes, never more.
 	visited := 0
 	var measure func(int, int)
 	measure = func(i, depth int) {
 		visited++
-		rows[i].cost = 1 + 3*depth + utf8.RuneCountInString(rows[i].line)
+		rows[i].cost = 1 + len(rows[i].line)
+		if depth > 0 {
+			rows[i].cost += len("├─ ") + (depth-1)*len("│  ")
+		}
 		rows[i].shown = query == ""
 		for _, child := range rows[i].children {
 			measure(child, depth+1)
@@ -102,7 +143,7 @@ func modelComputerObservation(content string, ref ResultReference, canRead bool)
 	footer := ""
 	if canRead {
 		var ok bool
-		footer, ok = fitComputerControls(rows, elements, focused, matches, modelResultMaxChars-utf8.RuneCountInString(header))
+		footer, ok = fitComputerControls(rows, elements, focused, matches, ModelPreviewBytes-len(header))
 		if !ok {
 			return "", false
 		}
@@ -190,7 +231,7 @@ func fitComputerControls(rows []computerControlRow, elements []computer.Element,
 	for i, row := range rows {
 		if row.shown && !row.match && plainComputerGroup(elements[i]) {
 			summary, details, _ := strings.Cut(row.line, "\t")
-			saved := utf8.RuneCountInString(details) - len("{}")
+			saved := len(details) - len("{}")
 			rows[i].line = summary + "\t{}"
 			rows[i].cost -= saved
 			total -= saved
@@ -199,8 +240,8 @@ func fitComputerControls(rows []computerControlRow, elements []computer.Element,
 	if total <= budget {
 		return "", true
 	}
-	const omission = "\n%d controls omitted. Read the original observation with result_ref."
-	budget -= utf8.RuneCountInString(fmt.Sprintf(omission, count))
+	const omission = "\n%d controls omitted. Narrow query for live targets or use builtin_history_get_message with result_ref, field=/observation/elements, unit=items for the saved controls."
+	budget -= len(fmt.Sprintf(omission, count))
 	if budget < 0 {
 		return "", false
 	}
@@ -240,6 +281,14 @@ func fitComputerControls(rows []computerControlRow, elements []computer.Element,
 					keep(i)
 				}
 			}
+		}
+	}
+	// Reserve the remaining space for selected and actionable controls
+	// before filling it with static layout. Keep the original drawing order.
+	for i, e := range elements {
+		if rows[i].shown && ((e.Selected != nil && *e.Selected) ||
+			(len(e.Actions) > 0 && !e.Secure && (e.Enabled == nil || *e.Enabled))) {
+			keep(i)
 		}
 	}
 	for i, row := range rows {

@@ -1687,6 +1687,30 @@ func TestLocalAgentHostMCP(t *testing.T) {
 			t.Fatalf("mixed query returned %d copies of the exact tool", sendCount)
 		}
 	}
+	// Large batches must keep each requested schema whole. Querying the
+	// remaining names must always make progress without duplicates.
+	pending := []string{tool.FileSearch, tool.FileSlice, tool.FilePatch, tool.CommandRun, tool.CommandSession, tool.FileList, tool.HistoryGetMessage}
+	gotSchemas := map[string]bool{}
+	for len(pending) > 0 {
+		text := hostText("discover_tools", map[string]any{"queries": pending, "includeInstructions": false})
+		var batch struct {
+			Matches        []debugMCPTool
+			RemainingTools []string
+		}
+		if err := json.Unmarshal([]byte(text), &batch); err != nil || len(batch.Matches) == 0 || len(batch.Matches)+len(batch.RemainingTools) != len(pending) {
+			t.Fatalf("incomplete tool batch (%d names): %.180s", len(pending), text)
+		}
+		if len(text) > tool.ModelPreviewBytes && len(batch.Matches) > 1 {
+			t.Fatalf("oversized discovery batch: %d bytes", len(text))
+		}
+		for _, m := range batch.Matches {
+			if gotSchemas[m.Name] || !slices.Contains(pending, m.Name) || !json.Valid(m.InputSchema) || m.Description == "" {
+				t.Fatalf("duplicate or incomplete definition for %s", m.Name)
+			}
+			gotSchemas[m.Name] = true
+		}
+		pending = batch.RemainingTools
+	}
 	// The shared catalog used by invited-agent REST clients keeps full schemas;
 	// only the local host's discovery response is shortened.
 	sess, err := ms.GetSession(ctx, "host")

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
-	"maps"
 	"strings"
 	"time"
 
@@ -59,7 +58,7 @@ func (a *assistantCall) startDirect(ctx context.Context, call live.FunctionCall,
 	}
 	d.called[directKey(call)] = true
 	go func() {
-		done <- a.server.runLiveTool(ctx, a.sessionID, call, text)
+		done <- a.runLiveTool(ctx, call, text)
 	}()
 }
 
@@ -68,13 +67,8 @@ func (a *assistantCall) finishDirect(result liveToolResult) live.FunctionResult 
 	d.stopTool()
 	a.state.NewCaptures = append(a.state.NewCaptures, result.captures...)
 	reply := d.reply(result.call, result.data, result.data == nil)
-	// Bind the frame to this exact tool response. A realtime video
-	// stream can lag by a turn. Do not keep image bytes in replay state.
-	if len(result.frame) > 0 {
-		reply.Parts = []map[string]any{{"inlineData": map[string]any{"mimeType": "image/jpeg", "data": result.frame, "displayName": "frame.jpg"}}}
-		reply.Response = maps.Clone(reply.Response)
-		reply.Response["image"] = map[string]string{"$ref": "frame.jpg"}
-	}
+	// Attach the requested frame to this call only, never to the replay cache.
+	reply.Image = result.frame
 	return reply
 }
 
@@ -85,9 +79,10 @@ func (d *liveDialogue) stopTool() {
 	}
 }
 
-func (s *Server) runLiveTool(ctx context.Context, sid string, call live.FunctionCall, text string) liveToolResult {
+func (a *assistantCall) runLiveTool(ctx context.Context, call live.FunctionCall, text string) liveToolResult {
+	s, sid := a.server, a.sessionID
 	out := liveToolResult{call: call}
-	r, inspect, err := s.engine.CallAssistantLiveTool(ctx, sid, call.Name, text, call.Args)
+	r, inspect, err := s.engine.CallAssistantLiveTool(ctx, sid, a.state.ID, call.Name, text, call.Args)
 	if err != nil || !r.Ok {
 		// Never send a provider error body, paths or plugin credentials to Live.
 		var failure struct{ Reason string }
