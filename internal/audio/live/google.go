@@ -100,12 +100,12 @@ func validVoice(groups []VoiceGroup, name string) bool {
 }
 
 // Older desktops omit the setting and use the same default as new calls.
-func ValidThinkingLevel(level string) bool {
-	switch level {
-	case "", "minimal", "low", "medium", "high":
-		return true
+func ValidThinkingLevel(model, level string) bool {
+	if model == GPTLive {
+		// Only the delegated Responses model accepts reasoning effort.
+		return slices.Contains([]string{"", "none", "low", "medium", "high", "xhigh"}, level)
 	}
-	return false
+	return slices.Contains([]string{"", "minimal", "low", "medium", "high"}, level)
 }
 
 type FunctionCall struct {

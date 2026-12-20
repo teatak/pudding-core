@@ -69,7 +69,7 @@ func (c *Client) openAISetup(name, history string, preview bool) map[string]any 
 			"responses": map[string]any{
 				"model": openAIRouter, "instructions": routerInstructions,
 				"tools": c.functionDeclarations(), "tool_choice": "auto", "parallel_tool_calls": false,
-				"reasoning": map[string]string{"effort": "low"},
+				"reasoning": map[string]string{"effort": c.thinkingLevel},
 			},
 		}
 		session["instructions"] = "You are the voice of Pudding's personal assistant." + identityPrompt(name) +
@@ -93,7 +93,7 @@ func (c *Client) openAISetup(name, history string, preview bool) map[string]any 
 }
 
 func (c *Client) connectOpenAI(ctx context.Context, name, history string, preview bool) (*openAISession, error) {
-	if !ValidModelVoice(GPTLive, c.voice) || !ValidThinkingLevel(c.thinkingLevel) {
+	if !ValidModelVoice(GPTLive, c.voice) || (!preview && !ValidThinkingLevel(GPTLive, c.thinkingLevel)) {
 		return nil, ErrProtocol
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)

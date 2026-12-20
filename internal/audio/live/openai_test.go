@@ -16,6 +16,25 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
+func TestLiveOpenAIRouterThinkingLevels(t *testing.T) {
+	for _, invalid := range []string{"minimal", "max", "turbo"} {
+		if ValidThinkingLevel(GPTLive, invalid) {
+			t.Fatalf("accepted unsupported tool effort %q", invalid)
+		}
+	}
+	for level, want := range map[string]string{"": "medium", "none": "none", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh"} {
+		if !ValidThinkingLevel(GPTLive, level) {
+			t.Fatalf("rejected tool effort %q", level)
+		}
+		c := New("test", GPTLive, "", level, "zh-CN")
+		session := c.openAISetup("", "", false)["session"].(map[string]any)
+		responses := session["delegation"].(map[string]any)["responses"].(map[string]any)
+		if got := responses["reasoning"].(map[string]string)["effort"]; got != want || session["reasoning"] != nil {
+			t.Fatalf("expected %q only on delegated Responses, got %q (voice %v)", want, got, session["reasoning"])
+		}
+	}
+}
+
 func TestLiveOpenAIProfileAndResponsesDelegation(t *testing.T) {
 	google := &store.ProviderProfile{Protocol: "google", APIKey: "gemini-test"}
 	oa := &store.ProviderProfile{Protocol: "openai-responses", APIKey: "openai-test", BaseURL: "https://api.openai.com/v1/"}

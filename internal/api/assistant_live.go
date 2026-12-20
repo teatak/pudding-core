@@ -186,7 +186,7 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		SessionID, ProfileID, ReplaceOwner, Model, Voice, ThinkingLevel, Language string
 		History, KeepNotes, WebRTC                                                bool
 	}
-	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidModelVoice(in.Model, in.Voice) || !live.ValidThinkingLevel(in.ThinkingLevel) {
+	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidModelVoice(in.Model, in.Voice) || !live.ValidThinkingLevel(in.Model, in.ThinkingLevel) {
 		return badRequest(c, "invalid_input")
 	}
 	ctx, cancel := context.WithCancel(c.Request.Context())

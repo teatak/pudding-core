@@ -9,12 +9,14 @@ import (
 )
 
 func TestLiveThinkingAndAsyncTools(t *testing.T) {
-	if ValidThinkingLevel("turbo") {
-		t.Fatal("accepted unknown thinking level")
-	}
 	for _, model := range []string{"gemini-live-1", "gemini-4-live"} {
+		for _, invalid := range []string{"turbo", "none", "xhigh"} {
+			if ValidThinkingLevel(model, invalid) {
+				t.Fatalf("%s accepted unsupported thinking level %q", model, invalid)
+			}
+		}
 		for level, want := range map[string]string{"": "MEDIUM", "minimal": "", "low": "LOW", "medium": "MEDIUM", "high": "HIGH"} {
-			if !ValidThinkingLevel(level) {
+			if !ValidThinkingLevel(model, level) {
 				t.Fatalf("rejected level %q", level)
 			}
 			c := New("test", model, "Bodi", level, "zh-CN")
