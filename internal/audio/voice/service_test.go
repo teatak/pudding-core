@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/audio/asr"
 	"github.com/teatak/pudding-core/internal/audio/driver"
@@ -854,6 +857,59 @@ func TestLiveDiagnosticTracks(t *testing.T) {
 	}
 	if len(bytes.Trim(read("playback"), "\x00")) == 0 {
 		t.Fatal("chime not recorded")
+	}
+}
+
+func TestLiveDesktopDiagnosticTracks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	device := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		device <- conn
+	}))
+	defer server.Close()
+	client, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseNow()
+	home := t.TempDir()
+	svc := NewService(ServiceConfig{Driver: &driver.Desktop{}, HomeDir: home,
+		NewLiveInput: func(context.Context) (LiveInput, error) { return liveTestInput(&liveDetector{}), nil }})
+	defer svc.Close()
+	call, err := svc.StartLive(driver.WithDesktopStream(ctx, <-device, func(err error) { t.Error(err); cancel() }), "personal", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call.StartDiagnostics()
+	call.Pause(false)
+	pcm := bytes.Repeat([]byte{42, 0}, 480)
+	if err := client.Write(ctx, websocket.MessageBinary, pcm); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case gated := <-call.Input():
+		call.RecordSent(gated)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	call.Close()
+	for name, want := range map[string][]byte{
+		"electron-mic.wav": pcm, "pre-vad.wav": pcm[:640], "sent.wav": make([]byte, 640),
+	} {
+		files, err := filepath.Glob(filepath.Join(home, "diagnostics", "live", "*", name))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+		wav, err := os.ReadFile(files[0])
+		if err != nil || len(wav) < 44 || int(binary.LittleEndian.Uint32(wav[24:])) != len(want)*25 || !bytes.Equal(wav[44:], want) {
+			t.Fatalf("incorrect %s: %d bytes, %v", name, len(wav), err)
+		}
 	}
 }
 

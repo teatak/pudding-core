@@ -1,6 +1,7 @@
 package live
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,7 +39,42 @@ func OpenAIVoices() []VoiceGroup {
 	}
 }
 
-const openAIRouter = "gpt-6-luna"
+const defaultToolModel = "gpt-6-luna"
+
+type ToolModel struct {
+	ID             string   `json:"id"`
+	ThinkingLevels []string `json:"thinkingLevels"`
+}
+
+// GPT-Live uses a separate Responses model for tools. Some models require
+// reasoning even when the voice model's default backend supports "none".
+func OpenAIToolModels() []ToolModel {
+	levels := thinkingLevels(GPTLive)
+	required := levels[1:]
+	return []ToolModel{
+		{defaultToolModel, levels},
+		{"gpt-6-sol", levels},
+		{"gpt-6.1-terra", levels},
+		{"gpt-6.1-sol", required},
+		{"gpt-6.2-sol", required},
+		{"gpt-6-astra", required},
+		{"gpt-6.2-astra", required},
+		{"gpt-6.3-astra", required},
+	}
+}
+
+func (c *Client) SetToolModel(id string) error {
+	if !IsOpenAI(c.model) {
+		return ErrProtocol
+	}
+	for _, m := range OpenAIToolModels() {
+		if id == m.ID && slices.Contains(m.ThinkingLevels, c.thinkingLevel) {
+			c.toolModel = id
+			return nil
+		}
+	}
+	return ErrProtocol
+}
 
 const routerInstructions = `You route the caller's latest request to Pudding. You do not speak to the caller. Use only the declared functions. Give GPT-Live a brief result in the caller's language, based solely on the returned data.
 For an unambiguous goodbye addressed to the assistant or an explicit request to end this call now, use end_call once. Never use it for quoted words, negation, a future plan, a thank-you or another call.
@@ -67,7 +104,7 @@ func (c *Client) openAISetup(name, history string, preview bool) map[string]any 
 		session["delegation"] = map[string]any{
 			"type": "responses",
 			"responses": map[string]any{
-				"model": openAIRouter, "instructions": routerInstructions,
+				"model": cmp.Or(c.toolModel, defaultToolModel), "instructions": routerInstructions,
 				"tools": c.functionDeclarations(), "tool_choice": "auto", "parallel_tool_calls": false,
 				"reasoning": map[string]string{"effort": c.thinkingLevel},
 			},

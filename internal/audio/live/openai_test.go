@@ -19,10 +19,18 @@ import (
 func TestLiveDiscoveredOpenAIModelOnEveryTransport(t *testing.T) {
 	const id = "gpt-live-1.3"
 	c := New("", id, "tanyang", "high", "zh-CN")
-	for _, req := range []map[string]any{c.openAISetup("", "", true), c.openAISetup("", "", false), c.rtcRequest("", "", "v=0")} {
+	if err := c.SetToolModel("gpt-6-sol"); err != nil {
+		t.Fatal(err)
+	}
+	preview := c.openAISetup("", "", true)["session"].(map[string]any)
+	if preview["model"] != id || !reflect.DeepEqual(preview["delegation"], map[string]string{"type": "client"}) {
+		t.Fatal("preview should only use the voice model")
+	}
+	for _, req := range []map[string]any{c.openAISetup("", "", false), c.rtcRequest("", "", "v=0")} {
 		session := req["session"].(map[string]any)
-		if session["model"] != id {
-			t.Fatal("lost the selected model", session["model"])
+		backend := session["delegation"].(map[string]any)["responses"].(map[string]any)
+		if session["model"] != id || backend["model"] != "gpt-6-sol" || backend["reasoning"].(map[string]string)["effort"] != "high" {
+			t.Fatal("lost the selected voice model, tool model or effort")
 		}
 	}
 	if !SupportsVideo(id) || SupportsVideo("gpt-live-1.1") || !Matches(&store.ProviderProfile{Protocol: "openai-responses", Brand: "openai", APIKey: "key"}, id) {

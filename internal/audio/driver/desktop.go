@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 
@@ -67,11 +68,22 @@ func (d *Desktop) StartCapture(ctx context.Context, handler CaptureHandler) erro
 	stream.conn.SetReadLimit(desktopBytes)
 	go func() {
 		defer close(device.done)
+		// Only Live observes route changes. Never transmit device IDs or labels.
+		opened, live := ctx.Value(inputObserverKey{}).(func(string))
+		route := 0
+		if live {
+			opened(strconv.Itoa(route))
+		}
 		for ctx.Err() == nil {
 			// A disconnected renderer or a stalled worklet cannot own the microphone forever.
 			readCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 			kind, data, err := stream.conn.Read(readCtx)
 			stop()
+			if err == nil && live && kind == websocket.MessageText && string(data) == "input_changed" {
+				route++
+				opened(strconv.Itoa(route))
+				continue
+			}
 			if err != nil || kind != websocket.MessageBinary || len(data) != desktopBytes {
 				if ctx.Err() == nil {
 					stream.failed(ErrCaptureNoSignal)

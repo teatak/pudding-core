@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/audio/driver"
 	"github.com/teatak/pudding-core/internal/audio/frame"
 )
 
@@ -29,6 +30,7 @@ type diagnosticFrame struct {
 // A per-call, explicitly enabled local trace. Files never enter the attachment
 // store. Only the writer touches disk. Audio callbacks must never wait for it.
 type liveDiagnostics struct {
+	desktop bool
 	started time.Time
 	queue   chan diagnosticFrame
 	done    chan struct{}
@@ -45,8 +47,9 @@ func (l *LiveStream) StartDiagnostics() {
 	d.started = time.Now()
 	d.queue = make(chan diagnosticFrame, 512)
 	d.done = make(chan struct{})
-	driver := l.service.driver
-	go d.write(l.service.homeDir, driver.InputFormat(), driver.OutputFormat())
+	device := l.service.driver
+	_, d.desktop = device.(*driver.Desktop)
+	go d.write(l.service.homeDir, device.InputFormat(), device.OutputFormat())
 }
 
 func (l *LiveStream) DiagnosticsFailed() bool { return l.diagnostics.failed.Load() }
@@ -102,6 +105,13 @@ func (d *liveDiagnostics) writeFiles(home string, input, output frame.Format) (e
 		processedTrack: {name: "processed.wav", format: input},
 		playbackTrack:  {name: "playback.wav", format: output},
 		sentTrack:      {name: "sent.wav", format: frame.Format{SampleRate: 16000, Channels: 1}},
+	}
+	// Electron already applied capture processing. Keep the resulting signal
+	// and the actual detector input rather than duplicating the same samples.
+	if d.desktop {
+		tracks[micTrack].name = "electron-mic.wav"
+		tracks[processedTrack].name = "pre-vad.wav"
+		tracks[processedTrack].format = tracks[sentTrack].format
 	}
 	for i := range tracks {
 		t := &tracks[i]

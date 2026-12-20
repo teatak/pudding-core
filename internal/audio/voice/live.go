@@ -222,16 +222,20 @@ func (s *Service) StartLive(ctx context.Context, session, replaceOwner string) (
 		if l.paused || ctx.Err() != nil {
 			return
 		}
-		if d := &l.diagnostics; d.queue != nil {
-			at := time.Since(d.started)
-			d.push(micTrack, at, pcm.Data)
-			d.push(processedTrack, at, processed.Data)
-		}
 		level := pcmRMSLevel(processed)
 		playing := l.playing.Load()
 		l.gate.echo.capture(pcm, level >= l.gate.MinEnergy, playing)
 		l.level.Store(int64(level * inputLevelScale))
 		data := l.inputResampler.Process(processed.Data)
+		if d := &l.diagnostics; d.queue != nil {
+			at := time.Since(d.started)
+			d.push(micTrack, at, pcm.Data)
+			if d.desktop {
+				d.push(processedTrack, at, data)
+			} else {
+				d.push(processedTrack, at, processed.Data)
+			}
+		}
 		if len(data) > 0 {
 			select {
 			case l.input <- l.gate.filter(data, time.Now(), level, playing):

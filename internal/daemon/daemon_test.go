@@ -2,20 +2,28 @@ package daemon
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/browser"
 	"github.com/teatak/pudding-core/internal/config"
+	"github.com/teatak/pudding-core/internal/desktopcamera"
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/home"
@@ -24,6 +32,49 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/store/sqlitestore"
 )
+
+func TestElectronCameraLocalCapture(t *testing.T) {
+	var data bytes.Buffer
+	if err := jpeg.Encode(&data, image.NewGray(image.Rect(0, 0, 4, 3)), nil); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/desktop/camera" || r.Header.Get("Authorization") != "Bearer local" {
+			t.Errorf("unexpected camera request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch requests.Add(1) {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{"jpeg": data.Bytes()})
+		case 2:
+			fmt.Fprint(w, `{"error":"camera_permission_denied"}`)
+		default:
+			fmt.Fprint(w, `{"jpeg":"AQI="}`)
+		}
+	}))
+	defer server.Close()
+	bridge, err := browser.NewElectronBridgeService(browser.ElectronBridgeConfig{URL: server.URL, Token: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+	camera := electronCamera{bridge}
+	if _, err := camera.CapturePhoto(t.Context()); desktopcamera.Code(err) != desktopcamera.CodePermissionDenied || requests.Load() != 0 {
+		t.Fatalf("non-desktop capture reached camera or was not rejected: %v", err)
+	}
+	ctx := engine.WithRequestSource(t.Context(), "desktop")
+	got, err := camera.CapturePhoto(ctx)
+	if err != nil || got.MIME != "image/jpeg" || !strings.HasSuffix(got.Name, ".jpg") || !bytes.Equal(got.Data, data.Bytes()) {
+		t.Fatalf("photo mismatch: %v", err)
+	}
+	for _, want := range []string{desktopcamera.CodePermissionDenied, desktopcamera.CodeFailed} {
+		if got, err := camera.CapturePhoto(ctx); got != nil || desktopcamera.Code(err) != want {
+			t.Fatalf("expected %s, got %v", want, err)
+		}
+	}
+}
 
 func TestShutdownClosesIncompleteHTTPRequest(t *testing.T) {
 	d, err := Start(Options{Home: t.TempDir(), Addr: "127.0.0.1:0", Mock: true})

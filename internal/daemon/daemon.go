@@ -173,6 +173,9 @@ func Start(opts Options) (*Daemon, error) {
 	plugins.WithRuntimeSource(browserMCP)
 	pluginMCP := tool.NewPluginMCPRunner(plugins)
 	camera := desktopcamera.New()
+	if bridge, ok := browserService.(*browser.ElectronBridgeService); runtime.GOOS == "windows" && ok {
+		camera = electronCamera{bridge}
+	}
 	screen := desktopscreen.New()
 	languageServers := lsp.NewManager()
 	backgroundProcessEvents := func(processEvent tool.BackgroundProcessEvent) {

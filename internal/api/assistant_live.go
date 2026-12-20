@@ -48,7 +48,10 @@ func (s *Server) assistantLiveProfiles(c *cart.Context) error {
 		}
 	}
 	c.Response.Header().Set("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, map[string]any{"profiles": list, "voices": live.Voices(), "openaiVoices": live.OpenAIVoices()})
+	c.JSON(http.StatusOK, map[string]any{
+		"profiles": list, "voices": live.Voices(),
+		"openaiVoices": live.OpenAIVoices(), "openaiToolModels": live.OpenAIToolModels(),
+	})
 	return nil
 }
 
@@ -212,8 +215,8 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		return nil
 	}
 	var in struct {
-		SessionID, ProfileID, ReplaceOwner, Model, Voice, ThinkingLevel, Language string
-		History, KeepNotes, WebRTC                                                bool
+		SessionID, ProfileID, ReplaceOwner, Model, ToolModel, Voice, ThinkingLevel, Language string
+		History, KeepNotes, WebRTC                                                           bool
 	}
 	if decode(c, &in) != nil || in.SessionID == "" || in.ProfileID == "" || !live.Supported(in.Model) || !live.ValidModelVoice(in.Model, in.Voice) || !live.ValidThinkingLevel(in.Model, in.ThinkingLevel) {
 		return badRequest(c, "invalid_input")
@@ -231,6 +234,10 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	if err != nil || !live.Matches(p, in.Model) {
 		return s.liveCredentialError(c, err)
 	}
+	client := live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel, in.Language)
+	if in.ToolModel != "" && client.SetToolModel(in.ToolModel) != nil {
+		return badRequest(c, "invalid_input")
+	}
 	call := &assistantCall{
 		server: s, sessionID: in.SessionID, assistantName: snapshot.Assistant.Name, cancel: cancel, controls: make(chan string, 4),
 		state: liveState{ID: store.NewID("live"), Phase: "connecting"}, end: make(chan struct{}), keepNotes: in.KeepNotes,
@@ -239,7 +246,9 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	if runtime.GOOS == "windows" {
 		device = make(chan *websocket.Conn)
 		call.audio = device
-	} else if live.IsOpenAI(in.Model) {
+	}
+	// The Windows device socket transports PCM independently of provider video.
+	if live.IsOpenAI(in.Model) {
 		call.tryRTC = in.WebRTC && live.SupportsVideo(in.Model)
 	} else {
 		call.frames = make(chan []byte)
@@ -268,7 +277,7 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		return nil
 	}
 	err = withLiveDevice(ctx, device, func(ctx context.Context) error {
-		return call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel, in.Language), snapshot, in.History, in.ReplaceOwner)
+		return call.run(ctx, s.voice.(*voice.Service), client, snapshot, in.History, in.ReplaceOwner)
 	})
 	if call.state.Phase != "summarizing" && !call.started.IsZero() {
 		call.state.Seconds = int(time.Since(call.started).Seconds())

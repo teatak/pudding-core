@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"testing"
 	"time"
@@ -17,6 +18,22 @@ func TestDaemonCatalogFollowsAssembledCapabilities(t *testing.T) {
 	for _, name := range []string{"PUDDING_ELECTRON_COMPUTER_BRIDGE_URL", "PUDDING_ELECTRON_COMPUTER_BRIDGE_TOKEN", "PUDDING_ELECTRON_BROWSER_BRIDGE_URL", "PUDDING_ELECTRON_BROWSER_BRIDGE_TOKEN"} {
 		t.Setenv(name, "")
 	}
+	t.Run("standalone", func(t *testing.T) {
+		checkDaemonCatalog(t, runtime.GOOS == "darwin")
+	})
+	if runtime.GOOS == "windows" {
+		t.Run("desktop camera", func(t *testing.T) {
+			bridge := httptest.NewServer(http.NotFoundHandler())
+			defer bridge.Close()
+			t.Setenv("PUDDING_ELECTRON_BROWSER_BRIDGE_URL", bridge.URL)
+			t.Setenv("PUDDING_ELECTRON_BROWSER_BRIDGE_TOKEN", "local")
+			checkDaemonCatalog(t, true)
+		})
+	}
+}
+
+func checkDaemonCatalog(t *testing.T, wantCamera bool) {
+	t.Helper()
 	d, err := Start(Options{Home: t.TempDir(), Addr: "127.0.0.1:0", Mock: true})
 	if err != nil {
 		t.Fatal(err)
@@ -59,12 +76,12 @@ func TestDaemonCatalogFollowsAssembledCapabilities(t *testing.T) {
 			screen = screen || item.Name == tool.DesktopScreenshot
 		}
 	}
-	if camera != (runtime.GOOS == "darwin") || !screen {
+	if camera != wantCamera || !screen {
 		t.Fatalf("capture tools do not match platform implementations: camera=%v screen=%v", camera, screen)
 	}
 	var status runtimeassets.Status
 	get("/settings/audio/runtime", &status)
-	if (status.State == "unsupported") != (runtime.GOOS == "windows") {
+	if !status.OK || status.Disabled || status.State != "idle" || status.Profile != runtimeassets.VoiceProfile || len(status.Missing) != 3 {
 		t.Fatalf("unexpected voice status on %s: %+v", runtime.GOOS, status)
 	}
 }

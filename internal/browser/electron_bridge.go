@@ -682,6 +682,16 @@ func (s *ElectronBridgeService) resolveTabID(ctx context.Context, sessionID, tab
 	}
 }
 
+// CameraPhoto uses the same authenticated local transport without creating a browser tab.
+func (s *ElectronBridgeService) CameraPhoto(ctx context.Context) ([]byte, string, error) {
+	var photo struct {
+		JPEG  []byte `json:"jpeg"`
+		Error string `json:"error"`
+	}
+	err := s.post(ctx, "/desktop/camera", nil, &photo)
+	return photo.JPEG, photo.Error, err
+}
+
 func (s *ElectronBridgeService) post(ctx context.Context, path string, in any, out any) error {
 	var body io.Reader
 	if in != nil {

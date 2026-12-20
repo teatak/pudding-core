@@ -80,7 +80,9 @@ func TestLiveDesktopAudioOnlyJoinsCurrentCallOnce(t *testing.T) {
 	err := withLiveDevice(ctx, device, func(ctx context.Context) error {
 		d := &driver.Desktop{}
 		received := make(chan frame.PCM16, 1)
-		if err := d.StartCapture(ctx, func(f frame.PCM16) { received <- f }); err != nil {
+		var routes []string
+		observed := driver.WithInputObserver(ctx, func(name string) { routes = append(routes, name) })
+		if err := d.StartCapture(observed, func(f frame.PCM16) { received <- f }); err != nil {
 			return err
 		}
 		defer d.Close()
@@ -98,6 +100,21 @@ func TestLiveDesktopAudioOnlyJoinsCurrentCallOnce(t *testing.T) {
 			kind, speaker, err := client.Read(ctx)
 			if err != nil || kind != websocket.MessageBinary || !bytes.Equal(data, speaker) {
 				t.Fatalf("speaker block: %v", err)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := client.Write(ctx, websocket.MessageText, []byte("input_changed")); err != nil {
+			return err
+		}
+		replacement := bytes.Repeat([]byte{3, 4}, 480)
+		if err := client.Write(ctx, websocket.MessageBinary, replacement); err != nil {
+			return err
+		}
+		select {
+		case pcm := <-received:
+			if len(routes) != 2 || routes[0] == routes[1] || !bytes.Equal(pcm.Data, replacement) {
+				t.Fatalf("input change must precede replacement audio on the same call: %v", routes)
 			}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -236,6 +253,20 @@ func TestAssistantLiveCredentialStorage(t *testing.T) {
 	check("GET", "/assistant/live", http.StatusOK, `"id":"google"`)
 	check("GET", "/assistant/live", http.StatusOK, `"provider":"openai"`)
 	check("GET", "/assistant/live", http.StatusOK, `"tanyang"`)
+	check("GET", "/assistant/live", http.StatusOK, `"openaiToolModels"`)
+	for _, fields := range []string{
+		`"profileID":"oa","model":"gpt-live-1.2","toolModel":"gpt-live-1.2"`,
+		`"profileID":"oa","model":"gpt-live-1.2","toolModel":"gpt-6.3-astra","thinkingLevel":"none"`,
+		`"profileID":"google","model":"gemini-4-live","toolModel":"gpt-6-sol"`,
+	} {
+		req := httptest.NewRequest("POST", "/assistant/live", strings.NewReader(`{"sessionID":"`+sid+`",`+fields+`}`))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_input") {
+			t.Fatalf("invalid tool model accepted for %s: %d %s", fields, rec.Code, rec.Body.String())
+		}
+	}
 	for _, path := range []string{"/assistant/live/preview", "/assistant/live"} {
 		for _, body := range []string{
 			`{"profileID":"google","model":"gpt-live-1.2","sessionID":"` + sid + `"}`,

@@ -151,6 +151,7 @@ func (e Event) InteractionDone() bool {
 
 type Client struct {
 	key, model, voice, thinkingLevel, locale string
+	toolModel                                string
 	tools                                    []map[string]any
 }
 
