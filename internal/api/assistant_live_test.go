@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+	"github.com/teatak/pudding-core/internal/audio/driver"
+	"github.com/teatak/pudding-core/internal/audio/frame"
 	"github.com/teatak/pudding-core/internal/audio/live"
 	"github.com/teatak/pudding-core/internal/audio/voice"
 	"github.com/teatak/pudding-core/internal/config"
@@ -33,7 +36,7 @@ import (
 func TestAssistantLiveRemoteCannotControlMicrophone(t *testing.T) {
 	st := storetest.New(t)
 	srv := New(nil, st, st, event.NewHub()).WithVoice(voice.NewService(voice.ServiceConfig{})).Handler(testToken, nil)
-	for _, target := range []string{"GET /assistant/live", "GET /assistant/live/models?profileID=oa", "POST /assistant/live", "POST /assistant/live/control", "POST /assistant/live/preview", "GET /assistant/live/rtc", "POST /assistant/live/frame"} {
+	for _, target := range []string{"GET /assistant/live", "GET /assistant/live/models?profileID=oa", "POST /assistant/live", "POST /assistant/live/control", "POST /assistant/live/preview", "GET /assistant/live/rtc", "GET /assistant/live/audio", "POST /assistant/live/frame"} {
 		method, path, _ := strings.Cut(target, " ")
 		r := httptest.NewRequest(method, path, nil)
 		r.Header.Set("Authorization", "Bearer "+testToken)
@@ -46,9 +49,73 @@ func TestAssistantLiveRemoteCannotControlMicrophone(t *testing.T) {
 	}
 }
 
+func TestLiveDesktopAudioOnlyJoinsCurrentCallOnce(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("local desktop only")
+	}
+	st := storetest.New(t)
+	srv := New(nil, st, st, event.NewHub()).WithVoice(voice.NewService(voice.ServiceConfig{}))
+	device := make(chan *websocket.Conn)
+	srv.liveCall = &assistantCall{state: liveState{ID: "call"}, audio: device, end: make(chan struct{})}
+	server := httptest.NewServer(srv.Handler(testToken, nil))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dial := func(id, origin string, allowed bool) *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/assistant/live/audio?token="+testToken+"&id="+id, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {origin}}})
+		if allowed != (err == nil) {
+			t.Fatalf("dial %s %s: %v", id, origin, err)
+		}
+		if conn != nil {
+			t.Cleanup(func() { conn.CloseNow() })
+		}
+		return conn
+	}
+	dial("stale", server.URL, false)
+	dial("call", "https://outside.invalid", false)
+	client := dial("call", server.URL, true)
+	dial("call", server.URL, false)
+	data := bytes.Repeat([]byte{1, 2}, 480)
+	err := withLiveDevice(ctx, device, func(ctx context.Context) error {
+		d := &driver.Desktop{}
+		received := make(chan frame.PCM16, 1)
+		if err := d.StartCapture(ctx, func(f frame.PCM16) { received <- f }); err != nil {
+			return err
+		}
+		defer d.Close()
+		if err := client.Write(ctx, websocket.MessageBinary, data); err != nil {
+			return err
+		}
+		select {
+		case pcm := <-received:
+			if pcm.Format.SampleRate != 24000 || pcm.Format.Channels != 1 || !bytes.Equal(data, pcm.Data) {
+				t.Fatal("incorrect microphone block")
+			}
+			if err := d.WritePlayback(ctx, pcm); err != nil {
+				return err
+			}
+			kind, speaker, err := client.Read(ctx)
+			if err != nil || kind != websocket.MessageBinary || !bytes.Equal(data, speaker) {
+				t.Fatalf("speaker block: %v", err)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := client.Write(ctx, websocket.MessageBinary, []byte{1}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if err != driver.ErrCaptureNoSignal {
+		t.Fatalf("broken input must end the call, got %v", err)
+	}
+}
+
 func TestAssistantLiveVideoFrames(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("desktop calls require macOS")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("desktop calls require macOS or Windows")
 	}
 	st := storetest.New(t)
 	srv := New(nil, st, st, event.NewHub()).WithVoice(voice.NewService(voice.ServiceConfig{}))
@@ -159,7 +226,7 @@ func TestAssistantLiveCredentialStorage(t *testing.T) {
 			t.Fatalf("unexpected or unsafe response to %s %s: %d", method, path, rec.Code)
 		}
 	}
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		check("GET", "/assistant/live", http.StatusForbidden, "live_unavailable")
 		return
 	}

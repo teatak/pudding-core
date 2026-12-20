@@ -13,11 +13,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/audio/asr"
 	"github.com/teatak/pudding-core/internal/audio/driver"
 	"github.com/teatak/pudding-core/internal/audio/dsp/aec"
 	"github.com/teatak/pudding-core/internal/audio/dsp/ns"
+	"github.com/teatak/pudding-core/internal/audio/dsp/resample"
 	"github.com/teatak/pudding-core/internal/audio/frame"
 	"github.com/teatak/pudding-core/internal/audio/prompt"
 	"github.com/teatak/pudding-core/internal/engine"
@@ -166,6 +168,16 @@ func audioBindingEventSessionIDs(before, after Bindings) []string {
 }
 
 func (s *Service) BindInput(sessionID string, enabled bool, modes ...InputMode) (Bindings, error) {
+	return s.bindInput(sessionID, enabled, nil, modes...)
+}
+
+// BindDesktopInput starts a local renderer-owned device. Subsequent mode
+// changes use BindInput and keep the same stream, without replaying the chime.
+func (s *Service) BindDesktopInput(sessionID string, mode InputMode, conn *websocket.Conn) (Bindings, error) {
+	return s.bindInput(sessionID, true, conn, mode)
+}
+
+func (s *Service) bindInput(sessionID string, enabled bool, conn *websocket.Conn, modes ...InputMode) (Bindings, error) {
 	s.inputOpMu.Lock()
 	defer s.inputOpMu.Unlock()
 
@@ -192,9 +204,15 @@ func (s *Service) BindInput(sessionID string, enabled bool, modes ...InputMode) 
 	before := s.manager.Snapshot()
 	slog.Info("voice: input bind requested", "sessionID", sessionID, "enabled", enabled, "mode", mode, "previousOwner", before.InputOwner)
 	if enabled {
-		if before.InputOwner != sessionID || !s.inputCaptureActive(sessionID) {
+		if conn != nil || before.InputOwner != sessionID || !s.inputCaptureActive(sessionID) {
+			if _, desktop := s.driver.(*driver.Desktop); desktop && conn == nil {
+				return Bindings{}, ErrInputRouteUnavailable
+			}
 			s.stopInput()
-			if err := s.startInput(sessionID); err != nil {
+			if err := s.startInput(sessionID, conn); err != nil {
+				if before.InputOwner != "" {
+					s.publishAudioBindings(before, s.manager.ReleaseSession(before.InputOwner))
+				}
 				slog.Warn("voice: input start failed", "sessionID", sessionID, "err", err)
 				return Bindings{}, err
 			}
@@ -469,7 +487,7 @@ func pcm16WAVHeader(format frame.Format, size int) []byte {
 	return buf.Bytes()
 }
 
-func (s *Service) startInput(sessionID string) error {
+func (s *Service) startInput(sessionID string, conn *websocket.Conn) error {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return ErrSessionRequired
@@ -519,7 +537,27 @@ func (s *Service) startInput(sessionID string) error {
 		return err
 	}
 	s.resetCaptureDSP()
-	s.primeInputRoute(ctx, sessionID)
+	var downsample *resample.Linear
+	if conn != nil {
+		downsample = resample.NewLinear(s.driver.InputFormat().SampleRate, 16000)
+		ctx = driver.WithDesktopStream(ctx, conn, func(err error) {
+			// StopCapture waits for the reader that called us. Release only the
+			// original lease, even if another session has since taken the device.
+			go func() {
+				s.inputOpMu.Lock()
+				defer s.inputOpMu.Unlock()
+				if !s.inputStreamActive(sessionID, streamID) {
+					return
+				}
+				slog.Warn("voice: desktop microphone disconnected", "sessionID", sessionID, "err", err)
+				before := s.manager.Snapshot()
+				s.stopInput()
+				s.publishAudioBindings(before, s.manager.ReleaseSession(sessionID))
+			}()
+		})
+	} else {
+		s.primeInputRoute(ctx, sessionID)
+	}
 	if err := s.driver.StartCapture(ctx, func(pcm frame.PCM16) {
 		if !s.inputStreamActive(sessionID, streamID) {
 			return
@@ -533,6 +571,10 @@ func (s *Service) startInput(sessionID string) error {
 		s.setInputLevel(level)
 		if !s.inputStreamActive(sessionID, streamID) {
 			return
+		}
+		if downsample != nil {
+			processed.Data = downsample.Process(processed.Data)
+			processed.Format.SampleRate = 16000
 		}
 		if err := client.Feed(ctx, processed); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("voice: asr feed failed", "sessionID", sessionID, "err", err)

@@ -414,6 +414,10 @@ func (i *Installer) setProgress(ev progressEvent) {
 	}
 }
 
+func VADPath(home string, cfg config.AudioConfig) string {
+	return resolveAudioPath(home, cfg.WithDefaults().ASR.VAD.ModelPath, "vad")
+}
+
 func RequiredFiles(home string, cfg config.AudioConfig) ([]RequiredFile, []RequiredFile, bool) {
 	return requiredFiles(home, cfg, VoiceProfile)
 }
@@ -422,7 +426,7 @@ func requiredFiles(home string, cfg config.AudioConfig, profile string) ([]Requi
 	if profile != LiveProfile && !cfg.ASREnabled() {
 		return []RequiredFile{}, []RequiredFile{}, true
 	}
-	vad := RequiredFile{Label: "vad_model", Path: resolveAudioPath(home, cfg.ASR.VAD.ModelPath, "vad"), Kind: "file"}
+	vad := RequiredFile{Label: "vad_model", Path: VADPath(home, cfg), Kind: "file"}
 	files := []RequiredFile{vad}
 	if profile == VoiceProfile {
 		files = []RequiredFile{

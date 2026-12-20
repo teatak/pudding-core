@@ -1,5 +1,3 @@
-//go:build !windows
-
 // Package sherpa implements ASR with sherpa-onnx SenseVoice + Silero VAD.
 package sherpa
 
@@ -15,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	sherpaonnx "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 	"github.com/teatak/pudding-core/internal/audio/asr"
 	"github.com/teatak/pudding-core/internal/audio/frame"
 )
@@ -51,8 +48,8 @@ type Config struct {
 type Client struct {
 	cfg Config
 
-	vad   *sherpaonnx.VoiceActivityDetector
-	recog *sherpaonnx.OfflineRecognizer
+	vad   *detector
+	recog *recognizer
 
 	vadMu    sync.Mutex
 	decodeMu sync.Mutex
@@ -98,23 +95,9 @@ func New(cfg Config) (*Client, error) {
 
 func (c *Client) Name() string { return "sherpa-sensevoice" }
 
-func newDetector(cfg Config) *sherpaonnx.VoiceActivityDetector {
-	return sherpaonnx.NewVoiceActivityDetector(&sherpaonnx.VadModelConfig{
-		SileroVad: sherpaonnx.SileroVadModelConfig{
-			Model:              cfg.VADModelPath,
-			Threshold:          float32(cfg.VADThreshold),
-			MinSilenceDuration: float32(cfg.MinSilenceDuration.Seconds()),
-			MinSpeechDuration:  float32(cfg.MinSpeechDuration.Seconds()),
-			WindowSize:         cfg.VADWindowSize,
-		},
-		SampleRate: expectedSampleRate,
-		NumThreads: 1,
-	}, float32(defaultVADBufferSecs))
-}
-
 // LiveVAD owns only Silero. It never opens the recognizer or retains ASR segments.
 type LiveVAD struct {
-	detector *sherpaonnx.VoiceActivityDetector
+	detector *detector
 }
 
 func NewLiveVAD(cfg Config) (*LiveVAD, error) {
@@ -136,7 +119,7 @@ func (v *LiveVAD) Speech(data []byte) bool {
 	return v.detector.IsSpeech()
 }
 func (v *LiveVAD) Reset() { v.detector.Reset() }
-func (v *LiveVAD) Close() { sherpaonnx.DeleteVoiceActivityDetector(v.detector) }
+func (v *LiveVAD) Close() { deleteDetector(v.detector) }
 
 func (c *Client) Start(context.Context) error {
 	if c.stopped.Load() {
@@ -150,26 +133,9 @@ func (c *Client) Start(context.Context) error {
 		c.started.Store(false)
 		return fmt.Errorf("sherpa asr: failed to load silero VAD at %s", c.cfg.VADModelPath)
 	}
-	recog := sherpaonnx.NewOfflineRecognizer(&sherpaonnx.OfflineRecognizerConfig{
-		FeatConfig: sherpaonnx.FeatureConfig{
-			SampleRate: expectedSampleRate,
-			FeatureDim: defaultFeatureDim,
-		},
-		ModelConfig: sherpaonnx.OfflineModelConfig{
-			SenseVoice: sherpaonnx.OfflineSenseVoiceModelConfig{
-				Model:                       c.cfg.ModelPath,
-				Language:                    c.cfg.Language,
-				UseInverseTextNormalization: boolToInt(c.cfg.UseInverseTextNormalization),
-			},
-			Tokens:     c.cfg.TokensPath,
-			NumThreads: c.cfg.NumThreads,
-			Provider:   c.cfg.Provider,
-			Debug:      0,
-		},
-		DecodingMethod: "greedy_search",
-	})
+	recog := newRecognizer(c.cfg)
 	if recog == nil {
-		sherpaonnx.DeleteVoiceActivityDetector(vad)
+		deleteDetector(vad)
 		c.started.Store(false)
 		return fmt.Errorf("sherpa asr: failed to load SenseVoice at %s", c.cfg.ModelPath)
 	}
@@ -261,7 +227,7 @@ func (c *Client) ResetStream(ctx context.Context, streamID string) error {
 	}
 }
 
-func (c *Client) samplesWithPreroll(seg *sherpaonnx.SpeechSegment) []float32 {
+func (c *Client) samplesWithPreroll(seg *speechSegment) []float32 {
 	if c.prerollSamples <= 0 || seg == nil || len(seg.Samples) == 0 {
 		return seg.Samples
 	}
@@ -293,12 +259,12 @@ func (c *Client) Stop(context.Context) error {
 
 	c.vadMu.Lock()
 	if c.vad != nil {
-		sherpaonnx.DeleteVoiceActivityDetector(c.vad)
+		deleteDetector(c.vad)
 		c.vad = nil
 	}
 	c.decodeMu.Lock()
 	if c.recog != nil {
-		sherpaonnx.DeleteOfflineRecognizer(c.recog)
+		deleteRecognizer(c.recog)
 		c.recog = nil
 	}
 	c.decodeMu.Unlock()
@@ -383,19 +349,6 @@ func floatSampleToInt16(sample float32) int16 {
 		return int16(sample * 32768)
 	}
 	return int16(sample * 32767)
-}
-
-func (c *Client) decodeSamples(samples []float32) *sherpaonnx.OfflineRecognizerResult {
-	c.decodeMu.Lock()
-	defer c.decodeMu.Unlock()
-	if c.recog == nil {
-		return nil
-	}
-	stream := sherpaonnx.NewOfflineStream(c.recog)
-	defer sherpaonnx.DeleteOfflineStream(stream)
-	stream.AcceptWaveform(expectedSampleRate, samples)
-	c.recog.Decode(stream)
-	return stream.GetResult()
 }
 
 func validateConfig(cfg *Config) error {

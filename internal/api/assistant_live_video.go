@@ -59,6 +59,14 @@ type liveUpgrade struct{ *cart.ResponseWriter }
 func (w liveUpgrade) WriteHeaderNow() { w.WriteHeaderFinal() }
 
 func (s *Server) liveRTC(c *cart.Context) error {
+	return s.joinLiveSocket(c, false)
+}
+
+func (s *Server) liveAudio(c *cart.Context) error {
+	return s.joinLiveSocket(c, true)
+}
+
+func (s *Server) joinLiveSocket(c *cart.Context, audio bool) error {
 	if !s.liveAllowed(c) {
 		return nil
 	}
@@ -71,8 +79,11 @@ func (s *Server) liveRTC(c *cart.Context) error {
 	call := s.liveCall
 	var pending chan *websocket.Conn
 	if call != nil && c.Request.URL.Query().Get("id") == call.state.ID {
-		pending = call.rtc
-		call.rtc = nil
+		if audio {
+			pending, call.audio = call.audio, nil
+		} else {
+			pending, call.rtc = call.rtc, nil
+		}
 	}
 	s.liveMu.Unlock()
 	if pending == nil {

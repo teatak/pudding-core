@@ -13,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/teatak/cart/v3"
+	"github.com/teatak/pudding-core/internal/audio/driver"
 	"github.com/teatak/pudding-core/internal/audio/live"
 	"github.com/teatak/pudding-core/internal/audio/voice"
 	"github.com/teatak/pudding-core/internal/config"
@@ -21,11 +22,11 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
-// Only the local Mac desktop owns the physical devices. The renderer holds
+// Only the local desktop owns the physical devices. The renderer holds
 // the streaming request open for the lifetime of the call, even off-page.
 func (s *Server) liveAllowed(c *cart.Context) bool {
 	_, ok := s.voice.(*voice.Service)
-	if runtime.GOOS == "darwin" && ok && engine.IsDesktopRequest(c.Request.Context()) {
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && ok && engine.IsDesktopRequest(c.Request.Context()) {
 		return true
 	}
 	c.JSON(http.StatusForbidden, map[string]string{"error": "live_unavailable"})
@@ -129,6 +130,7 @@ type liveState struct {
 type assistantCall struct {
 	frames          chan []byte
 	tryRTC          bool
+	audio           chan *websocket.Conn // guarded by server.liveMu
 	rtc             chan *websocket.Conn // guarded by server.liveMu
 	diagnosticAudio *voice.LiveStream
 	server          *Server
@@ -233,7 +235,11 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		server: s, sessionID: in.SessionID, assistantName: snapshot.Assistant.Name, cancel: cancel, controls: make(chan string, 4),
 		state: liveState{ID: store.NewID("live"), Phase: "connecting"}, end: make(chan struct{}), keepNotes: in.KeepNotes,
 	}
-	if live.IsOpenAI(in.Model) {
+	var device chan *websocket.Conn
+	if runtime.GOOS == "windows" {
+		device = make(chan *websocket.Conn)
+		call.audio = device
+	} else if live.IsOpenAI(in.Model) {
 		call.tryRTC = in.WebRTC && live.SupportsVideo(in.Model)
 	} else {
 		call.frames = make(chan []byte)
@@ -261,7 +267,9 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 	if call.emit() != nil {
 		return nil
 	}
-	err = call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel, in.Language), snapshot, in.History, in.ReplaceOwner)
+	err = withLiveDevice(ctx, device, func(ctx context.Context) error {
+		return call.run(ctx, s.voice.(*voice.Service), live.New(p.APIKey, in.Model, in.Voice, in.ThinkingLevel, in.Language), snapshot, in.History, in.ReplaceOwner)
+	})
 	if call.state.Phase != "summarizing" && !call.started.IsZero() {
 		call.state.Seconds = int(time.Since(call.started).Seconds())
 	}
@@ -289,6 +297,27 @@ func (s *Server) startAssistantLive(c *cart.Context) error {
 		}
 	}
 	return call.emit()
+}
+
+func withLiveDevice(ctx context.Context, device <-chan *websocket.Conn, run func(context.Context) error) error {
+	if device == nil {
+		return run(ctx)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(5 * time.Second):
+		return voice.ErrInputUnavailable
+	case conn := <-device:
+		defer conn.CloseNow()
+		ctx, fail := context.WithCancelCause(ctx)
+		defer fail(nil)
+		err := run(driver.WithDesktopStream(ctx, conn, fail))
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return err
+	}
 }
 
 var errLiveRecord = errors.New("live_record")
