@@ -61,15 +61,76 @@ func TestClassifyToolCallPluginSaveRisk(t *testing.T) {
 	}
 }
 
-func TestClassifyToolCallGitReadRisk(t *testing.T) {
-	for _, name := range []string{GitStatus, GitDiff, GitLog} {
-		risk, ok := ClassifyToolCall(name, json.RawMessage(`{"scope":"project","cwd":"."}`))
-		if !ok || risk.Class != RiskClassRead || !risk.LowRisk || risk.Scope != "project" || len(risk.Paths) != 1 || risk.Paths[0] != "." {
-			t.Fatalf("unexpected git read risk for %s: %+v ok=%v", name, risk, ok)
+func TestCommandInspectionIsSeparateFromApproval(t *testing.T) {
+	for _, command := range []string{"git status --short", "git diff --cached -- file.txt", "git log --oneline -5", "cat notes.txt"} {
+		raw, _ := json.Marshal(map[string]any{"scope": "project", "command": command})
+		risk, ok := ClassifyToolCall(CommandRun, raw)
+		if !ok || risk.Class != RiskClassCommand || !IsCommandInspection(Call{Name: CommandRun, Args: raw}) {
+			t.Errorf("%s must remain a command for approval and an inspection for handoff: %+v", command, risk)
 		}
 	}
-	if risk, ok := ClassifyToolCall(GitStatus, json.RawMessage(`{"scope":"workspace"}`)); ok {
-		t.Fatalf("legacy git scope must be rejected: %+v", risk)
+	for _, tc := range []struct {
+		command string
+		read    bool
+	}{
+		{"git -C src --no-pager diff --stat && git log -1", true},
+		{"git status --short 2>/dev/null | head -20", true},
+		{"git diff | grep -n marker", true},
+		{"/usr/bin/git diff --name-only | sort -u", true},
+		{"git diff | sort -o report", false},
+		{"./git status", false},
+		{"rg -n marker . | sed -n '1,10p'", true},
+		{"ls -la; cat notes.txt", true},
+		{"git branch --show-current", true},
+		{"git branch new", false},
+		{"git pull", false},
+		{"git fetch", false},
+		{"git diff --output=review.patch", false},
+		{"git log --output history.txt", false},
+		{"git diff && git add .", false},
+		{"cat notes.txt | tee copy", false},
+		{"cat notes.txt > copy", false},
+		{"git status; touch file", false},
+		{"git $(cat action)", false},
+		{"git -c alias.review=status review", false},
+		{"sed -i 's/a/b/' notes.txt", false},
+		{"find . -delete", false},
+		{"go test ./...", false},
+	} {
+		if actual := shellInspection(tc.command); actual != tc.read {
+			t.Errorf("%s inspection=%v", tc.command, actual)
+		}
+	}
+	for _, tc := range []struct {
+		command string
+		read    bool
+	}{
+		{"git.exe diff --cached", true},
+		{`.\git.exe diff`, false},
+		{"Get-Content 'a file.txt'", true},
+		{"git diff; git add .", false},
+		{"git log > tmp.txt", false},
+		{"Get-Content file | Set-Content copy", false},
+		{"Set-Content file updated", false},
+	} {
+		if actual := powerShellInspection(tc.command); actual != tc.read {
+			t.Errorf("PowerShell %s inspection=%v", tc.command, actual)
+		}
+	}
+	for _, tc := range []struct {
+		name, raw string
+		read      bool
+	}{
+		{CommandRun, `{"scope":"project","command":"git status","background":true}`, false},
+		{CommandRun, `{"scope":"project","command":"cat notes","mutation_paths":["notes"]}`, false},
+		{CommandSession, `{"action":"list"}`, true},
+		{CommandSession, `{"action":"poll","process_id":"proc_1"}`, true},
+		{CommandSession, `{"action":"write","process_id":"proc_1","data":"yes"}`, false},
+		{CommandSession, `{"action":"stop","process_id":"proc_1"}`, false},
+	} {
+		if got := IsCommandInspection(Call{Name: tc.name, Args: json.RawMessage(tc.raw)}); got != tc.read {
+			t.Errorf("%s inspection=%v", tc.raw, got)
+		}
 	}
 }
 

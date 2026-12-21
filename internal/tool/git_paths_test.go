@@ -82,27 +82,25 @@ func TestGitRepositoryAuthorizationDoesNotDependOnNestedRootOrder(t *testing.T) 
 		{"only_nested", []string{nested}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			statusCall := projectContractCall(GitStatus, tc.roots, map[string]any{"scope": "project", "cwd": nested})
-			status := runner.Call(context.Background(), statusCall)
 			stageCall := projectContractCall(GitStage, tc.roots, map[string]any{"scope": "project", "cwd": nested, "paths": []string{"note.txt"}})
 			details, approvalErr := runner.ApprovalDetails(context.Background(), stageCall)
 			stage := runner.Call(context.Background(), stageCall)
 			if !tc.allowed {
-				if status.Ok || stage.Ok || approvalErr == nil {
-					t.Fatalf("subdirectory grant authorized its parent repository: status=%+v stage=%+v approval=%v", status, stage, approvalErr)
+				if stage.Ok || approvalErr == nil {
+					t.Fatalf("subdirectory grant authorized its parent repository: stage=%+v approval=%v", stage, approvalErr)
 				}
-				for _, result := range []Result{status, stage, ApprovalDetailsFailure(stageCall, approvalErr)} {
+				for _, result := range []Result{stage, ApprovalDetailsFailure(stageCall, approvalErr)} {
 					if decodeToolResult(t, result)["reason"] != "repository_outside_project" {
 						t.Fatalf("unexpected parent repository rejection: %+v", result)
 					}
 				}
 				return
 			}
-			if !status.Ok || !stage.Ok || approvalErr != nil {
-				t.Fatalf("authorized repository rejected: status=%+v stage=%+v approval=%v", status, stage, approvalErr)
+			if !stage.Ok || approvalErr != nil {
+				t.Fatalf("authorized repository rejected: stage=%+v approval=%v", stage, approvalErr)
 			}
-			if details["repoRoot"] != canonicalRoot || decodeToolResult(t, status)["repoRoot"] != canonicalRoot {
-				t.Fatalf("approval and execution chose different repositories: details=%v status=%s", details, status.Content)
+			if details["repoRoot"] != canonicalRoot || decodeToolResult(t, stage)["repoRoot"] != canonicalRoot {
+				t.Fatalf("approval and execution chose different repositories: details=%v stage=%s", details, stage.Content)
 			}
 		})
 	}

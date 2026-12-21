@@ -11,105 +11,6 @@ import (
 	"testing"
 )
 
-type gitStatusPayload struct {
-	OK              bool            `json:"ok"`
-	Head            string          `json:"head"`
-	Branch          string          `json:"branch"`
-	Clean           bool            `json:"clean"`
-	Files           []gitStatusFile `json:"files"`
-	FileCount       int             `json:"fileCount"`
-	StagedCount     int             `json:"stagedCount"`
-	UnstagedCount   int             `json:"unstagedCount"`
-	UntrackedCount  int             `json:"untrackedCount"`
-	ConflictedCount int             `json:"conflictedCount"`
-}
-
-type gitDiffPayload struct {
-	OK           bool          `json:"ok"`
-	Staged       bool          `json:"staged"`
-	Diff         string        `json:"diff"`
-	Truncated    bool          `json:"truncated"`
-	Files        []gitDiffFile `json:"files"`
-	FileCount    int           `json:"fileCount"`
-	Additions    int           `json:"additions"`
-	Deletions    int           `json:"deletions"`
-	Paths        []string      `json:"paths"`
-	ContextLines int           `json:"contextLines"`
-	SummaryOnly  bool          `json:"summaryOnly"`
-}
-
-func TestGitDiffScopesLiteralPathsAndContext(t *testing.T) {
-	root := newGitTestRepository(t, true)
-	names := []string{"nested/selected.txt", "a[1].txt", "a1.txt", ":(glob)*.txt", " leading trailing ", "--option.txt"}
-	if runtime.GOOS == "windows" {
-		names = []string{"nested/selected.txt", "a[1].txt", "a1.txt", "--option.txt"}
-	}
-	base := "before-one\nbefore-two\nold\nafter-one\nafter-two\n"
-	for _, name := range names {
-		writePatchTestFile(t, filepath.Join(root, name), base)
-	}
-	runGitTest(t, root, "add", ".")
-	runGitTest(t, root, "commit", "-m", "fixtures")
-	for _, name := range names {
-		writePatchTestFile(t, filepath.Join(root, name), strings.Replace(base, "old", "new", 1))
-	}
-	for _, name := range names {
-		result := gitTestCall(root, GitDiff, map[string]any{"scope": "project", "cwd": filepath.Join(root, "nested"), "paths": []string{name, name}, "context_lines": 0})
-		got := decodeGitPayload[gitDiffPayload](t, result)
-		if !got.OK || got.FileCount != 1 || got.Files[0].Path != name || len(got.Paths) != 1 || got.ContextLines != 0 || got.Additions != 1 || got.Deletions != 1 || strings.Contains(got.Diff, "\n before-two\n") || !strings.Contains(got.Diff, "+new") {
-			t.Fatalf("%q: %s", name, result.Content)
-		}
-	}
-	context := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "paths": []string{names[0]}, "context_lines": 2}))
-	if !strings.Contains(context.Diff, "\n before-two\n") || !strings.Contains(context.Diff, "\n after-two\n") {
-		t.Fatalf("missing context: %+v", context)
-	}
-	summary := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "summary_only": true}))
-	if !summary.SummaryOnly || summary.FileCount != len(names) || summary.Diff != "" || summary.Truncated {
-		t.Fatalf("summary: %+v", summary)
-	}
-	runGitTest(t, root, "--literal-pathspecs", "add", "--", names[0])
-	staged := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "paths": []string{names[0]}, "staged": true}))
-	if !staged.Staged || staged.FileCount != 1 || !strings.Contains(staged.Diff, "+new") {
-		t.Fatalf("staged: %+v", staged)
-	}
-	unstaged := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "paths": []string{names[0]}}))
-	if unstaged.FileCount != 0 || unstaged.Diff != "" {
-		t.Fatalf("staged change leaked into unstaged: %+v", unstaged)
-	}
-}
-
-func TestGitDiffFilteringAvoidsUnrelatedTruncation(t *testing.T) {
-	root := newGitTestRepository(t, true)
-	writePatchTestFile(t, filepath.Join(root, "large.txt"), "base\n")
-	runGitTest(t, root, "add", "large.txt")
-	runGitTest(t, root, "commit", "-m", "large baseline")
-	writePatchTestFile(t, filepath.Join(root, "large.txt"), strings.Repeat("large changed line\n", gitDiffOutputLimitBytes/8))
-	writePatchTestFile(t, filepath.Join(root, "tracked.txt"), "small change\n")
-	all := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project"}))
-	if !all.Truncated {
-		t.Fatal("fixture did not exercise truncation")
-	}
-	focused := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "paths": []string{"tracked.txt"}}))
-	if focused.Truncated || focused.FileCount != 1 || strings.Contains(focused.Diff, "large changed") || !strings.Contains(focused.Diff, "small change") {
-		t.Fatalf("focused diff: %+v", focused)
-	}
-	for _, args := range []map[string]any{
-		{"paths": []string{"../outside"}}, {"paths": []string{root}}, {"paths": []string{".git/config"}}, {"paths": []string{""}}, {"paths": []string{"."}}, {"paths": []string{"bad\x00name"}}, {"paths": make([]string, 513)}, {"context_lines": -1}, {"context_lines": 101}, {"path": "tracked.txt"}, {"summary_only": "true"},
-	} {
-		args["scope"] = "project"
-		if result := gitTestCall(root, GitDiff, args); result.Ok {
-			t.Fatalf("invalid args accepted: %+v", args)
-		}
-	}
-}
-
-type gitLogPayload struct {
-	OK      bool        `json:"ok"`
-	Commits []gitCommit `json:"commits"`
-	Count   int         `json:"count"`
-}
-
 type gitWritePayload struct {
 	OK              bool      `json:"ok"`
 	Status          string    `json:"status"`
@@ -119,119 +20,6 @@ type gitWritePayload struct {
 	UnstagedCount   int       `json:"unstagedCount"`
 	UntrackedCount  int       `json:"untrackedCount"`
 	ConflictedCount int       `json:"conflictedCount"`
-}
-
-func TestGitReadToolsRejectInvalidArgumentsBeforeDiscovery(t *testing.T) {
-	runner := NewBuiltinRunner()
-	defer runner.Close()
-	// No repository is provided: malformed input must be diagnosed first.
-	for _, tool := range []string{GitStatus, GitLog} {
-		for _, tc := range []struct{ input, kind, field string }{
-			{`null`, "expected_object", ""},
-			{`{}`, "missing_field", "scope"},
-			{`{"scope":null}`, "invalid_type", "scope"},
-			{`{"scope":"project","cwd":null}`, "invalid_type", "cwd"},
-			{`{"scope":"project","cwd":5}`, "invalid_type", "cwd"},
-			{`{"scope":"project","cwwd":"sub"}`, "unknown_field", "cwwd"},
-			{`{"scope":"project","max_count":1}`, "unknown_field", "max_count"},
-			{`{"scope":"project"} {}`, "invalid_json", ""},
-		} {
-			t.Run(tool+"/"+tc.input, func(t *testing.T) {
-				result := runner.Call(context.Background(), Call{Name: tool, Args: json.RawMessage(tc.input)})
-				fields := decodeToolResult(t, result)
-				field, _ := fields["field"].(string)
-				if result.Ok || fields["reason"] != "invalid_arguments" || fields["errorKind"] != tc.kind || field != tc.field || fields["receivedBytes"] != float64(len(tc.input)) {
-					t.Fatalf("invalid input not diagnosed: %s", result.Content)
-				}
-			})
-		}
-	}
-}
-
-func TestGitReadToolsReturnStructuredRepositoryData(t *testing.T) {
-	root := newGitTestRepository(t, true)
-	if err := os.WriteFile(filepath.Join(root, "tracked.txt"), []byte("one\ntwo\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "untracked.txt"), []byte("new\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	status := decodeGitPayload[gitStatusPayload](t, gitTestCall(root, GitStatus, map[string]any{"scope": "project"}))
-	if !status.OK || status.Clean || status.Head == "" || status.Branch == "" || status.FileCount != 2 || status.UnstagedCount != 1 || status.UntrackedCount != 1 {
-		t.Fatalf("unexpected git status: %+v", status)
-	}
-	if file := findGitStatusFile(status.Files, "tracked.txt"); file == nil || file.Kind != "modified" || file.WorktreeStatus != "M" {
-		t.Fatalf("tracked modification missing from status: %+v", status.Files)
-	}
-	if file := findGitStatusFile(status.Files, "untracked.txt"); file == nil || file.Kind != "untracked" {
-		t.Fatalf("untracked file missing from status: %+v", status.Files)
-	}
-
-	diff := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project"}))
-	if !diff.OK || diff.Staged || diff.Truncated || diff.FileCount != 1 || diff.Additions != 1 || diff.Deletions != 0 || !strings.Contains(diff.Diff, "+two") {
-		t.Fatalf("unexpected git diff: %+v", diff)
-	}
-	if len(diff.Files) != 1 || diff.Files[0].Path != "tracked.txt" || diff.Files[0].Additions != 1 {
-		t.Fatalf("unexpected git diff files: %+v", diff.Files)
-	}
-
-	log := decodeGitPayload[gitLogPayload](t, gitTestCall(root, GitLog, map[string]any{"scope": "project", "limit": 1}))
-	if !log.OK || log.Count != 1 || len(log.Commits) != 1 || log.Commits[0].Hash == "" || log.Commits[0].Subject != "initial commit" {
-		t.Fatalf("unexpected git log: %+v", log)
-	}
-
-	runGitTest(t, root, "add", "tracked.txt")
-	staged := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "staged": true}))
-	if !staged.OK || !staged.Staged || staged.FileCount != 1 || !strings.Contains(staged.Diff, "+two") {
-		t.Fatalf("unexpected staged diff: %+v", staged)
-	}
-}
-
-func TestGitStatusAndDiffParseRename(t *testing.T) {
-	root := newGitTestRepository(t, true)
-	runGitTest(t, root, "mv", "tracked.txt", "renamed.txt")
-
-	status := decodeGitPayload[gitStatusPayload](t, gitTestCall(root, GitStatus, map[string]any{"scope": "project"}))
-	if status.FileCount != 1 || status.Files[0].Path != "renamed.txt" || status.Files[0].OriginalPath != "tracked.txt" || status.Files[0].Kind != "renamed" {
-		t.Fatalf("unexpected rename status: %+v", status.Files)
-	}
-	diff := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project", "staged": true}))
-	if diff.FileCount != 1 || diff.Files[0].Path != "renamed.txt" || diff.Files[0].OriginalPath != "tracked.txt" {
-		t.Fatalf("unexpected rename diff: %+v", diff.Files)
-	}
-}
-
-func TestGitDiffTruncatesPatchButKeepsStatistics(t *testing.T) {
-	root := newGitTestRepository(t, true)
-	large := strings.Repeat("large changed line\n", 12000)
-	if err := os.WriteFile(filepath.Join(root, "tracked.txt"), []byte(large), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	diff := decodeGitPayload[gitDiffPayload](t, gitTestCall(root, GitDiff, map[string]any{"scope": "project"}))
-	if !diff.OK || !diff.Truncated || diff.FileCount != 1 || diff.Additions != 12000 || diff.Deletions != 1 || !strings.Contains(diff.Diff, "output truncated") {
-		t.Fatalf("large diff should be truncated with complete statistics: %+v", diff)
-	}
-}
-
-func TestGitReadRejectsRepositoryAboveAuthorizedProject(t *testing.T) {
-	root := newGitTestRepository(t, true)
-	subdir := filepath.Join(root, "subdir")
-	if err := os.Mkdir(subdir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	res := gitTestCall(subdir, GitStatus, map[string]any{"scope": "project"})
-	if res.Ok || !strings.Contains(res.Content, `"reason":"repository_outside_project"`) {
-		t.Fatalf("repository above authorized root must be rejected: %+v", res)
-	}
-}
-
-func TestGitLogAllowsRepositoryWithoutCommits(t *testing.T) {
-	root := newGitTestRepository(t, false)
-	log := decodeGitPayload[gitLogPayload](t, gitTestCall(root, GitLog, map[string]any{"scope": "project"}))
-	if !log.OK || log.Count != 0 || len(log.Commits) != 0 {
-		t.Fatalf("empty repository should return an empty log: %+v", log)
-	}
 }
 
 func TestGitStageAndUnstageExplicitFiles(t *testing.T) {
@@ -378,9 +166,9 @@ func TestGitCommitRejectsIndexDriftAfterApproval(t *testing.T) {
 	if result.Ok || !strings.Contains(result.Content, `"reason":"commit_snapshot_stale"`) {
 		t.Fatalf("index drift must reject commit: %+v", result)
 	}
-	log := decodeGitPayload[gitLogPayload](t, gitTestCall(root, GitLog, map[string]any{"scope": "project", "limit": 1}))
-	if log.Commits[0].Subject != "initial commit" {
-		t.Fatalf("drifted index was committed: %+v", log.Commits[0])
+	head, err := readGitHeadCommit(t.Context(), root)
+	if err != nil || head.Subject != "initial commit" {
+		t.Fatalf("drifted index was committed: %+v err=%v", head, err)
 	}
 }
 
@@ -513,13 +301,4 @@ func decodeGitPayload[T any](t *testing.T, res Result) T {
 		t.Fatalf("decode git payload: %v content=%q", err, res.Content)
 	}
 	return payload
-}
-
-func findGitStatusFile(files []gitStatusFile, path string) *gitStatusFile {
-	for i := range files {
-		if files[i].Path == path {
-			return &files[i]
-		}
-	}
-	return nil
 }

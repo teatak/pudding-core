@@ -80,7 +80,7 @@ func TestBuiltinPluginDefinitionsListOwnedTools(t *testing.T) {
 
 func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 	defs := BuiltinDefinitions()
-	for _, removed := range []string{"builtin_project_inspect", "builtin_project_instructions"} {
+	for _, removed := range []string{"builtin_project_inspect", "builtin_project_instructions", "builtin_git_status", "builtin_git_diff", "builtin_git_log"} {
 		if HasDefinition(defs, removed) {
 			t.Fatalf("removed project helper still exposed as a tool: %s", removed)
 		}
@@ -97,7 +97,7 @@ func TestCoreDefinitionsUseSmallStableCodeSurface(t *testing.T) {
 		RequestCapability, SetNextPrompt, PlanUpdate, CommandRun, CommandSession, MediaRead,
 		FileList, AttachmentExport, AttachmentPresent, FileStat, FileSearch, FileSlice,
 		FileWrite, FilePatch, FileDelete, FileMove, FileCopy,
-		GitStatus, GitDiff, GitLog, GitStage, GitUnstage, GitCommit,
+		GitStage, GitUnstage, GitCommit,
 		CodeSymbols, CodeDefinition, CodeReferences, CodeDiagnostics, CodeRename,
 	}
 	for _, name := range expected {

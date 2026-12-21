@@ -519,8 +519,8 @@ func TestAssemblePromptConsistencyAndLayering(t *testing.T) {
 	}
 
 	code := Assemble(Input{Mode: "code"})
-	if strings.Contains(code.SystemInstruction, "test/build/lint commands, Git inspection") {
-		t.Fatalf("code prompt still recommends builtin_command_run for Git inspection:\n%s", code.SystemInstruction)
+	if !strings.Contains(code.SystemInstruction, "git diff --cached") || !strings.Contains(code.SystemInstruction, "Git CLI operations follow normal command approval rules") {
+		t.Fatalf("code prompt missing Git inspection and command approval guidance:\n%s", code.SystemInstruction)
 	}
 	for _, want := range []string{
 		"GraphQL schema",

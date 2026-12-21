@@ -38,7 +38,6 @@ var codeCoreTools = map[string]bool{
 	FileStat: true, FileSearch: true, FileSlice: true,
 	FileWrite: true, FilePatch: true, FileDelete: true,
 	FileMove: true, FileCopy: true,
-	GitStatus: true, GitDiff: true, GitLog: true,
 	GitStage: true, GitUnstage: true, GitCommit: true,
 	CodeSymbols: true, CodeDefinition: true, CodeReferences: true,
 	CodeDiagnostics: true, CodeRename: true,

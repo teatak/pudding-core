@@ -1392,6 +1392,84 @@ func TestOrchestrationUsageIncludesFailedExecutionAndRevision(t *testing.T) {
 	}
 }
 
+func TestOrchestrationReviewCommandApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name, command  string
+		deny, revision bool
+	}{
+		{"inspect", "git diff --cached", false, true},
+		{"decline", "git diff --cached", true, false},
+		{"write", "git diff > review.patch", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			db, hub := storetest.New(t), event.NewHub()
+			if err := db.CreateProject(ctx, &store.Project{ID: "proj", RootDirs: []string{t.TempDir()}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.CreateSession(ctx, &store.Session{ID: "s", ProjectID: "proj", ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession, ApprovalMode: store.ApprovalAsk, Provider: "mock", Model: "mock-model"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "s", TurnID: "t", UserMessageID: "u", ClientMessageID: "c", UserText: "Review", Mode: store.ModeCode}); err != nil {
+				t.Fatal(err)
+			}
+			runner := &recordingToolRunner{defs: tool.BuiltinDefinitions(), result: tool.Result{Ok: true, Content: `{"ok":true}`}}
+			eng := New(db, hub, mapResolver{}, db, WithTools(&approvalDetailsRecordingToolRunner{runner}))
+			defer eng.Stop()
+			events, unsub := hub.Subscribe("s")
+			defer unsub()
+			flow := &orchestration{active: &activeTurn{handoff: handoffState{delegated: true, attempts: 1}}}
+			ctx = context.WithValue(ctx, orchestrationKey{}, flow)
+			args := map[string]string{"scope": "project", "command": tc.command}
+			if runtime.GOOS == "windows" {
+				args["execution"], args["host_access_reason"] = "host", "inspect the project"
+			}
+			call := tool.Call{SessionID: "s", TurnID: "t", CallID: "review", Name: tool.CommandRun, Args: mustJSON(args)}
+			done := make(chan tool.Result, 1)
+			go func() { done <- eng.executeAllowedTool(ctx, "s", "t", store.ModeCode, call) }()
+			approvals := 0
+			for {
+				select {
+				case ev := <-events:
+					if ev.Kind != event.ApprovalRequested {
+						continue
+					}
+					approvals++
+					var err error
+					if tc.deny {
+						err = eng.DenyApproval(ctx, "s", ev.ApprovalID, "stop")
+					} else {
+						err = eng.ApproveApproval(ctx, "s", ev.ApprovalID, ApprovalScopeTurn, nil)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				case res := <-done:
+					wantCalls := 1
+					if tc.deny {
+						wantCalls = 0
+					}
+					if approvals != 1 || res.Ok == tc.deny || len(runner.calls) != wantCalls {
+						t.Fatalf("approvals=%d calls=%d result=%+v", approvals, len(runner.calls), res)
+					}
+					defs, err := eng.ToolDefinitions(ctx, "s", store.ModeCode)
+					if err != nil || hasToolDef(defs, handoffExecutionTool) != tc.revision {
+						t.Fatalf("revision availability after %q: %v", tc.command, err)
+					}
+					_, err = flow.acceptPlan(tool.Call{Args: mustJSON(map[string]string{"plan": "Fix the missing change"})})
+					if (err == nil) != tc.revision {
+						t.Fatalf("revision accepted=%t err=%v", err == nil, err)
+					}
+					return
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+		})
+	}
+}
+
 func TestOrchestrationProjectTurn(t *testing.T) {
 	for _, action := range []string{"queue", "deny", "stop", "resume", "steer", "retry", "takeover"} {
 		t.Run(action, func(t *testing.T) {
@@ -2980,7 +3058,6 @@ func TestProjectAndCodeToolsAreCodeCore(t *testing.T) {
 		tool.FileList, tool.AttachmentExport, tool.FileStat,
 		tool.FileSearch, tool.FileSlice, tool.FileWrite, tool.FilePatch,
 		tool.FileDelete, tool.FileMove, tool.FileCopy,
-		tool.GitStatus, tool.GitDiff, tool.GitLog,
 		tool.GitStage, tool.GitUnstage, tool.GitCommit,
 		tool.CodeSymbols, tool.CodeDefinition, tool.CodeReferences,
 		tool.CodeDiagnostics, tool.CodeRename,
@@ -3027,7 +3104,7 @@ func TestOptionalBuiltinPluginToolsRequireSessionLoadAndMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{tool.FileList, tool.GitStatus, tool.GitCommit, tool.CodeDiagnostics, tool.CodeRename} {
+	for _, name := range []string{tool.FileList, tool.GitStage, tool.GitCommit, tool.CodeDiagnostics, tool.CodeRename} {
 		if !hasToolDef(codeDefs, name) {
 			t.Fatalf("Code Core is missing %s", name)
 		}
@@ -3046,7 +3123,7 @@ func TestOptionalBuiltinPluginToolsRequireSessionLoadAndMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{tool.FileList, tool.GitStatus, tool.CodeDiagnostics, tool.CameraCapture, tool.DesktopScreenshot} {
+	for _, name := range []string{tool.FileList, tool.GitStage, tool.CodeDiagnostics, tool.CameraCapture, tool.DesktopScreenshot} {
 		if !hasToolDef(codeDefs, name) {
 			t.Fatalf("loaded built-in App missing %s", name)
 		}
@@ -3061,7 +3138,7 @@ func TestOptionalBuiltinPluginToolsRequireSessionLoadAndMode(t *testing.T) {
 			t.Fatalf("loaded Image Capture App missing Chat tool %s", name)
 		}
 	}
-	for _, name := range []string{tool.FileList, tool.GitStatus, tool.CodeDiagnostics} {
+	for _, name := range []string{tool.FileList, tool.GitStage, tool.CodeDiagnostics} {
 		if hasToolDef(chatDefs, name) {
 			t.Fatalf("Chat mode exposed Code App tool %s", name)
 		}
@@ -4651,9 +4728,6 @@ func TestSessionApprovalModesClassifyCommands(t *testing.T) {
 		args string
 		ask  bool
 	}{
-		{tool.GitStatus, `{"scope":"project"}`, false},
-		{tool.GitDiff, `{"scope":"project","staged":true}`, false},
-		{tool.GitLog, `{"scope":"project","limit":5}`, false},
 		{tool.CodeSymbols, `{"scope":"project","path":".","query":"Runner"}`, false},
 		{tool.CodeDefinition, `{"scope":"project","path":"main.go","line":1,"column":1}`, false},
 		{tool.CodeReferences, `{"scope":"project","path":"main.go","line":1,"column":1}`, false},
@@ -4662,6 +4736,9 @@ func TestSessionApprovalModesClassifyCommands(t *testing.T) {
 		{tool.GitStage, `{"scope":"project","paths":["main.go"]}`, true},
 		{tool.GitUnstage, `{"scope":"project","paths":["main.go"]}`, true},
 		{tool.GitCommit, `{"scope":"project","message":"test"}`, true},
+		{tool.CommandRun, `{"scope":"project","command":"git status --short"}`, true},
+		{tool.CommandRun, `{"scope":"project","command":"git diff --cached"}`, true},
+		{tool.CommandRun, `{"scope":"project","command":"git log -1"}`, true},
 		{tool.CommandRun, `{"scope":"project","command":"go test ./..."}`, true},
 	} {
 		risk, ok := tool.ClassifyToolCallForProject(test.name, json.RawMessage(test.args), project.RootDirs)

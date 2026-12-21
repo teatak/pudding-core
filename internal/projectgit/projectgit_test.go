@@ -76,8 +76,22 @@ func TestStatusAndFileDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.Branch == "" || status.Unstaged != 1 || status.Untracked != 1 || len(status.Files) != 2 {
+	if status.Head == "" || status.Branch == "" || status.Unstaged != 1 || status.Untracked != 1 || len(status.Files) != 2 {
 		t.Fatalf("unexpected status: %+v", status)
+	}
+	for _, file := range status.Files {
+		switch file.Path {
+		case "tracked.txt":
+			if file.Kind != "modified" || file.WorktreeStatus != "M" {
+				t.Fatalf("tracked file: %+v", file)
+			}
+		case "untracked.txt":
+			if file.Kind != "untracked" {
+				t.Fatalf("untracked file: %+v", file)
+			}
+		default:
+			t.Fatalf("unexpected file: %+v", file)
+		}
 	}
 	diff, err := ReadFileDiff(context.Background(), repo, "tracked.txt", false, 1<<20)
 	if err != nil {
@@ -101,6 +115,98 @@ func TestStatusAndFileDiff(t *testing.T) {
 	}
 	if staged.OldContent != "base\n" || staged.NewContent != "working\n" || !staged.Staged {
 		t.Fatalf("unexpected staged diff: %+v", staged)
+	}
+}
+
+func TestPatchDiffScopesLiteralPathsAndContext(t *testing.T) {
+	requireGit(t)
+	root := newRepository(t)
+	repo := Repository{ProjectRoot: root, Root: root}
+	names := []string{"nested/selected.txt", "a[1].txt", "a1.txt", "--option.txt"}
+	if runtime.GOOS != "windows" {
+		names = append(names, ":(glob)*.txt", " leading trailing ")
+	}
+	base := "before-one\nbefore-two\nold\nafter-one\nafter-two\n"
+	for _, name := range names {
+		writeFile(t, root, name, base)
+	}
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-m", "fixtures")
+	for _, name := range names {
+		writeFile(t, root, name, strings.Replace(base, "old", "new", 1))
+	}
+	read := func(staged bool, opts PatchDiffOptions) PatchDiff {
+		t.Helper()
+		diff, err := ReadPatchDiffWithOptions(t.Context(), repo, staged, 128<<10, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return diff
+	}
+	for _, name := range names {
+		paths, err := NormalizeDiffPaths([]string{name, name})
+		if err != nil || len(paths) != 1 || paths[0] != name {
+			t.Fatalf("paths=%q err=%v", paths, err)
+		}
+		got := read(false, PatchDiffOptions{Paths: paths})
+		if len(got.Files) != 1 || got.Files[0].Path != name || got.Files[0].Additions != 1 || got.Additions != 1 || got.Deletions != 1 || strings.Contains(got.Patch, "\n before-two\n") || !strings.Contains(got.Patch, "+new") {
+			t.Fatalf("%q: %+v", name, got)
+		}
+	}
+	opts := PatchDiffOptions{Paths: names[:1], ContextLines: 2}
+	focused := read(false, opts)
+	if !strings.Contains(focused.Patch, "\n before-two\n") || !strings.Contains(focused.Patch, "\n after-two\n") {
+		t.Fatalf("missing context: %+v", focused)
+	}
+	summary := read(false, PatchDiffOptions{SummaryOnly: true})
+	if len(summary.Files) != len(names) || summary.Patch != "" || summary.Truncated {
+		t.Fatalf("summary: %+v", summary)
+	}
+	git(t, root, "--literal-pathspecs", "add", "--", names[0])
+	if staged := read(true, opts); len(staged.Files) != 1 || !strings.Contains(staged.Patch, "+new") {
+		t.Fatalf("staged: %+v", staged)
+	}
+	if unstaged := read(false, opts); len(unstaged.Files) != 0 || unstaged.Patch != "" {
+		t.Fatalf("staged change leaked: %+v", unstaged)
+	}
+	for _, invalid := range [][]string{{"../outside"}, {root}, {".git/config"}, {""}, {"."}, {"bad\x00name"}, make([]string, 513)} {
+		if _, err := ReadPatchDiffWithOptions(t.Context(), repo, false, 1024, PatchDiffOptions{Paths: invalid}); ErrorCode(err) != CodeInvalidPath {
+			t.Fatalf("invalid paths %q: %v", invalid, err)
+		}
+	}
+	for _, lines := range []int{-1, 101} {
+		if _, err := ReadPatchDiffWithOptions(t.Context(), repo, false, 1024, PatchDiffOptions{ContextLines: lines}); ErrorCode(err) != CodeInvalidPath {
+			t.Fatalf("invalid context %d: %v", lines, err)
+		}
+	}
+}
+
+func TestLogBeforeFirstCommit(t *testing.T) {
+	requireGit(t)
+	root := newRepository(t)
+	repo := Repository{ProjectRoot: root, Root: root}
+	if entries, err := ReadLog(t.Context(), repo, 20); err != nil || len(entries) != 0 {
+		t.Fatalf("initially empty history: %v %v", entries, err)
+	}
+}
+
+func TestPatchDiffTruncationKeepsStatisticsAndAllowsFocusedRead(t *testing.T) {
+	requireGit(t)
+	root := newRepository(t)
+	repo := Repository{ProjectRoot: root, Root: root}
+	writeFile(t, root, "large.txt", "base\n")
+	writeFile(t, root, "tracked.txt", "one\n")
+	git(t, root, "add", ".")
+	git(t, root, "commit", "-m", "baseline")
+	writeFile(t, root, "large.txt", strings.Repeat("large changed line\n", 12000))
+	writeFile(t, root, "tracked.txt", "one\nsmall change\n")
+	all, err := ReadPatchDiff(t.Context(), repo, false, 128<<10)
+	if err != nil || !all.Truncated || len(all.Files) != 2 || all.Additions != 12001 || all.Deletions != 1 || !strings.Contains(all.Patch, "output truncated") {
+		t.Fatalf("truncated=%t files=%+v additions=%d deletions=%d err=%v", all.Truncated, all.Files, all.Additions, all.Deletions, err)
+	}
+	focused, err := ReadPatchDiffWithOptions(t.Context(), repo, false, 128<<10, PatchDiffOptions{Paths: []string{"tracked.txt"}})
+	if err != nil || focused.Truncated || len(focused.Files) != 1 || focused.Additions != 1 || focused.Deletions != 0 || strings.Contains(focused.Patch, "large changed") || !strings.Contains(focused.Patch, "+small change") {
+		t.Fatalf("focused diff: %+v err=%v", focused, err)
 	}
 }
 
@@ -177,6 +283,19 @@ func TestStatusParsesRenameAndStagedDeletion(t *testing.T) {
 	}
 	if !renamed {
 		t.Fatalf("rename not found: %+v", status.Files)
+	}
+	patch, err := ReadPatchDiffWithOptions(t.Context(), repo, true, 1<<20, PatchDiffOptions{ContextLines: 3})
+	if err != nil || len(patch.Files) != 2 {
+		t.Fatalf("staged diff: %+v err=%v", patch.Files, err)
+	}
+	var renameDiff bool
+	for _, file := range patch.Files {
+		if file.Path == "after.txt" && file.OriginalPath == "before.txt" {
+			renameDiff = true
+		}
+	}
+	if !renameDiff {
+		t.Fatalf("missing rename in diff: %+v", patch.Files)
 	}
 	deleted, err := ReadFileDiff(context.Background(), repo, "delete.txt", true, 1<<20)
 	if err != nil {

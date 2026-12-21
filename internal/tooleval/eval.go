@@ -72,9 +72,9 @@ func Run(ctx context.Context, now time.Time) (Report, error) {
 		f.evalFileSlice(ctx),
 	)
 	if f.git {
-		report.Cases = append(report.Cases, f.evalGitStatus(ctx), f.evalGitDiff(ctx), f.evalGitLog(ctx))
+		report.Cases = append(report.Cases, f.evalGitIndex(ctx, true), f.evalGitIndex(ctx, false), f.evalGitCommit(ctx))
 	} else {
-		for _, name := range []string{"git_status", "git_diff", "git_log"} {
+		for _, name := range []string{"git_stage", "git_unstage", "git_commit"} {
 			report.Cases = append(report.Cases, Case{Name: name, Domain: "git", CLI: "git", Skipped: true, Detail: "git executable unavailable"})
 		}
 	}
@@ -109,7 +109,9 @@ func (f *fixture) prepare() error {
 	commands := [][]string{
 		{"git", "init", "-q"},
 		{"git", "add", "README.md", "src/main.go"},
-		{"git", "-c", "user.name=Pudding Eval", "-c", "user.email=eval@pudding.local", "commit", "-q", "-m", "fixture"},
+		{"git", "config", "user.name", "Pudding Eval"},
+		{"git", "config", "user.email", "eval@pudding.local"},
+		{"git", "commit", "-q", "--no-gpg-sign", "-m", "fixture"},
 	}
 	for _, argv := range commands {
 		cmd := exec.Command(argv[0], argv[1:]...)
@@ -172,33 +174,34 @@ func (f *fixture) evalFileSlice(ctx context.Context) Case {
 	})
 }
 
-func (f *fixture) evalGitStatus(ctx context.Context) Case {
-	return f.compare(ctx, "git_status", "git", tool.GitStatus, map[string]any{
-		"scope": "project",
-	}, []string{"git", "status", "--porcelain", "--untracked-files=all"}, func(dedicated, cli map[string]any) (bool, string) {
-		want := intValue(dedicated, "fileCount")
-		got := nonEmptyLineCount(stringValue(cli, "stdout"))
-		return want == got, fmt.Sprintf("changed files dedicated=%d cli=%d", want, got)
+// Exercise all three writes in the temporary repository. Read back the index
+// and commit through the CLI, independent of the structured result.
+func (f *fixture) evalGitIndex(ctx context.Context, stage bool) Case {
+	name, dedicated := "git_unstage", tool.GitUnstage
+	paths := []string{"untracked.txt"}
+	expected := []string{"README.md"}
+	if stage {
+		name, dedicated = "git_stage", tool.GitStage
+		paths = []string{"README.md", "untracked.txt"}
+		expected = paths
+	}
+	return f.compare(ctx, name, "git", dedicated, map[string]any{
+		"scope": "project", "paths": paths,
+	}, []string{"git", "diff", "--cached", "--name-only"}, func(result, cli map[string]any) (bool, string) {
+		files := lineSet(stringValue(cli, "stdout"), func(s string) string { return s })
+		count := intValue(result, "stagedCount")
+		return count == len(expected) && sameStrings(files, expected), fmt.Sprintf("staged=%d files=%v", count, files)
 	})
 }
 
-func (f *fixture) evalGitDiff(ctx context.Context) Case {
-	return f.compare(ctx, "git_diff", "git", tool.GitDiff, map[string]any{
-		"scope": "project",
-	}, []string{"git", "diff", "--numstat", "--no-ext-diff", "--no-textconv"}, func(dedicated, cli map[string]any) (bool, string) {
-		lines := nonEmptyLineCount(stringValue(cli, "stdout"))
-		want := intValue(dedicated, "fileCount")
-		return want == lines, fmt.Sprintf("diff files dedicated=%d cli=%d", want, lines)
-	})
-}
-
-func (f *fixture) evalGitLog(ctx context.Context) Case {
-	return f.compare(ctx, "git_log", "git", tool.GitLog, map[string]any{
-		"scope": "project", "limit": 20,
-	}, []string{"git", "log", "--oneline", "-20"}, func(dedicated, cli map[string]any) (bool, string) {
-		want := intValue(dedicated, "count")
-		got := nonEmptyLineCount(stringValue(cli, "stdout"))
-		return want == got, fmt.Sprintf("commits dedicated=%d cli=%d", want, got)
+func (f *fixture) evalGitCommit(ctx context.Context) Case {
+	return f.compare(ctx, "git_commit", "git", tool.GitCommit, map[string]any{
+		"scope": "project", "message": "update fixture",
+	}, []string{"git", "log", "-1", "--format=%H", "--name-only"}, func(result, cli map[string]any) (bool, string) {
+		commit, _ := result["commit"].(map[string]any)
+		hash := stringValue(commit, "hash")
+		output := strings.Fields(stringValue(cli, "stdout"))
+		return hash != "" && len(output) == 2 && output[0] == hash && output[1] == "README.md", "verify HEAD and committed paths"
 	})
 }
 
@@ -250,9 +253,13 @@ func (f *fixture) call(ctx context.Context, name string, args map[string]any) (t
 	if err != nil {
 		return toolOutput{}, err
 	}
-	result := f.runner.Call(ctx, tool.Call{
-		SessionID: "sess_eval", CallID: "call_" + name, Name: name, Args: raw, ProjectDirs: []string{f.root},
-	})
+	call := tool.Call{SessionID: "sess_eval", CallID: "call_" + name, Name: name, Args: raw, ProjectDirs: []string{f.root}}
+	if name == tool.GitCommit {
+		if _, err := f.runner.ApprovalDetails(ctx, call); err != nil {
+			return toolOutput{}, err
+		}
+	}
+	result := f.runner.Call(ctx, call)
 	var value map[string]any
 	if err := json.Unmarshal([]byte(result.Content), &value); err != nil {
 		return toolOutput{}, fmt.Errorf("decode result: %w", err)

@@ -287,11 +287,11 @@ func commandVerificationArgv(command string) []string {
 	return argv
 }
 
-// This deliberately small PowerShell subset is only for extracting diagnostics.
-// It never authorizes execution or proves verification succeeded. Accept one
+// Literal PowerShell parsing for diagnostics and handoff routing. It never
+// authorizes execution or proves verification succeeded. Accept one
 // literal invocation, optionally with &, and whole quoted arguments. Expansion,
 // operators, redirection, comments and partial quoting remain unclassified.
-func powerShellDiagnosticArgv(command string) []string {
+func powerShellLiteralArgv(command string) []string {
 	command = strings.TrimSpace(command)
 	if command == "" || strings.ContainsAny(command, "\r\n\x00‘’“”") {
 		return nil
@@ -351,6 +351,14 @@ func powerShellDiagnosticArgv(command string) []string {
 		command = strings.TrimLeft(command, " \t")
 	}
 	if len(argv) == 0 || argv[0] == "" {
+		return nil
+	}
+	return argv
+}
+
+func powerShellDiagnosticArgv(command string) []string {
+	argv := powerShellLiteralArgv(command)
+	if len(argv) == 0 {
 		return nil
 	}
 	// Normalize only the analysis copy, including when this parser is tested on

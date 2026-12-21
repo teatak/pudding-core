@@ -2705,7 +2705,7 @@ func (e *Engine) dispatchToolCall(ctx context.Context, mode store.AgentMode, all
 
 func (e *Engine) executeAllowedTool(ctx context.Context, sessionID, turnID string, mode store.AgentMode, call tool.Call) tool.Result {
 	if flow := currentOrchestration(ctx); flow != nil && activeExecution(ctx) == nil && isPlannerAction(call.Name) {
-		if reason := flow.beginPlannerAction(); reason != "" {
+		if reason := flow.beginPlannerAction(call); reason != "" {
 			return tool.Result{CallID: call.CallID, Name: call.Name, Content: reason}
 		}
 	}

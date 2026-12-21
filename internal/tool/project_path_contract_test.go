@@ -34,7 +34,7 @@ func TestProjectPathContractRejectsRelativeMultiRootTargetsWithoutWrites(t *test
 		{FileCopy, map[string]any{"from": map[string]any{"scope": "project", "path": secondFile}, "to": map[string]any{"scope": "project", "path": "copy.txt"}}},
 		{FilePatch, map[string]any{"scope": "project", "files": []map[string]any{{"path": "same.txt", "action": "replace", "content": "changed"}}}},
 		{CommandRun, map[string]any{"scope": "project", "command": "echo changed > same.txt"}},
-		{GitStatus, map[string]any{"scope": "project"}},
+		{GitUnstage, map[string]any{"scope": "project", "paths": []string{"same.txt"}}},
 		{GitStage, map[string]any{"scope": "project", "paths": []string{"same.txt"}}},
 		{CodeSymbols, map[string]any{"scope": "project", "path": ".", "query": "main"}},
 	}

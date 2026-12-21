@@ -51,9 +51,6 @@ const (
 	FileCopy          = "builtin_file_copy"
 	CommandRun        = "builtin_command_run"
 	CommandSession    = "builtin_command_session"
-	GitStatus         = "builtin_git_status"
-	GitDiff           = "builtin_git_diff"
-	GitLog            = "builtin_git_log"
 	GitStage          = "builtin_git_stage"
 	GitUnstage        = "builtin_git_unstage"
 	GitCommit         = "builtin_git_commit"
@@ -546,27 +543,9 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 			Capability:  store.ModeCode,
 		},
 		{
-			Name:        GitStatus,
-			Description: "Read structured Git worktree status for the repository containing an authorized project directory. Returns branch, upstream divergence, file states, and summary counts.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"],"description":"Git tools can read only authorized project repositories."},"cwd":{"type":"string","description":"Absolute or relative directory inside an authorized project root. May be omitted only with one authorized root; multiple roots require an absolute target."}},"required":["scope"],"additionalProperties":false}`),
-			Capability:  store.ModeCode,
-		},
-		{
-			Name:        GitDiff,
-			Description: "Inspect staged or unstaged tracked changes. Narrow paths/context_lines for a truncated diff. Find untracked files with git_status.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"]},"cwd":{"type":"string","description":"Project directory; absolute and required with multiple roots."},"staged":{"type":"boolean","description":"Default false (unstaged)."},"paths":{"type":"array","items":{"type":"string","minLength":1},"maxItems":512,"description":"Literal repoRoot-relative paths. Omit for all tracked changes."},"context_lines":{"type":"integer","minimum":0,"maximum":100,"description":"Default 3."},"summary_only":{"type":"boolean","description":"Statistics without patch text."}},"required":["scope"],"additionalProperties":false}`),
-			Capability:  store.ModeCode,
-		},
-		{
-			Name:        GitLog,
-			Description: "Read recent commits from an authorized project repository as structured metadata.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"],"description":"Git tools can read only authorized project repositories."},"cwd":{"type":"string","description":"Absolute or relative directory inside an authorized project root. May be omitted only with one authorized root; multiple roots require an absolute target."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum commits to return. Defaults to 20."}},"required":["scope"],"additionalProperties":false}`),
-			Capability:  store.ModeCode,
-		},
-		{
 			Name:        GitStage,
 			Description: "Stage explicit project file paths in Git. Paths are literal repository-relative or absolute paths; arbitrary pathspecs and Git options are not accepted. Auto mode allows this without a separate approval prompt; Ask mode still requires approval.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"],"description":"Git writes can target only authorized project repositories."},"cwd":{"type":"string","description":"Absolute or relative directory inside an authorized project root. May be omitted only with one authorized root; multiple roots require an absolute target."},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128,"description":"Explicit files to stage. Paths returned by builtin_git_status are repository-relative and can be passed directly."}},"required":["scope","paths"],"additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string","enum":["project"],"description":"Git writes can target only authorized project repositories."},"cwd":{"type":"string","description":"Absolute or relative directory inside an authorized project root. May be omitted only with one authorized root; multiple roots require an absolute target."},"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128,"description":"Explicit files to stage. Use literal paths relative to the repository root or absolute paths."}},"required":["scope","paths"],"additionalProperties":false}`),
 			Capability:  store.ModeCode,
 		},
 		{
@@ -875,12 +854,6 @@ func (r *BuiltinRunner) Call(ctx context.Context, call Call) (result Result) {
 		return r.commandRun(ctx, call)
 	case CommandSession:
 		return r.commandSession(ctx, call)
-	case GitStatus:
-		return r.gitStatus(ctx, call)
-	case GitDiff:
-		return r.gitDiff(ctx, call)
-	case GitLog:
-		return r.gitLog(ctx, call)
 	case GitStage:
 		return r.gitStage(ctx, call)
 	case GitUnstage:

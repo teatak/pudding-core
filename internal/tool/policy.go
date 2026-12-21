@@ -134,9 +134,6 @@ func classifyToolCall(name string, raw json.RawMessage, projectDirs []string, ma
 		return ToolRisk{Class: RiskClassWrite, Operation: "copy", Scope: args.To.Scope,
 			Paths: compactRiskPaths(args.To.Path), Summary: summary, LowRisk: true}, true
 	}
-	if name == GitStatus || name == GitDiff || name == GitLog {
-		return classifyGitReadCall(name, raw)
-	}
 	if name == GitStage || name == GitUnstage || name == GitCommit {
 		return classifyGitWriteCall(name, raw)
 	}
@@ -302,31 +299,6 @@ func classifyGitWriteCall(name string, raw json.RawMessage) (ToolRisk, bool) {
 		// Structured Git writes validate literal paths and repository bounds;
 		// commits retain their prepared-index check even without a human prompt.
 		LowRisk: true,
-	}, true
-}
-
-func classifyGitReadCall(name string, raw json.RawMessage) (ToolRisk, bool) {
-	var args gitBaseArgs
-	if len(raw) == 0 || json.Unmarshal(raw, &args) != nil || strings.TrimSpace(args.Scope) != managedScopeProject {
-		return ToolRisk{}, false
-	}
-	operation := strings.TrimPrefix(name, "builtin_")
-	summary := "Read Git repository data."
-	switch name {
-	case GitStatus:
-		summary = "Read Git worktree status."
-	case GitDiff:
-		summary = "Read Git changes."
-	case GitLog:
-		summary = "Read Git commit history."
-	}
-	return ToolRisk{
-		Class:     RiskClassRead,
-		Operation: operation,
-		Scope:     managedScopeProject,
-		Paths:     compactRiskPaths(args.CWD),
-		Summary:   summary,
-		LowRisk:   true,
 	}, true
 }
 

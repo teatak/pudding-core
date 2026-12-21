@@ -39,11 +39,8 @@ func TestGitToolDiscoveryDistinguishesExecutionFailures(t *testing.T) {
 			root := t.TempDir()
 			runner := NewBuiltinRunner()
 			t.Cleanup(func() { _ = runner.Close() })
-			for _, name := range []string{GitStatus, GitStage} {
-				args := map[string]any{"scope": "project"}
-				if name == GitStage {
-					args["paths"] = []string{"file.txt"}
-				}
+			for _, name := range []string{GitStage, GitUnstage} {
+				args := map[string]any{"scope": "project", "paths": []string{"file.txt"}}
 				call := newGitToolCall("session_git_discovery", "call_git_discovery", root, name, args)
 				result := runner.Call(context.Background(), call)
 				payload := decodeToolResult(t, result)

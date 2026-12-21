@@ -139,9 +139,6 @@ messages（包括工具结果、已交付的提问回答和中断输出）继续
 | `builtin_browser_screenshot` | `browser` 插件 | `{tabID?,windowID?,clip?:{x,y,width,height}}` | 默认截取当前视口，局部截图使用视口 CSS 像素，按实际 `captureBounds` 换算点击位置 |
 | `builtin_browser_select` | `browser` 插件 | `{tabID?,selector,label?\|value?}`；label/value 必须且只能选一个，允许空选项值 | 原生单选下拉按精确标签/值选择，返回读回的值；歧义、禁用和不支持的控件明确报错 |
 | `builtin_set_turn_topic` | `chat` | `{title}` | 当前轮主题打点；后续未设置新主题的轮次继承；当前主题上下文含 `startMessageID` 和 `startedAt` 供历史查询 |
-| `builtin_git_status` | `code` | `{scope:"project", cwd?}` | `{ok, cwd, repoRoot, head, branch, upstream, detached, ahead, behind, clean, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
-| `builtin_git_diff` | `code` | `{scope:"project", cwd?, staged?}` | `{ok, cwd, repoRoot, staged, diff, truncated, files, fileCount, additions, deletions}` |
-| `builtin_git_log` | `code` | `{scope:"project", cwd?, limit?}` | `{ok, cwd, repoRoot, commits, count}` |
 | `builtin_git_stage` | `code` | `{scope:"project", cwd?, paths:string[]}` | `{ok, status:"staged", cwd, repoRoot, paths, pathCount, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
 | `builtin_git_unstage` | `code` | `{scope:"project", cwd?, paths:string[]}` | `{ok, status:"unstaged", cwd, repoRoot, paths, pathCount, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
 | `builtin_git_commit` | `code` | `{scope:"project", cwd?, message}` | `{ok, status:"committed", cwd, repoRoot, commit, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
@@ -196,9 +193,8 @@ buffer,通过 offset 增量读取。运行中的进程不因
 会终止整个子进程组。后台进程保留启动时的 Project roots 和沙箱模式快照;后续
 能力、审批模式或 Project 变更不限制或终止已启动进程。
 
-Git 只读工具固定禁用 pager、external diff、textconv 与可选索引写入。工具先解析
-仓库根，并确认仓库根仍在当前 Project 授权目录内。`builtin_git_diff` 的 patch
-最多保留 128 KiB 头尾内容，`files` 与增删统计不随 patch 截断。
+Git 状态、差异和日志通过 `builtin_command_run` 查询，沿用命令审批策略。
+接力复审时，能确认只读的查询以及列出进程、轮询输出保留再次交办的机会。
 
 Git 写工具只接受固定结构参数和显式 literal file paths,不开放任意 Git 参数。
 写入前必须额外确认 git dir/common dir/index 位于 Project 授权目录。stage 不执行

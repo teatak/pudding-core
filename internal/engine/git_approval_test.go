@@ -66,12 +66,9 @@ func TestStructuredGitWorkflowApprovalModes(t *testing.T) {
 				{"metadata", tool.GitStage, map[string]any{"scope": "project", "paths": []string{".git/config"}}, "", "git_metadata_forbidden", false},
 				{"empty_commit", tool.GitCommit, map[string]any{"scope": "project", "message": "must not commit"}, "", "no_staged_changes", false},
 				{"stage", tool.GitStage, map[string]any{"scope": "project", "paths": []string{"target.txt"}}, "target.txt", "", true},
-				{"staged_diff", tool.GitDiff, map[string]any{"scope": "project", "staged": true}, "target.txt", "", false},
 				{"unstage", tool.GitUnstage, map[string]any{"scope": "project", "paths": []string{"target.txt"}}, "", "", true},
 				{"restage", tool.GitStage, map[string]any{"scope": "project", "paths": []string{"target.txt"}}, "target.txt", "", true},
 				{"commit", tool.GitCommit, map[string]any{"scope": "project", "message": "requested commit"}, "", "", true},
-				{"status", tool.GitStatus, map[string]any{"scope": "project"}, "", "", false},
-				{"log", tool.GitLog, map[string]any{"scope": "project", "limit": 1}, "", "", false},
 			}
 			for _, step := range steps {
 				call := tool.Call{SessionID: sid, TurnID: "turn_git", CallID: step.id, Name: step.name, Args: mustJSON(step.args)}
@@ -122,9 +119,15 @@ func TestStructuredGitWorkflowApprovalModes(t *testing.T) {
 				if approvals != wantApprovals || len(eng.PendingApprovals(sid)) != 0 {
 					t.Fatalf("%s approvals=%d, want %d with none pending", step.id, approvals, wantApprovals)
 				}
+				if step.id == "stage" && !strings.Contains(runEngineGitOutput(t, root, "diff", "--cached"), "+keep me") {
+					t.Fatal("missing staged content")
+				}
 				if got := runEngineGitOutput(t, root, "diff", "--cached", "--name-only"); got != step.index {
 					t.Fatalf("%s staged files=%q, want %q", step.id, got, step.index)
 				}
+			}
+			if got := runEngineGitOutput(t, root, "status", "--short"); got != "?? unrelated.txt" {
+				t.Fatalf("unexpected status after commit: %q", got)
 			}
 			if got := runEngineGitOutput(t, root, "log", "-1", "--format=%s"); got != "requested commit" {
 				t.Fatalf("commit not created: %q", got)

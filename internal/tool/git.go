@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/teatak/pudding-core/internal/projectgit"
@@ -17,29 +16,7 @@ const (
 	gitDiffOutputLimitBytes = 128 << 10
 	gitMetadataLimitBytes   = 4 << 20
 	gitStderrLimitBytes     = 16 << 10
-	gitDefaultLogLimit      = 20
-	gitMaxLogLimit          = 100
 )
-
-type gitBaseArgs struct {
-	Scope string `json:"scope"`
-	CWD   string `json:"cwd,omitempty"`
-}
-
-type gitDiffArgs struct {
-	Scope        string   `json:"scope"`
-	CWD          string   `json:"cwd,omitempty"`
-	Staged       bool     `json:"staged,omitempty"`
-	Paths        []string `json:"paths,omitempty"`
-	ContextLines *int     `json:"context_lines,omitempty"`
-	SummaryOnly  bool     `json:"summary_only,omitempty"`
-}
-
-type gitLogArgs struct {
-	Scope string `json:"scope"`
-	CWD   string `json:"cwd,omitempty"`
-	Limit int    `json:"limit,omitempty"`
-}
 
 type gitRepository struct {
 	CWD         string
@@ -53,7 +30,6 @@ type gitExecResult struct {
 	err    error
 }
 
-type gitStatusFile = projectgit.StatusFile
 type gitStatusSnapshot = projectgit.Status
 type gitDiffFile = projectgit.DiffFile
 
@@ -65,132 +41,6 @@ type gitCommit struct {
 	AuthorEmail string   `json:"authorEmail"`
 	AuthoredAt  string   `json:"authoredAt"`
 	Subject     string   `json:"subject"`
-}
-
-func (r *BuiltinRunner) gitStatus(ctx context.Context, call Call) Result {
-	out := Result{CallID: call.CallID, Name: call.Name}
-	var args gitBaseArgs
-	if err := decodeToolArgumentObject(call.Args, &args, toolArgumentField{"scope", "string"}); err != nil {
-		return toolArgumentFailure(out, err)
-	}
-	repo, failed := resolveGitRepository(ctx, call, args.Scope, args.CWD)
-	if failed != nil {
-		return gitRepositoryFailure(out, args.Scope, failed)
-	}
-	snapshot, err := projectgit.ReadStatus(ctx, projectgit.Repository{ProjectRoot: repo.ProjectRoot, Root: repo.Root})
-	if err != nil {
-		return projectGitFailure(out, err, "git_status_failed")
-	}
-	payload := map[string]any{
-		"ok":              true,
-		"cwd":             repo.CWD,
-		"repoRoot":        repo.Root,
-		"head":            snapshot.Head,
-		"branch":          snapshot.Branch,
-		"upstream":        snapshot.Upstream,
-		"detached":        snapshot.Detached,
-		"ahead":           snapshot.Ahead,
-		"behind":          snapshot.Behind,
-		"clean":           len(snapshot.Files) == 0,
-		"files":           snapshot.Files,
-		"fileCount":       len(snapshot.Files),
-		"stagedCount":     snapshot.Staged,
-		"unstagedCount":   snapshot.Unstaged,
-		"untrackedCount":  snapshot.Untracked,
-		"conflictedCount": snapshot.Conflicted,
-	}
-	return withResultSummary(toolJSON(out, true, payload), SummaryReadFiles, len(snapshot.Files))
-}
-
-func (r *BuiltinRunner) gitDiff(ctx context.Context, call Call) Result {
-	out := Result{CallID: call.CallID, Name: call.Name}
-	var args gitDiffArgs
-	if err := decodeToolArgumentObject(call.Args, &args, toolArgumentField{"scope", "string"}); err != nil {
-		return toolArgumentFailure(out, err)
-	}
-	contextLines := 3
-	if args.ContextLines != nil {
-		contextLines = *args.ContextLines
-	}
-	if contextLines < 0 || contextLines > 100 {
-		return toolJSONError(out, "invalid_arguments", "context_lines must be between 0 and 100")
-	}
-	paths, err := projectgit.NormalizeDiffPaths(args.Paths)
-	if err != nil {
-		return projectGitFailure(out, err, "invalid_arguments")
-	}
-	repo, failed := resolveGitRepository(ctx, call, args.Scope, args.CWD)
-	if failed != nil {
-		return gitRepositoryFailure(out, args.Scope, failed)
-	}
-	diff, err := projectgit.ReadPatchDiffWithOptions(ctx, projectgit.Repository{ProjectRoot: repo.ProjectRoot, Root: repo.Root}, args.Staged, gitDiffOutputLimitBytes, projectgit.PatchDiffOptions{Paths: paths, ContextLines: contextLines, SummaryOnly: args.SummaryOnly})
-	if err != nil {
-		return projectGitFailure(out, err, "git_diff_failed")
-	}
-	payload := map[string]any{
-		"ok":           true,
-		"cwd":          repo.CWD,
-		"repoRoot":     repo.Root,
-		"staged":       args.Staged,
-		"diff":         diff.Patch,
-		"truncated":    diff.Truncated,
-		"files":        diff.Files,
-		"fileCount":    len(diff.Files),
-		"additions":    diff.Additions,
-		"deletions":    diff.Deletions,
-		"paths":        paths,
-		"contextLines": contextLines,
-		"summaryOnly":  args.SummaryOnly,
-	}
-	return withResultSummary(toolJSON(out, true, payload), SummaryChangedLines, diff.Additions+diff.Deletions)
-}
-
-func projectGitFailure(out Result, err error, fallback string) Result {
-	code := projectgit.ErrorCode(err)
-	if code == "" {
-		code = fallback
-	}
-	return toolJSONError(out, code, err.Error())
-}
-
-func (r *BuiltinRunner) gitLog(ctx context.Context, call Call) Result {
-	out := Result{CallID: call.CallID, Name: call.Name}
-	var args gitLogArgs
-	if err := decodeToolArgumentObject(call.Args, &args, toolArgumentField{"scope", "string"}); err != nil {
-		return toolArgumentFailure(out, err)
-	}
-	if args.Limit == 0 {
-		args.Limit = gitDefaultLogLimit
-	}
-	if args.Limit < 1 || args.Limit > gitMaxLogLimit {
-		return toolJSONError(out, "invalid_arguments", "limit must be between 1 and 100")
-	}
-	repo, failed := resolveGitRepository(ctx, call, args.Scope, args.CWD)
-	if failed != nil {
-		return gitRepositoryFailure(out, args.Scope, failed)
-	}
-	headResult := runGit(ctx, repo.Root, 1024, "rev-parse", "--verify", "--quiet", "HEAD")
-	if headResult.err != nil {
-		if gitExitCode(headResult.err) == 1 && ctx.Err() == nil {
-			payload := map[string]any{"ok": true, "cwd": repo.CWD, "repoRoot": repo.Root, "commits": []gitCommit{}, "count": 0}
-			return withResultSummary(toolJSON(out, true, payload), SummaryReturnedItems, 0)
-		}
-		return gitExecFailure(out, ctx, headResult, "git_log_failed")
-	}
-	format := "%H%x00%h%x00%P%x00%an%x00%ae%x00%aI%x00%s"
-	logResult := runGit(ctx, repo.Root, gitMetadataLimitBytes, "log", "-z", "--max-count="+strconv.Itoa(args.Limit), "--format="+format)
-	if logResult.err != nil {
-		return gitExecFailure(out, ctx, logResult, "git_log_failed")
-	}
-	if logResult.stdout.Truncated() {
-		return toolJSONError(out, "git_output_too_large", "git log output exceeded the safety limit")
-	}
-	commits, err := parseGitLog(logResult.stdout.String())
-	if err != nil {
-		return toolJSONError(out, "git_parse_failed", err.Error())
-	}
-	payload := map[string]any{"ok": true, "cwd": repo.CWD, "repoRoot": repo.Root, "commits": commits, "count": len(commits)}
-	return withResultSummary(toolJSON(out, true, payload), SummaryReturnedItems, len(commits))
 }
 
 type gitRepositoryError struct {
@@ -245,13 +95,6 @@ func resolveGitRepository(ctx context.Context, call Call, scope, cwd string) (gi
 		return gitRepository{}, &gitRepositoryError{reason: "project_root_unavailable", detail: err.Error()}
 	}
 	return gitRepository{CWD: resolvedCWD, Root: resolvedRepoRoot, ProjectRoot: resolvedAuthorizedRoot}, nil
-}
-
-func gitRepositoryFailure(out Result, scope string, failed *gitRepositoryError) Result {
-	if failed.path != nil {
-		return filePathError(out, scope, failed.path)
-	}
-	return toolJSONError(out, failed.reason, failed.detail)
 }
 
 func runGit(ctx context.Context, dir string, stdoutLimit int, args ...string) gitExecResult {

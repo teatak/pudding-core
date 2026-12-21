@@ -36,7 +36,7 @@ If a decision depends on an unknown project rule or behavior, check the relevant
 const reviewInstruction = `
 
 You are the planning model again. You decide whether the work meets each requirement and the latest user guidance. "completed" means the executor is ready for review. A complete receipt can suffice for wording or cosmetic changes.
-For behavior changes, independently inspect the final diff or source and relevant test assertions, even when tests passed. Start with builtin_git_diff or builtin_file_slice. Trace alternate entry points and edge cases, especially where permissions or saved state could change.
+For behavior changes, independently inspect the final diff or source and relevant test assertions, even when tests passed. Start with builtin_file_slice or a simple git diff command when Git is available. Trace alternate entry points and edge cases, especially where permissions or saved state could change.
 Use the recorded tools and any verificationNotes to assess gaps, failures and later fixes. Reuse relevant checks, including custom scripts. Run targeted tests only for material gaps. Distinguish inspection from testing and report what remains unverified.
 Stop for user decisions and never repeat completed work or an unchanged failed plan.`
 
@@ -53,10 +53,10 @@ func (s handoffState) leadInstruction() string {
 		return reviewInstruction + "\n" + noMoreHandoffs
 	case s.attempts == 0:
 		return reviewInstruction + `
-Account for the new user guidance. You may hand off substantial remaining work with a revised plan. Editing or running a command yourself takes over the rest of this turn.` + handoffInstruction
+Account for the new user guidance. You may hand off substantial remaining work with a revised plan. Read-only inspection leaves handoff available. Edits and other commands take over the rest of this turn.` + handoffInstruction
 	default:
 		return reviewInstruction + `
-Fix small gaps yourself and verify them. For substantial remaining work you may request one targeted revision before editing or running any command yourself. Explain the gap, new evidence and required checks. Once you edit or run a command, finish the turn yourself.` + handoffInstruction
+Fix small gaps yourself and verify them. For substantial remaining work you may request one targeted revision after read-only inspection. Explain the gap, new evidence and required checks. Simple queries like git status, git diff and git log preserve this option. Once you edit, run tests or run a command not recognized as read-only, finish the turn yourself.` + handoffInstruction
 	}
 }
 
@@ -193,7 +193,7 @@ func planningTools(ctx context.Context, defs []provider.ToolDef) []provider.Tool
 		switch d.Name {
 		case tool.FileList, tool.FileSearch, tool.FileStat, tool.FileSlice, tool.MediaRead,
 			tool.CodeSymbols, tool.CodeDefinition, tool.CodeReferences, tool.CodeDiagnostics,
-			tool.GitStatus, tool.GitDiff, tool.GitLog, tool.TimeGetCurrent, tool.WebSearch, tool.WebFetch,
+			tool.TimeGetCurrent, tool.WebSearch, tool.WebFetch,
 			tool.HistoryGetMessage, tool.HistorySearch, tool.SkillRead, tool.RequestUserInput, tool.SetTurnTopic, tool.SetNextPrompt:
 			out = append(out, d)
 		}
@@ -298,16 +298,16 @@ func (o *orchestration) stopReason() string {
 	return o.active.stopReasonLocked()
 }
 
-// A review read leaves the revision available. The first edit or command
-// commits the planner to finishing, even if the action subsequently fails.
-func (o *orchestration) beginPlannerAction() string {
+// Approval and stop rules apply even when an inspection preserves the revision.
+func (o *orchestration) beginPlannerAction(call tool.Call) string {
+	inspection := tool.IsCommandInspection(call)
 	t := o.active
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if reason := t.stopReasonLocked(); reason != "" {
 		return reason
 	}
-	if t.handoff.delegated {
+	if t.handoff.delegated && !inspection {
 		t.handoff.takenOver = true
 	}
 	return ""
@@ -557,7 +557,7 @@ func parseExecutionReport(args json.RawMessage, evidence []executionEvidence) ex
 // their receipts. A successful edit is still not evidence of a later check.
 func CanVerifyExecution(name string, ok bool) bool {
 	switch name {
-	case tool.FileSlice, tool.CommandRun, tool.CommandSession, tool.CodeDiagnostics, tool.GitDiff:
+	case tool.FileSlice, tool.CommandRun, tool.CommandSession, tool.CodeDiagnostics:
 		return ok
 	}
 	return false

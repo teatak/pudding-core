@@ -474,14 +474,11 @@ Corepack 内置版本），不自动升级到注册表最新版。项目 `packag
 
 ## 8. Git 仓库探测与配置隔离
 
-`git_diff` 支持 `paths`（最多 512 个仓库根相对路径）、`context_lines`（默认 3，范围
-0–100）和 `summary_only`。路径相对于返回的 `repoRoot`，不随 `cwd` 的子目录改变；
-按字面值匹配，空格、方括号和 Git pathspec 特殊字符不展开。绝对路径、越界路径及
-Git 元数据路径拒绝，未知参数也明确报错。`files/additions/deletions` 与补丁使用相同
-过滤范围；`summary_only=true` 只返回统计，不生成补丁，之后可按选定路径查看。
-省略 paths 保持全仓已跟踪文件的 staged/unstaged 语义；未跟踪文件仍用 `git_status`
-定位并直接读取。补丁继续受 128 KiB 上限约束，截断后缩小 paths 或上下文，单个超大
-hunk 仍可使用有界 Git CLI 读取，不把摘要或截断补丁声称为完整审查。
+Code 模式提供 `builtin_git_stage`、`builtin_git_unstage` 和 `builtin_git_commit`。
+状态、差异和历史通过 `builtin_command_run` 调用 Git 查询，沿用命令审批与沙箱规则。
+接力复审时，简单的 `git status`、`git diff`、`git log` 等只读命令保留再次交办的机会。
+编辑、启动后台任务或运行无法确认为只读的命令后，规划模型接手本轮剩余工作。
+没有 Git 时仍可用文件工具复审。
 
 Git 暂存、取消暂存和项目版本管理的单文件 diff、丢弃操作保留文件名首尾空白，
 不会把它改成另一个同名文件。尚无首次提交时，取消暂存只移除选定的索引条目；

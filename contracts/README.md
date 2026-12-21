@@ -918,11 +918,10 @@ confirmed no-execution outcomes use their matching status. Process failures,
 cancellation and timeout keep precedence. These additive tool-result fields are
 shared by foreground completion, yielded command polling and model previews.
 
-`builtin_git_diff` adds literal repository-relative `paths` (up to 512),
-`context_lines` (0–100, default 3), and `summary_only`. Patch and statistics use
-the same filter; summary-only omits patch generation. Omitted filters preserve
-staged/unstaged tracked-file semantics and the existing bounded patch output.
-Unknown parameters and out-of-repository/metadata paths are rejected.
+Git tools expose `builtin_git_stage`, `builtin_git_unstage` and `builtin_git_commit`.
+Use `builtin_command_run` for Git status, diffs and history under the normal
+command approval policy. In Handoff Mode, recognized read-only queries and
+process listing or polling preserve the planner's opportunity to request a revision.
 
 `builtin_command_session` polling returns immediately when its offset has unread
 output. Otherwise `wait_ms` waits for newly readable stdout/stderr, completion,
