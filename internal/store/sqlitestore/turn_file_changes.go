@@ -37,6 +37,9 @@ func insertTurnFileChangesTx(ctx context.Context, tx *sql.Tx, turn *store.Turn, 
 		inserted = true
 	}
 	if inserted {
+		if err := indexOutputTx(ctx, tx, turn.ID, turn.SessionID, ""); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO turn_file_change_states(session_id,turn_id,state,updated_at) VALUES(?,?,?,?)`,
 			turn.SessionID, turn.ID, store.TurnFileChangesApplied, unixMS(now))
 		return err

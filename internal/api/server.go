@@ -288,6 +288,7 @@ func (s *Server) Handler(token string, static http.Handler) http.Handler {
 	app.Route("/sessions/:id/events").GET(s.sessionEvents)
 	app.Route("/sessions/:id/usage").GET(s.getSessionUsage)
 	app.Route("/sessions/:id/turns").GET(s.listTurns)
+	app.Route("/sessions/:id/output-turns").GET(s.listOutputTurns)
 	app.Route("/sessions/:id/turn-outline").GET(s.listTurnOutline)
 	app.Route("/sessions/:id/turns/:turnID").GET(s.getTurn)
 	app.Route("/sessions/:id/turns/:turnID/file-changes/:changeID").GET(s.getTurnFileChange)
@@ -1590,6 +1591,16 @@ func compactTurnForResponse(turn *store.ConversationTurn) compactTurn {
 		}
 	}
 	return compactTurn{ConversationTurn: turn, Messages: messages}
+}
+
+func (s *Server) listOutputTurns(c *cart.Context) error {
+	id, _ := c.Param("id")
+	page, err := s.store.ListOutputTurns(c.Request.Context(), id, c.Request.URL.Query().Get("before"), 5)
+	if err != nil {
+		return s.fail(c, err)
+	}
+	c.JSON(http.StatusOK, map[string]any{"turns": page.Turns, "hasMore": page.HasMore})
+	return nil
 }
 
 func (s *Server) listTurns(c *cart.Context) error {

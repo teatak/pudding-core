@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 80
+	currentSchemaVersion       = 81
 )
 
 var (
@@ -36,6 +36,10 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 // Handoff development versions 76 and 77 are sources for a single migration to 79.
 var schemaMigrations = map[int]schemaMigration{
+	81: func(tx *sql.Tx) error {
+		_, err := tx.Exec(store.OutputTurnsSchema)
+		return err
+	},
 	80: func(tx *sql.Tx) error {
 		return addTableColumnIfMissing(tx, "sessions", "approval_model", "TEXT NOT NULL DEFAULT 'null'")
 	},

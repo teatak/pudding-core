@@ -3517,6 +3517,11 @@ func insertMessageTx(ctx context.Context, tx *sql.Tx, msg *store.Message) error 
 	if err != nil {
 		return err
 	}
+	if msg.TurnID != "" && (msg.Role == store.RoleAssistant || msg.Role == store.RoleTool) && len(outputParts(msg.Parts)) > 0 {
+		if err := indexOutputTx(ctx, tx, msg.TurnID, msg.SessionID, msg.ID); err != nil {
+			return err
+		}
+	}
 	if msg.Role == store.RoleUser && msg.TurnID != "" {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE turns SET prompt_preview=? WHERE session_id=? AND id=?

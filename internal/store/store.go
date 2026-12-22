@@ -2637,6 +2637,8 @@ type Store interface {
 	// 移除指定 origin 的附件 parts,返回被移除的附件供调用方清理 blob 文件。
 	// 不会改动用户文本。
 	RemoveAttachmentsByOrigin(ctx context.Context, sessionID, origin string) (*AttachmentCleanupResult, error)
+	// ListOutputTurns returns indexed delivery candidates, oldest first within a page.
+	ListOutputTurns(ctx context.Context, sessionID, before string, limit int) (*TurnPage, error)
 	// ListTurnsPage 按 turn 创建时间升序返回一页完整 turn。beforeTurnID 为空时
 	// 返回最近 limit 个 turn;非空时返回该 turn 之前的 limit 个 turn。
 	ListTurnsPage(ctx context.Context, sessionID string, beforeTurnID string, limit int) (*TurnPage, error)

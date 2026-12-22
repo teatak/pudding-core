@@ -3321,6 +3321,14 @@ func TestListTurnsPagination(t *testing.T) {
 	if got, want := turnValueIDs(older.Turns), []string{"sess_1_turn_1", "sess_1_turn_2"}; !sameStringValues(got, want) {
 		t.Fatalf("unexpected older page: got %v want %v", got, want)
 	}
+	resp = req(t, http.MethodGet, srv.URL+"/sessions/sess_1/output-turns", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("output turns status = %d", resp.StatusCode)
+	}
+	if page := decodeJSON[turnPageResponse](t, resp); page.HasMore || len(page.Turns) != 0 {
+		t.Fatalf("plain chat produced outputs: %+v", page)
+	}
+
 }
 
 func TestCompactTurnResponses(t *testing.T) {

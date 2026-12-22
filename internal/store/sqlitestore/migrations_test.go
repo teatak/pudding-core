@@ -20,6 +20,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		81: "92e8016cc5860ff48ae5fa40c1a3349132c80c6ff051edc1239e2d6b46186e03",
 		80: "9be85e81d56dc48767ce8c6ad6d679d8d9c73be645e63b999c88dfea42fec8fa",
 		79: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
 		77: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
@@ -113,6 +114,39 @@ func TestSchemaReleaseContract(t *testing.T) {
 		if releasedFingerprints[version] == "" || version <= baselineSchemaVersion || version > currentSchemaVersion {
 			t.Fatalf("migration v%d has no supported destination", version)
 		}
+	}
+}
+
+func TestOutputIndexStartsEmptyOnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTestStore(t)
+	createTestSession(t, st, "sess_index")
+	write := func(db *Store, id string) {
+		beginTestTurn(t, db, "sess_index", id, "msg_"+id, "cm_"+id)
+		if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: id, Status: store.TurnCompleted, AssistantParts: []store.ContentPart{{Type: store.ContentPartText, Text: "[file](/tmp/file.md)"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(st, "old")
+	if _, err := st.db.Exec("DROP TABLE output_messages; DROP TABLE output_turns; PRAGMA user_version=80"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	write(db, "new")
+	page, err := db.ListOutputTurns(ctx, "sess_index", "", 5)
+	if err != nil || len(page.Turns) != 1 || page.Turns[0].ID != "new" {
+		t.Fatalf("upgrade outputs = %+v, %v", page, err)
+	}
+	history, err := db.ListTurnsPage(ctx, "sess_index", "", 5)
+	if err != nil || len(history.Turns) != 2 {
+		t.Fatalf("upgrade history = %+v, %v", history, err)
 	}
 }
 

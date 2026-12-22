@@ -2752,6 +2752,10 @@ func TestListTurnsPageBatchesMessagesAndFileChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	outputs, err := st.ListOutputTurns(ctx, "sess_page_batch", "", 1)
+	if err != nil || outputs.HasMore || len(outputs.Turns) != 1 || outputs.Turns[0].ID != "turn_1" || len(outputs.Turns[0].FileChanges) != 1 || len(outputs.Turns[0].Messages) != 0 {
+		t.Fatalf("file outputs across ordinary turns = %+v, %v", outputs, err)
+	}
 	page, err := st.ListTurnsPage(ctx, "sess_page_batch", "", 2)
 	if err != nil {
 		t.Fatal(err)
@@ -2820,6 +2824,27 @@ func TestListTurnsPageBatchesMessagesAndFileChanges(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	beginTestTurn(t, st, "sess_page_batch", "turn_4", "msg_4", "cm_4")
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "turn_4", Status: store.TurnCompleted, AssistantParts: []store.ContentPart{
+		{Type: store.ContentPartText, Text: "[doc](/tmp/p/a.md)"},
+		{Type: store.ContentPartToolUse, CallID: "write", Name: "builtin_page_edit"},
+		{Type: store.ContentPartText, Text: "[site](https://example.org/)"},
+		{Type: store.ContentPartToolResult, CallID: "write", Ok: true, Content: `{"itemID":"i","revisionID":"r","body":"long body"}`},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	outputs, err = st.ListOutputTurns(ctx, "sess_page_batch", "", 1)
+	if err != nil || !outputs.HasMore || len(outputs.Turns) != 1 || outputs.Turns[0].ID != "turn_4" || len(outputs.Turns[0].Messages) != 2 {
+		t.Fatalf("latest output = %+v, %v", outputs, err)
+	}
+	if part := outputs.Turns[0].Messages[1].Parts[0]; part.Name != "builtin_page_edit" || part.Content != `{"itemID":"i","revisionID":"r"}` {
+		t.Fatalf("studio output = %+v", part)
+	}
+	outputs, err = st.ListOutputTurns(ctx, "sess_page_batch", "turn_4", 2)
+	if err != nil || outputs.HasMore || len(outputs.Turns) != 2 || outputs.Turns[0].ID != "turn_1" || outputs.Turns[1].ID != "turn_tail" {
+		t.Fatalf("older outputs = %+v, %v", outputs, err)
+	}
+
 }
 
 func TestReadDBEnforcesQueryOnlyAndReadsCommittedWrites(t *testing.T) {
