@@ -344,6 +344,9 @@ func TestAttachmentPresentStoresProjectAndTempImagesForDisplay(t *testing.T) {
 			t.Fatalf("%s delivery: %+v", tc.scope, res)
 		}
 		item := res.Attachments[0]
+		if want, err := filepath.EvalSymlinks(source); err != nil || item.SourcePath != want {
+			t.Fatalf("%s delivery source = %q, want %q (%v)", tc.scope, item.SourcePath, want, err)
+		}
 		receipt := decodeToolResult(t, res)
 		if item.MIME != "image/png" || item.Name != "cat.png" || item.Origin != attachment.OriginTool || receipt["url"] != item.URL || receipt["attachmentKey"] != item.AttachmentKey {
 			t.Fatalf("unexpected delivered attachment or receipt: %+v %v", item, receipt)

@@ -49,6 +49,7 @@ func (r *BuiltinRunner) attachmentPresent(ctx context.Context, call Call) Result
 		return toolJSONError(out, "invalid_arguments", "a current session and non-empty image path are required")
 	}
 	var root *os.Root
+	var sourcePath string
 	var err error
 	rel := args.Path
 	switch args.Scope {
@@ -65,6 +66,7 @@ func (r *BuiltinRunner) attachmentPresent(ctx context.Context, call Call) Result
 		if resolveErr != nil {
 			return filePathError(out, args.Scope, resolveErr)
 		}
+		sourcePath = resolved.target
 		rel = resolved.rel
 		root, err = os.OpenRoot(resolved.root)
 	default:
@@ -74,10 +76,10 @@ func (r *BuiltinRunner) attachmentPresent(ctx context.Context, call Call) Result
 		return filePathError(out, args.Scope, err)
 	}
 	defer root.Close()
-	return r.presentImage(call, out, root, rel)
+	return r.presentImage(call, out, root, rel, sourcePath)
 }
 
-func (r *BuiltinRunner) presentImage(call Call, out Result, root *os.Root, rel string) Result {
+func (r *BuiltinRunner) presentImage(call Call, out Result, root *os.Root, rel, sourcePath string) Result {
 	file, info, err := attachment.OpenRegularFile(root, rel)
 	if err != nil {
 		return toolJSONError(out, "image_open_failed", err.Error())
@@ -107,6 +109,7 @@ func (r *BuiltinRunner) presentImage(call Call, out Result, root *os.Root, rel s
 		}
 		return toolJSONError(out, "attachment_store_failed", err.Error())
 	}
+	item = attachment.WithSourcePath(item, sourcePath)
 	item.Origin = attachment.OriginTool
 	out.Attachments = []store.Attachment{item}
 	return toolJSON(out, true, map[string]any{"ok": true, "name": item.Name, "mime": item.MIME, "size": item.Size, "attachmentKey": item.AttachmentKey, "url": item.URL})
