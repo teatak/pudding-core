@@ -74,12 +74,21 @@ func (r *BuiltinRunner) resolveTempPath(ctx context.Context, sessionID, path str
 	path = filepath.Clean(path)
 	switch firstPathComponent(path) {
 	case "attachments":
-		// AttachmentText provides this exact read-only path for pasted blobs.
-		// Check the same canonical message reference as attachment_export.
-		if write || filepath.Dir(path) != "attachments" {
+		// Both aliases address one original, never a directory. Reuse the
+		// export ownership check, including the message reference for pastes.
+		if write {
 			return "", "", "", errProjectPathNotAllowed
 		}
-		source, owned, err := r.attachmentExportSource(ctx, sessionID, draftAttachmentPrefix+filepath.Base(path))
+		var root, key string
+		switch filepath.Dir(path) {
+		case "attachments":
+			root, key = home.TempPath(r.homeDir), draftAttachmentPrefix+filepath.Base(path)
+		case filepath.Join("attachments", "sessions", sessionID, "blobs"):
+			root, key = r.homeDir, strings.TrimPrefix(filepath.ToSlash(path), "attachments/")
+		default:
+			return "", "", "", errProjectPathNotAllowed
+		}
+		source, owned, err := r.attachmentExportSource(ctx, sessionID, key)
 		if err != nil {
 			return "", "", "", err
 		}
@@ -91,7 +100,7 @@ func (r *BuiltinRunner) resolveTempPath(ctx context.Context, sessionID, path str
 			return "", "", "", err
 		}
 		file.Close()
-		return home.TempPath(r.homeDir), source, filepath.ToSlash(path), nil
+		return root, source, filepath.ToSlash(path), nil
 	case "session-artifacts":
 		root, exists, err := home.ExistingSessionArtifacts(r.homeDir, sessionID)
 		if err != nil {

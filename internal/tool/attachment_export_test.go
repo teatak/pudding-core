@@ -53,6 +53,39 @@ func TestBuiltinAttachmentExportWritesAuthorizedProjectFile(t *testing.T) {
 	}
 }
 
+func TestSessionAttachmentReadOnlyPath(t *testing.T) {
+	homeDir := t.TempDir()
+	const text = "first line\n... 38 more items"
+	file, err := attachment.NewService(homeDir).StoreReader("session-a", "log.txt", "text/plain", strings.NewReader(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewBuiltinRunner(WithHomeDir(homeDir))
+	t.Cleanup(func() { _ = runner.Close() })
+	path := "attachments/" + file.AttachmentKey
+	call := Call{SessionID: "session-a", Name: FileSlice, Args: resultJSON(map[string]any{
+		"scope": "temp", "path": path, "origin": "end", "lines": 1,
+	})}
+	if got := runner.Call(t.Context(), call); !got.Ok || decodeToolResult(t, got)["content"] != "... 38 more items" || strings.Contains(got.Content, homeDir) {
+		t.Fatalf("could not recheck the original: %+v", got)
+	}
+	call.SessionID = "session-b"
+	if got := runner.Call(t.Context(), call); got.Ok || decodeToolResult(t, got)["reason"] != "path_not_allowed" {
+		t.Fatalf("another session was not denied access: %+v", got)
+	}
+	call.SessionID, call.Name = "session-a", FileDelete
+	call.Args = resultJSON(map[string]string{"scope": "temp", "path": path})
+	if got := runner.Call(t.Context(), call); got.Ok || decodeToolResult(t, got)["reason"] != "path_not_allowed" {
+		t.Fatalf("read-only reference did not reject deletion: %+v", got)
+	}
+	if data, err := os.ReadFile(filepath.Join(homeDir, path)); err != nil || string(data) != text {
+		t.Fatalf("original changed: %q %v", data, err)
+	}
+	if _, exists, err := home.ExistingSessionArtifacts(homeDir, "session-a"); err != nil || exists {
+		t.Fatalf("a read allocated an export: %v %v", exists, err)
+	}
+}
+
 func TestBuiltinAttachmentExportTempRoundTrip(t *testing.T) {
 	for _, withProject := range []bool{false, true} {
 		t.Run(fmt.Sprint("project=", withProject), func(t *testing.T) {
@@ -208,6 +241,12 @@ func TestBuiltinAttachmentExportRejectsSourceSymlinks(t *testing.T) {
 			res := runner.Call(context.Background(), Call{SessionID: "session-a", Name: AttachmentExport, Args: json.RawMessage(`{"scope":"temp","attachmentKey":"` + stored.AttachmentKey + `"}`)})
 			if res.Ok {
 				t.Fatalf("export followed source symlink: %+v", res)
+			}
+			stat := runner.Call(t.Context(), Call{SessionID: "session-a", Name: FileStat, Args: resultJSON(map[string]string{
+				"scope": "temp", "path": "attachments/" + stored.AttachmentKey,
+			})})
+			if stat.Ok {
+				t.Fatalf("read-only reference followed source symlink: %+v", stat)
 			}
 			if _, exists, err := home.ExistingSessionArtifacts(homeDir, "session-a"); err != nil || exists {
 				t.Fatalf("rejected source allocated output: %v %v", exists, err)

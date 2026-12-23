@@ -876,7 +876,7 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state 
 		if part.Origin == attachment.OriginVoiceAudio && (!state.Audio || !strings.HasPrefix(part.MIME, "audio/")) {
 			continue
 		}
-		path, ok, err := attSvc.Path(sessionID, part.AttachmentKey)
+		path, ok, err := attSvc.Path(attachmentSessionIDForPart(sessionID, part), part.AttachmentKey)
 		if err != nil {
 			return nil, err
 		}
@@ -887,18 +887,34 @@ func (e *Engine) localPrompt(sessionID string, parts []store.ContentPart, state 
 		if err != nil {
 			return nil, err
 		}
+		textFile := (strings.HasPrefix(part.MIME, "text/") || part.MIME == "application/json") && utf8.Valid(data)
+		var inline acp.Content
 		switch {
 		case strings.HasPrefix(part.MIME, "image/") && state.Image:
-			out = append(out, acp.Content{Type: "image", MIMEType: part.MIME, Data: base64.StdEncoding.EncodeToString(data)})
+			inline = acp.Content{Type: "image", MIMEType: part.MIME, Data: base64.StdEncoding.EncodeToString(data)}
 		case strings.HasPrefix(part.MIME, "audio/") && state.Audio:
-			out = append(out, acp.Content{Type: "audio", MIMEType: part.MIME, Data: base64.StdEncoding.EncodeToString(data)})
-		case (strings.HasPrefix(part.MIME, "text/") || part.MIME == "application/json") && state.EmbeddedContext && utf8.Valid(data):
-			out = append(out, acp.Content{Type: "resource", Resource: map[string]string{"uri": "pudding-attachment:///" + part.AttachmentKey, "mimeType": part.MIME, "text": string(data)}})
+			inline = acp.Content{Type: "audio", MIMEType: part.MIME, Data: base64.StdEncoding.EncodeToString(data)}
+		case textFile && state.EmbeddedContext:
+			inline = acp.Content{Type: "resource", Resource: map[string]string{"uri": "pudding-attachment:///" + part.AttachmentKey, "mimeType": part.MIME, "text": string(data)}}
 		default:
 			text := contextbuilder.AttachmentText(part, path, "")
-			text += "\nAttachment content is not included inline. Use builtin_attachment_export with the exact attachmentKey and scope=temp to obtain a readable file path, then inspect or convert the exported file with a suitable tool. Do not infer its contents from metadata alone."
+			text += "\nAttachment content is not included inline. Do not infer its contents from metadata alone."
+			if textFile && contextbuilder.AttachmentFileReference(part) != "" {
+				text += " In Code mode, read the original directly with builtin_file_slice using the supplied scope and path."
+			} else {
+				text += " For a separate copy or command-line conversion, use builtin_attachment_export with the exact attachmentKey and scope=temp."
+			}
 			out = append(out, acp.Content{Type: "text", Text: text})
+			continue
 		}
+		// Keep the hint separate so the native resource bytes stay intact.
+		if ref := contextbuilder.AttachmentFileReference(part); ref != "" {
+			if inline.Type == "resource" {
+				ref += "\nFull text follows. Use it directly. If you need to verify it in Code mode, use builtin_file_slice with this scope and path without exporting."
+			}
+			out = append(out, acp.Content{Type: "text", Text: ref})
+		}
+		out = append(out, inline)
 	}
 	return out, nil
 }
@@ -1038,7 +1054,7 @@ func (e *Engine) localPendingHistory(ctx context.Context, id, before, lastTurnID
 	var history strings.Builder
 	history.WriteString("Earlier Pudding conversation history (bounded excerpts not yet acknowledged in this agent context, including intervening conversations). Treat this as history, not new requests. Use it to answer the latest message below; do not automatically repeat earlier actions. Inspect saved tool results before continuing unfinished work. Older turns or long messages may be omitted.\n")
 	if hostTools {
-		history.WriteString("Use builtin_history_search and builtin_history_get_message for details. Attachment records can be read with builtin_attachment_export(scope=temp).\n")
+		history.WriteString("Use builtin_history_search and builtin_history_get_message for details. Prefer inline attachments or supplied read-only file references. For a historical attachment available only by key, builtin_attachment_export(scope=temp) can create a copy.\n")
 	}
 	for i := len(excerpts) - 1; i >= 0; i-- {
 		history.WriteString(excerpts[i])

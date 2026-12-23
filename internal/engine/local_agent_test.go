@@ -9,6 +9,7 @@ import (
 	"github.com/teatak/pudding-core/internal/attachment"
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/config"
+	"github.com/teatak/pudding-core/internal/contextbuilder"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/projectpath"
@@ -31,6 +32,42 @@ import (
 func TestLocalAgentAttachmentInputs(t *testing.T) {
 	home := t.TempDir()
 	e := &Engine{attachmentHome: home}
+	t.Run("pasted text stored in draft", func(t *testing.T) {
+		const text = "first line\n... 38 more items"
+		file, err := attachment.NewService(home).StoreReader(attachment.DraftSessionID, "pasted-text.txt", "text/plain", strings.NewReader(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.Origin = attachment.OriginTemp
+		parts := []store.ContentPart{store.AttachmentPart(file)}
+		blocks, err := e.localPrompt("acp", parts, &store.LocalAgentState{EmbeddedContext: true})
+		want := "File tool scope: temp\nFile tool path: attachments/" + filepath.Base(file.AttachmentKey)
+		checkReference := func(b acp.Content) {
+			t.Helper()
+			if b.Type != "text" || !strings.Contains(b.Text, want) || !strings.Contains(b.Text, tool.FileSlice) ||
+				strings.Contains(b.Text, tool.AttachmentExport) || strings.Contains(b.Text, home) {
+				t.Fatalf("expected direct access to the pasted original: %+v", b)
+			}
+		}
+		if err != nil || len(blocks) != 2 || blocks[1].Type != "resource" || blocks[1].Resource.(map[string]string)["text"] != text {
+			t.Fatalf("embedded paste: %+v, %v", blocks, err)
+		}
+		checkReference(blocks[0])
+		hint := blocks[0].Text
+		blocks, err = e.localPrompt("acp", parts, &store.LocalAgentState{})
+		if err != nil || len(blocks) != 1 || !strings.Contains(blocks[0].Text, file.AttachmentKey) {
+			t.Fatalf("paste reference: %+v, %v", blocks, err)
+		}
+		checkReference(blocks[0])
+		input, err := e.codexInput("acp", parts)
+		if err != nil || len(input) != 2 || input[0].Text != hint || input[1].Text != "pudding-attachment:///"+file.AttachmentKey+"\n"+text {
+			t.Fatalf("Codex paste: %+v, %v", input, err)
+		}
+		parts[0].Origin = attachment.OriginUpload
+		if _, err := e.localPrompt("acp", parts, &store.LocalAgentState{}); err == nil {
+			t.Fatal("ordinary uploads must not resolve draft keys")
+		}
+	})
 	t.Run("directory and project references", func(t *testing.T) {
 		folder := store.LocalFolder{ID: "folder", Name: "Shared", Path: filepath.Join(home, "shared folder"), Origin: "picker"}
 		reference := store.ProjectReference{ID: "ref", Name: "main.go", Path: "main.go", SourcePath: filepath.Join(home, "main.go"), RootID: "root", Kind: "file", StartLine: 3, StartColumn: 1, EndLine: 5, EndColumn: 4}
@@ -68,8 +105,15 @@ func TestLocalAgentAttachmentInputs(t *testing.T) {
 			}
 			part := store.AttachmentPart(file)
 			blocks, err := e.localPrompt("acp", []store.ContentPart{part}, &tc.capabilities)
-			if err != nil || len(blocks) != 1 || blocks[0].Type != tc.wantType {
+			wantCount := 1
+			if tc.wantType != "text" {
+				wantCount++ // The read-only reference precedes the native part.
+			}
+			if err != nil || len(blocks) != wantCount || blocks[wantCount-1].Type != tc.wantType {
 				t.Fatalf("attachment input: %+v, %v", blocks, err)
+			}
+			if blocks[0].Type != "text" || !strings.Contains(blocks[0].Text, "File tool scope: temp\nFile tool path: attachments/"+file.AttachmentKey) || strings.Contains(blocks[0].Text, home) {
+				t.Fatalf("missing or unsafe read-only reference: %+v", blocks[0])
 			}
 			if tc.wantType == "text" {
 				for _, want := range []string{file.Name, file.MIME, file.AttachmentKey, "builtin_attachment_export", "scope=temp"} {
@@ -230,7 +274,11 @@ func TestLocalAgentRepeatedRetryPreservesRequest(t *testing.T) {
 			got = append(got, b.Text)
 		}
 	}
-	want := []string{"second retry", "Original request for this retry (inspect saved results before repeating actions):", "data:image/png;base64,aW1hZ2U=", "describe the image", "Saved execution receipt for this retry:\n" + saved, "focus on the bicycle"}
+	want := []string{
+		"second retry", "Original request for this retry (inspect saved results before repeating actions):",
+		contextbuilder.AttachmentFileReference(store.AttachmentPart(image)), "data:image/png;base64,aW1hZ2U=",
+		"describe the image", "Saved execution receipt for this retry:\n" + saved, "focus on the bicycle",
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("retry input: got %q, want %q", got, want)
 	}

@@ -914,6 +914,18 @@ func audioAttachmentsAllowed(cfg provider.ModelConfig) bool {
 	return cfg.Capabilities != nil && cfg.Capabilities.Audio
 }
 
+// AttachmentFileReference identifies a resolved original without disclosing
+// the private storage root. Pasted files keep their existing short alias.
+func AttachmentFileReference(part store.ContentPart) string {
+	key := part.AttachmentKey
+	if part.Origin == attachment.OriginTemp {
+		key = filepath.Base(filepath.FromSlash(key))
+	} else if part.Origin != attachment.OriginUpload || !strings.HasPrefix(key, "sessions/") {
+		return ""
+	}
+	return "File tool scope: temp\nFile tool path: attachments/" + key + "\nRead-only original for Pudding file tools only."
+}
+
 // AttachmentText preserves attachment metadata and file-tool references when
 // projecting a canonical attachment into a model's input.
 func AttachmentText(part store.ContentPart, toolPath, mediaKind string) string {
@@ -949,11 +961,11 @@ func AttachmentText(part store.ContentPart, toolPath, mediaKind string) string {
 		b.WriteString(part.SourcePath)
 		b.WriteByte('\n')
 	}
-	if toolPath != "" && part.Origin == attachment.OriginTemp {
-		b.WriteString("File tool scope: temp\n")
-		b.WriteString("File tool path: ")
-		b.WriteString(filepath.ToSlash(filepath.Join("attachments", filepath.Base(filepath.FromSlash(part.AttachmentKey)))))
-		b.WriteByte('\n')
+	if toolPath != "" {
+		if ref := AttachmentFileReference(part); ref != "" {
+			b.WriteString(ref)
+			b.WriteByte('\n')
+		}
 	}
 	switch mediaKind {
 	case "image":

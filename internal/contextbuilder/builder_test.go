@@ -387,7 +387,10 @@ func TestBuildIncludesAttachmentKeyWhenAvailable(t *testing.T) {
 	if len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "attachmentKey: "+stored.AttachmentKey) || !strings.Contains(req.Messages[0].Text, "displayURL (UI only): "+stored.URL) {
 		t.Fatalf("attachment key metadata missing from fallback: %+v", req.Messages)
 	}
-	if strings.Contains(req.Messages[0].Text, "Local path for tools:") {
+	if !strings.Contains(req.Messages[0].Text, "File tool path: attachments/"+stored.AttachmentKey) {
+		t.Fatalf("missing original file reference: %q", req.Messages[0].Text)
+	}
+	if strings.Contains(req.Messages[0].Text, "Local path for tools:") || strings.Contains(req.Messages[0].Text, home) {
 		t.Fatalf("fallback should not expose managed absolute paths: %q", req.Messages[0].Text)
 	}
 }
