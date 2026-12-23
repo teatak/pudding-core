@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/teatak/pudding-core/internal/attachment"
@@ -20,11 +22,15 @@ func (r *BuiltinRunner) browserOpen(ctx context.Context, call Call) Result {
 		return res
 	}
 	var args struct {
+		browser.TextReadOptions
 		URL    string `json:"url"`
 		TabID  string `json:"tabID"`
 		NewTab bool   `json:"newTab"`
 	}
 	if err := decodeStructToolArgs(call.Args, &args); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
+	if err := args.Validate(); err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
 	if args.NewTab && strings.TrimSpace(args.TabID) != "" {
@@ -54,11 +60,62 @@ func (r *BuiltinRunner) browserOpen(ctx context.Context, call Call) Result {
 	if err != nil {
 		return browserToolError(out, err)
 	}
-	out.Ok = true
-	out.Content = jsonString(map[string]any{"ok": true, "tab": tab})
+	payload := map[string]any{"ok": true, "tab": tab}
 	out.SummaryKind = SummaryReturnedFields
 	out.SummaryCount = 2
+	if args.ReadText {
+		page, err := r.browserReadDocument(ctx, call, tab.ID, args.TextReadOptions, "", "")
+		if err != nil {
+			return browserToolError(out, fmt.Errorf("opened tab %s but could not read it: %w", tab.ID, err))
+		}
+		if err := r.syncBrowserState(ctx, call.SessionID, page.Tab); err != nil {
+			return browserToolError(out, err)
+		}
+		payload["tab"] = page.Tab
+		addBrowserDocumentText(payload, page)
+		out.SummaryKind = SummaryReadChars
+		out.SummaryCount = utf8.RuneCountInString(page.Text)
+	}
+	out.Ok = true
+	out.Content = jsonString(payload)
 	return out
+}
+
+func (r *BuiltinRunner) browserReadDocument(ctx context.Context, call Call, tabID string, read browser.TextReadOptions, windowID, frameID string) (browser.ObserveResult, error) {
+	opts := browser.ObserveOptions{
+		Include: "text", TextMode: "document", WindowID: windowID, FrameID: frameID,
+		MainOnly: read.MainOnly, LinkFilter: read.LinkFilter, MaxTextChars: read.MaxTextChars,
+	}
+	// Navigation can commit before the first render. Only a newly opened, empty
+	// document gets a short grace period. A matched wait reads immediately.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		page, err := r.browser.Observe(ctx, call.SessionID, tabID, opts)
+		if err != nil || call.Name != BrowserOpen || page.Text != "" || time.Now().After(deadline) {
+			return page, err
+		}
+		select {
+		case <-ctx.Done():
+			return browser.ObserveResult{}, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func addBrowserDocumentText(fields map[string]any, page browser.ObserveResult) {
+	fields["text"] = page.Text
+	fields["textChars"] = page.TextChars
+	fields["textMode"] = "document"
+	fields["textOffset"] = page.TextOffset
+	fields["nextTextOffset"] = page.NextTextOffset
+	fields["truncated"] = page.Truncated
+	fields["readyState"] = page.ReadyState
+	if page.WindowID != "" {
+		fields["windowID"] = page.WindowID
+	}
+	if page.FrameID != "" {
+		fields["frameID"] = page.FrameID
+	}
 }
 
 func (r *BuiltinRunner) browserObserve(ctx context.Context, call Call) Result {
@@ -304,18 +361,7 @@ func (r *BuiltinRunner) browserScroll(ctx context.Context, call Call) Result {
 	if err != nil {
 		return browserToolError(out, err)
 	}
-	if err := r.syncBrowserState(ctx, call.SessionID, result.Tab); err != nil {
-		return browserToolError(out, err)
-	}
-	out.Ok = true
-	out.Content = jsonString(map[string]any{"ok": true, "action": result})
-	out.SummaryKind = SummaryReturnedFields
-	out.SummaryCount = 2
-	if text, ok := result.Result["text"].(string); ok {
-		out.SummaryKind = SummaryReadChars
-		out.SummaryCount = utf8.RuneCountInString(text)
-	}
-	return out
+	return r.browserActionResult(ctx, call, out, result)
 }
 
 func (r *BuiltinRunner) browserStatus(ctx context.Context, call Call) Result {
@@ -425,17 +471,39 @@ func (r *BuiltinRunner) browserWait(ctx context.Context, call Call) Result {
 	if res, ok := r.browserReady(call, out); !ok {
 		return res
 	}
-	var args browser.WaitInput
+	var args struct {
+		browser.WaitInput
+		browser.TextReadOptions
+	}
 	if err := decodeStructToolArgs(call.Args, &args); err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
+	if err := args.Validate(); err != nil {
+		return toolJSONError(out, "invalid_arguments", err.Error())
+	}
+	if args.ReadText && (args.Condition == "newTab" || args.Condition == "newWindow") {
+		return toolJSONError(out, "invalid_arguments", "For newTab/newWindow omit readText and observe the chosen target.")
 	}
 	tabID, err := r.browserResolveTabID(ctx, call.SessionID, args.TabID)
 	if err != nil {
 		return browserToolError(out, err)
 	}
-	result, err := r.browser.Wait(ctx, call.SessionID, tabID, args)
+	result, err := r.browser.Wait(ctx, call.SessionID, tabID, args.WaitInput)
 	if err != nil {
 		return browserToolError(out, err)
+	}
+	if args.ReadText {
+		// A CSS wait follows a frame across navigation and returns its new ID.
+		frameID, _ := result.Result["frameID"].(string)
+		if frameID == "" {
+			frameID = args.FrameID
+		}
+		page, err := r.browserReadDocument(ctx, call, tabID, args.TextReadOptions, args.WindowID, frameID)
+		if err != nil {
+			return browserToolError(out, fmt.Errorf("wait matched in tab %s but could not read it: %w", tabID, err))
+		}
+		result.Tab = page.Tab
+		addBrowserDocumentText(result.Result, page)
 	}
 	return r.browserActionResult(ctx, call, out, result)
 }
@@ -448,6 +516,10 @@ func (r *BuiltinRunner) browserActionResult(ctx context.Context, call Call, out 
 	out.Content = jsonString(map[string]any{"ok": true, "action": result})
 	out.SummaryKind = SummaryReturnedFields
 	out.SummaryCount = 2
+	if text, ok := result.Result["text"].(string); ok && (call.Name == BrowserScroll || call.Name == BrowserWait) {
+		out.SummaryKind = SummaryReadChars
+		out.SummaryCount = utf8.RuneCountInString(text)
+	}
 	return out
 }
 

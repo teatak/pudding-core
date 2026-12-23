@@ -467,7 +467,7 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 			}
 			result := map[string]any{"ok": true}
 			if req["readText"] == true {
-				if req["linkFilter"] != "/status/" || req["mainOnly"] != true || req["maxTextChars"] != float64(10) {
+				if req["linkFilter"] != "/status/" || req["mainOnly"] != true || req["maxTextChars"] != float64(10) || req["skipOverlap"] != true {
 					t.Fatalf("lost scroll filters: %+v", req)
 				}
 				result["text"], result["nextTextOffset"] = "First post", 10
@@ -512,7 +512,7 @@ func TestElectronBridgeServiceToolEndpoints(t *testing.T) {
 	if got, err := service.Scroll(context.Background(), "sess_a", "tab_a", ScrollInput{}); err != nil || got.Action != "scroll" {
 		t.Fatalf("unexpected scroll result: got=%+v err=%v", got, err)
 	}
-	read := ScrollInput{ReadText: true, MainOnly: true, LinkFilter: "/status/", MaxTextChars: 10}
+	read := ScrollInput{SkipOverlap: true, TextReadOptions: TextReadOptions{ReadText: true, MainOnly: true, LinkFilter: "/status/", MaxTextChars: 10}}
 	if got, err := service.Scroll(context.Background(), "sess_a", "tab_a", read); err != nil || got.Result["text"] != "First post" || got.Result["nextTextOffset"] != float64(10) {
 		t.Fatalf("lost scroll text or cursor: got=%+v err=%v", got, err)
 	}

@@ -153,25 +153,34 @@ func keepBrowserTabID(observation map[string]json.RawMessage) {
 	}
 }
 
-// Show viewport text unescaped, keeping the scroll outcome and a cursor that
-// observe can continue without moving the page a second time.
-func modelBrowserScroll(content string, ref ResultReference, canRead, mcp bool) (string, bool) {
+// Show the text once, with a cursor that observe can continue without
+// repeating the original open, wait or scroll.
+func modelBrowserInlineText(content string, ref ResultReference, canRead, mcp bool) (string, bool) {
 	var envelope map[string]any
 	if json.Unmarshal([]byte(content), &envelope) != nil {
 		return "", false
 	}
-	action, _ := envelope["action"].(map[string]any)
-	result, _ := action["result"].(map[string]any)
+	owner, result := envelope, envelope
+	if action, ok := envelope["action"].(map[string]any); ok {
+		owner = action
+		result, _ = action["result"].(map[string]any)
+	}
 	text, ok := result["text"].(string)
 	if !ok {
 		return "", false
 	}
 	delete(result, "text")
-	const label = "\nViewport text:\n"
+	label := "\nPage text:\n"
+	if result["textMode"] == "viewport" {
+		label = "\nViewport text:\n"
+	}
 	header := jsonString(envelope) + label
 	if !canRead {
 		return header + text, true
 	}
+	// A scroll can already start after the previously read part of this viewport.
+	offset, _ := result["textOffset"].(float64)
+	start := int(offset)
 	previewHeader := func(next int) string {
 		envelope["result_ref"] = ref
 		envelope["preview_only"] = true
@@ -181,21 +190,21 @@ func modelBrowserScroll(content string, ref ResultReference, canRead, mcp bool) 
 	}
 	if mcp {
 		if len(header) > mcpBrowserTextBytes/2 {
-			tab, _ := action["tab"].(map[string]any)
-			action["tab"] = map[string]any{"id": tab["id"]}
+			tab, _ := owner["tab"].(map[string]any)
+			owner["tab"] = map[string]any{"id": tab["id"]}
 			envelope["result_ref"] = ref
 			header = jsonString(envelope) + label
 		}
-		return mcpBrowserText(header, text, 0, previewHeader), true
+		return mcpBrowserText(header, text, start, previewHeader), true
 	}
 	if utf8.RuneCountInString(header)+utf8.RuneCountInString(text) <= modelResultMaxChars {
 		return header + text, true
 	}
-	budget := modelResultMaxChars - utf8.RuneCountInString(previewHeader(modelResultMaxChars))
+	budget := modelResultMaxChars - utf8.RuneCountInString(previewHeader(start+modelResultMaxChars))
 	if budget <= 0 {
 		return "", false
 	}
-	return previewHeader(budget) + string([]rune(text)[:budget]), true
+	return previewHeader(start+budget) + string([]rune(text)[:budget]), true
 }
 
 // Render the current page of controls together with their DOM context. The

@@ -348,22 +348,43 @@ func TestBrowserObservationPreviewRetainsSelectedOptions(t *testing.T) {
 	}
 }
 
-func TestBrowserScrollModelTextCursor(t *testing.T) {
+func TestBrowserInlineModelTextCursor(t *testing.T) {
 	text := strings.Repeat("骑🚲\n", 6000)
-	raw := jsonString(map[string]any{"ok": true, "action": map[string]any{"action": "scroll", "result": map[string]any{
-		"moved": true, "textMode": "viewport", "text": text, "textOffset": 0, "nextTextOffset": nil,
-	}}})
-	view := ModelResultContent(BrowserScroll, true, raw, "turn", "call", true)
-	header, body, ok := strings.Cut(view, "\nViewport text:\n")
-	if !ok || utf8.RuneCountInString(view) > modelResultMaxChars || !strings.Contains(header, `"result_ref"`) || body == "" || !strings.HasPrefix(text, body) ||
-		!strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, utf8.RuneCountInString(body))) {
-		t.Fatalf("scroll preview must resume at the first unread character: %.300s", view)
-	}
-	view = MCPResultPreview(Result{Name: BrowserScroll, Ok: true, Content: raw, SummaryKind: SummaryReadChars}, ResultReference{"turn", "call"}, true)
-	header, body, ok = strings.Cut(view, "\nViewport text:\n")
-	if !ok || len(view) > mcpBrowserTextBytes || !strings.Contains(header, `"moved":true`) || body == "" || !strings.HasPrefix(text, body) ||
-		!strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, utf8.RuneCountInString(body))) || !strings.Contains(header, `"result_ref"`) {
-		t.Fatalf("MCP scroll lost the outcome or cursor: %.300s", view)
+	for _, tc := range []struct {
+		name, action, mode, label, outcome string
+		offset                             int
+	}{
+		{BrowserScroll, "scroll", "viewport", "\nViewport text:\n", `"moved":true`, 0},
+		{BrowserScroll, "scroll", "viewport", "\nViewport text:\n", `"moved":true`, 947},
+		{BrowserOpen, "", "document", "\nPage text:\n", `"id":"opened"`, 0},
+		{BrowserWait, "wait", "document", "\nPage text:\n", `"matched":true`, 0},
+	} {
+		fields := map[string]any{"textMode": tc.mode, "text": text, "textOffset": tc.offset, "nextTextOffset": nil}
+		envelope := fields
+		if tc.name == BrowserOpen {
+			fields["tab"] = map[string]any{"id": "opened"}
+		} else {
+			if tc.name == BrowserScroll {
+				fields["moved"] = true
+			} else {
+				fields["matched"] = true
+			}
+			envelope = map[string]any{"action": map[string]any{"action": tc.action, "result": fields}}
+		}
+		envelope["ok"] = true
+		raw := jsonString(envelope)
+		native := ModelResultContent(tc.name, true, raw, "turn", "call", true)
+		mcp := MCPResultPreview(Result{Name: tc.name, Ok: true, Content: raw, SummaryKind: SummaryReadChars}, ResultReference{"turn", "call"}, true)
+		if utf8.RuneCountInString(native) > modelResultMaxChars || len(mcp) > mcpBrowserTextBytes {
+			t.Fatalf("%s exceeded preview limit", tc.name)
+		}
+		for _, view := range []string{native, mcp} {
+			header, body, ok := strings.Cut(view, tc.label)
+			if !ok || !strings.Contains(header, tc.outcome) || body == "" || !strings.HasPrefix(text, body) ||
+				!strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, tc.offset+utf8.RuneCountInString(body))) || !strings.Contains(header, `"result_ref"`) {
+				t.Fatalf("%s lost the outcome or cursor: %.300s", tc.name, view)
+			}
+		}
 	}
 }
 

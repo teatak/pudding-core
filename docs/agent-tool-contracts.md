@@ -578,7 +578,8 @@ SVG 几何查询仍不在此工具契约中。
 模型预览如果进一步截短正文，续读位置按模型实际看到的字数计算，原始结果保留原始分页。
 滚动后可用 `textMode=viewport` 仅看当前视口。续读时保持目标和模式一致，内容或视口变化后从头读。
 连续翻屏用 `builtin_browser_scroll` 加 `{"readText":true,"mainOnly":true,"linkFilter":"/status/"}`。滚动结果 `action.result` 同时提供 `moved`、当前视口文字和分页信息，可用 `maxTextChars` 控制长度。
-若 `nextTextOffset` 非空，用 `builtin_browser_observe`、`include=text`、`textMode=viewport` 和相同筛选条件续读当前屏。滚动后如网站仍在加载，可等待目标出现后再读取。
+向下读列表时可加 `skipOverlap=true`，跳过屏首连续读过且未变化的内容。上次须在同一页面用相同的 `mainOnly`、`linkFilter` 读过视口或带链接的正文。新节点即使同名也会保留。默认、向上或横向滚动仍返回完整视口。
+`textOffset` 和 `nextTextOffset` 都从当前完整视口的开头计数。若 `nextTextOffset` 非空，先用 `builtin_browser_observe`、`include=text`、`textMode=viewport`、`textOffset=nextTextOffset` 和相同筛选条件续读当前屏，再滚动。滚动后如网站仍在加载，可等待目标出现后再读取。
 控件单独用 `offset=nextOffset` 翻页。模型预览截短控件树时，`nextOffset` 指向第一个尚未展示的控件，原始结果的分页位置不变。
 控件按可见区域优先排列，滚动后重新从头读取。跨域 iframe 仍需指定 `frameID`。
 原生下拉框的选项不进入正文。默认观察时，10 项以内的 `options` 列出全部选项，超过 10 项的只列出已选项，并返回 `nextOptionOffset=0`。

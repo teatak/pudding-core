@@ -379,20 +379,14 @@ type DragInput struct {
 	Modifiers  []string  `json:"modifiers,omitempty"`
 }
 
-type ScrollInput struct {
-	FrameID      string  `json:"frameID,omitempty"`
-	WindowID     string  `json:"windowID,omitempty"`
-	TabID        string  `json:"tabID,omitempty"`
-	Selector     string  `json:"selector,omitempty"`
-	DeltaX       float64 `json:"deltaX,omitempty"`
-	DeltaY       float64 `json:"deltaY,omitempty"`
-	ReadText     bool    `json:"readText,omitempty"`
-	MainOnly     bool    `json:"mainOnly,omitempty"`
-	LinkFilter   string  `json:"linkFilter,omitempty"`
-	MaxTextChars int     `json:"maxTextChars,omitempty"`
+type TextReadOptions struct {
+	ReadText     bool   `json:"readText,omitempty"`
+	MainOnly     bool   `json:"mainOnly,omitempty"`
+	LinkFilter   string `json:"linkFilter,omitempty"`
+	MaxTextChars int    `json:"maxTextChars,omitempty"`
 }
 
-func (in ScrollInput) Validate() error {
+func (in TextReadOptions) Validate() error {
 	if !in.ReadText && (in.MainOnly || in.LinkFilter != "" || in.MaxTextChars != 0) {
 		return errors.New("mainOnly, linkFilter and maxTextChars require readText")
 	}
@@ -400,6 +394,24 @@ func (in ScrollInput) Validate() error {
 		return errors.New("linkFilter requires a URL substring or *")
 	}
 	return nil
+}
+
+type ScrollInput struct {
+	TextReadOptions
+	SkipOverlap bool    `json:"skipOverlap,omitempty"`
+	FrameID     string  `json:"frameID,omitempty"`
+	WindowID    string  `json:"windowID,omitempty"`
+	TabID       string  `json:"tabID,omitempty"`
+	Selector    string  `json:"selector,omitempty"`
+	DeltaX      float64 `json:"deltaX,omitempty"`
+	DeltaY      float64 `json:"deltaY,omitempty"`
+}
+
+func (in ScrollInput) Validate() error {
+	if in.SkipOverlap && !in.ReadText {
+		return errors.New("skipOverlap requires readText")
+	}
+	return in.TextReadOptions.Validate()
 }
 
 type ActionResult struct {

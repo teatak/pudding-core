@@ -135,7 +135,7 @@ messages（包括工具结果、已交付的提问回答和中断输出）继续
 | `builtin_command_run` | `code` | `{scope:"project", command:string, cwd?, env?, timeout_ms?, background?, tty?}` | 前台返回 `{ok, command, shell, cwd, exitCode, stdout, stderr, ...}`;`background:true` 返回 `{ok, processID, status, running, command, tty, ...}` |
 | `builtin_command_session` | `code` | `{action:"poll"|"write"|"stop", process_id, offset?, max_bytes?, tail_bytes?, wait_ms?, data?}` | poll 返回有界输出与 offset;write 返回 `bytesWritten`;stop 返回终态 |
 | `builtin_browser_observe` | `browser` 插件 | `{tabID?,windowID?,frameID?,include?,query?,mainOnly?,wholeBlock?,linkFilter?,tableIndex?,textMode?,textOffset?,maxTextChars?,offset?,maxElements?,optionOffset?}` | 默认读正文和控件，可指定 `text`、`controls` 或 `table`。文字可限定主区域、附加网址或按完整内容块搜索。关键词先匹配再分页，表格按数据行续读 |
-| `builtin_browser_scroll` | `browser` 插件 | `{tabID?,windowID?,frameID?,selector?,deltaX?,deltaY?,readText?,mainOnly?,linkFilter?,maxTextChars?}` | 默认返回滚动结果，开启 `readText` 后同时返回新视口的文字和分页游标 |
+| `builtin_browser_scroll` | `browser` 插件 | `{tabID?,windowID?,frameID?,selector?,deltaX?,deltaY?,readText?,skipOverlap?,mainOnly?,linkFilter?,maxTextChars?}` | 开启 `readText` 后同时返回视口文字和分页游标，向下滚动时可用 `skipOverlap` 跳过已读的开头 |
 | `builtin_browser_screenshot` | `browser` 插件 | `{tabID?,windowID?,clip?:{x,y,width,height}}` | 默认截取当前视口，局部截图使用视口 CSS 像素，按实际 `captureBounds` 换算点击位置 |
 | `builtin_browser_select` | `browser` 插件 | `{tabID?,selector,label?\|value?}`；label/value 必须且只能选一个，允许空选项值 | 原生单选下拉按精确标签/值选择，返回读回的值；歧义、禁用和不支持的控件明确报错 |
 | `builtin_set_turn_topic` | `chat` | `{title}` | 当前轮主题打点；后续未设置新主题的轮次继承；当前主题上下文含 `startMessageID` 和 `startedAt` 供历史查询 |

@@ -94,7 +94,7 @@ func MCPResultPreview(result Result, ref ResultReference, canRead bool) string {
 	name := NormalizeLegacyContentTool(result.Name)
 	result.Content = modelResultMetadata(name, result.Content)
 	switch name {
-	case BrowserScroll:
+	case BrowserOpen, BrowserWait, BrowserScroll:
 		if result.SummaryKind != SummaryReadChars {
 			return result.Content
 		}
@@ -135,8 +135,8 @@ func modelResultView(name string, ok bool, content string, ref ResultReference, 
 			return tree
 		}
 	}
-	if name == BrowserScroll && ok && strings.Contains(content, `"textMode"`) {
-		if view, formatted := modelBrowserScroll(content, ref, canRead, mcp); formatted {
+	if (name == BrowserOpen || name == BrowserWait || name == BrowserScroll) && ok && strings.Contains(content, `"textMode"`) {
+		if view, formatted := modelBrowserInlineText(content, ref, canRead, mcp); formatted {
 			return view
 		}
 	}

@@ -348,6 +348,9 @@ func TestBuiltinBrowserOpenCanCreateNewTab(t *testing.T) {
 	if fake.blankTabs != 0 || fake.openNewTabURL != "https://new.example" {
 		t.Fatalf("new tab should open its URL atomically: blankTabs=%d openNewTabURL=%q", fake.blankTabs, fake.openNewTabURL)
 	}
+	if fake.observeOptions.Include != "" || payload["text"] != nil {
+		t.Fatal("open should only read text on request")
+	}
 }
 
 func TestBuiltinBrowserOpenOnlyNavigatesAnExplicitTab(t *testing.T) {
@@ -417,6 +420,8 @@ type fakeToolBrowser struct {
 	dialogInput browser.DialogInput
 	keyInput    browser.KeyInput
 	waitInput   browser.WaitInput
+	scrollInput browser.ScrollInput
+	waitFrameID string
 	actionError error
 
 	observation     browser.ObserveResult
@@ -544,6 +549,7 @@ func (f *fakeToolBrowser) Type(context.Context, string, string, browser.TypeInpu
 }
 
 func (f *fakeToolBrowser) Scroll(_ context.Context, _, _ string, in browser.ScrollInput) (browser.ActionResult, error) {
+	f.scrollInput = in
 	result := map[string]any{"moved": true}
 	if in.ReadText {
 		result["text"], result["textMode"] = "🚲 <https://feed.example/status/1>", "viewport"
@@ -552,12 +558,87 @@ func (f *fakeToolBrowser) Scroll(_ context.Context, _, _ string, in browser.Scro
 }
 
 func TestBuiltinBrowserScrollText(t *testing.T) {
-	runner := NewBuiltinRunner(WithBrowser(&fakeToolBrowser{}))
+	fake := &fakeToolBrowser{}
+	runner := NewBuiltinRunner(WithBrowser(fake))
 	res := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserScroll, Args: json.RawMessage(`{"tabID":"tab_1","readText":true,"mainOnly":true,"linkFilter":"/status/"}`)})
 	const body = "🚲 <https://feed.example/status/1>"
 	view := ModelResultContent(BrowserScroll, res.Ok, res.Content, "turn", "read", true)
 	if !res.Ok || res.SummaryKind != SummaryReadChars || res.SummaryCount != len([]rune(body)) || !strings.Contains(view, `"moved":true`) || !strings.HasSuffix(view, body) {
 		t.Fatalf("scroll outcome or inline text lost: %+v %s", res, view)
+	}
+	if fake.scrollInput.SkipOverlap {
+		t.Fatal("scroll should return the full viewport by default")
+	}
+	invalid := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserScroll, Args: json.RawMessage(`{"tabID":"tab_1","skipOverlap":true,"deltaY":123}`)})
+	if invalid.Ok || decodeToolResult(t, invalid)["reason"] != "invalid_arguments" || fake.scrollInput.DeltaY == 123 {
+		t.Fatalf("skipOverlap without readText should fail before scrolling: %+v", invalid)
+	}
+	next := runner.Call(context.Background(), Call{SessionID: "sess_browser", Name: BrowserScroll, Args: json.RawMessage(`{"tabID":"tab_1","readText":true,"skipOverlap":true}`)})
+	if !next.Ok || !fake.scrollInput.SkipOverlap {
+		t.Fatalf("scroll lost skipOverlap: %+v", next)
+	}
+}
+
+func TestBuiltinBrowserOpenAndWaitText(t *testing.T) {
+	const body = "新帖🚲\n<https://feed.example/status/1>"
+	next := len([]rune(body))
+	fake := &fakeToolBrowser{observation: browser.ObserveResult{
+		Text: body, TextChars: next + 20, NextTextOffset: &next, Truncated: true, ReadyState: "complete",
+	}}
+	runner := NewBuiltinRunner(WithBrowser(fake))
+	read := func(name, args string, want browser.ObserveOptions) {
+		t.Helper()
+		res := runner.Call(context.Background(), Call{SessionID: "s", Name: name, Args: json.RawMessage(args)})
+		if !res.Ok || fake.observeOptions != want || res.SummaryKind != SummaryReadChars || res.SummaryCount != next {
+			t.Fatalf("%s read: %+v, options: %+v", name, res, fake.observeOptions)
+		}
+		raw := decodeToolResult(t, res)
+		if name == BrowserWait {
+			raw = raw["action"].(map[string]any)["result"].(map[string]any)
+			if raw["matched"] != true || raw["frameID"] != "current" || raw["windowID"] != "popup" {
+				t.Fatalf("lost matched target: %v", raw)
+			}
+		}
+		if raw["text"] != body || raw["textMode"] != "document" || raw["nextTextOffset"] != float64(next) || raw["truncated"] != true {
+			t.Fatalf("lost document page: %v", raw)
+		}
+		for _, view := range []string{ModelResultContent(name, true, res.Content, "turn", "read", true), MCPResultPreview(res, ResultReference{"turn", "read"}, true)} {
+			if !strings.Contains(view, `"id":"tab_created_1"`) || !strings.HasSuffix(view, "\nPage text:\n"+body) ||
+				strings.Contains(view, "sessionID") || strings.Count(view, "新帖") != 1 {
+				t.Fatalf("unexpected %s model view: %s", name, view)
+			}
+		}
+	}
+	opts := browser.ObserveOptions{Include: "text", TextMode: "document", MainOnly: true, LinkFilter: "/status/", MaxTextChars: next}
+	filters := `"readText":true,"mainOnly":true,"linkFilter":"/status/","maxTextChars":` + strconv.Itoa(next)
+	read(BrowserOpen, `{"url":"https://feed.example/",`+filters+`}`, opts)
+	fake.waitFrameID = "current"
+	opts.WindowID, opts.FrameID = "popup", "current"
+	fake.observation.WindowID, fake.observation.FrameID = opts.WindowID, opts.FrameID
+	read(BrowserWait, `{"tabID":"tab_created_1","windowID":"popup","frameID":"previous","condition":"visible","selector":"article",`+filters+`}`, opts)
+	if fake.createdTabs != 1 || fake.waitInput.FrameID != "previous" || fake.waitInput.TabID != "tab_created_1" {
+		t.Fatalf("wrong wait target: %+v", fake.waitInput)
+	}
+}
+
+func TestBuiltinBrowserDocumentReadRequiresValidRequestAndMatch(t *testing.T) {
+	fake := &fakeToolBrowser{}
+	runner := NewBuiltinRunner(WithBrowser(fake))
+	for _, test := range []struct{ name, args string }{
+		{BrowserOpen, `{"url":"https://feed.example/","mainOnly":true}`},
+		{BrowserWait, `{"tabID":"tab","condition":"text","text":"Ready","linkFilter":"*"}`},
+		{BrowserWait, `{"tabID":"tab","condition":"newWindow","knownIDs":[],"readText":true}`},
+		{BrowserWait, `{"tabID":"tab","condition":"newTab","knownIDs":[],"readText":true}`},
+	} {
+		res := runner.Call(context.Background(), Call{SessionID: "s", Name: test.name, Args: json.RawMessage(test.args)})
+		if res.Ok || decodeToolResult(t, res)["reason"] != "invalid_arguments" || fake.createdTabs != 0 || fake.waitInput.Condition != "" {
+			t.Fatalf("bad options should fail before opening or waiting: %+v", res)
+		}
+	}
+	fake.actionError = context.DeadlineExceeded
+	res := runner.Call(context.Background(), Call{SessionID: "s", Name: BrowserWait, Args: json.RawMessage(`{"tabID":"tab","condition":"text","text":"Ready","readText":true}`)})
+	if res.Ok || decodeToolResult(t, res)["reason"] != "browser_operation_cancelled" || fake.observeOptions.Include != "" {
+		t.Fatalf("failed wait must not read text: %+v", res)
 	}
 }
 
@@ -576,7 +657,11 @@ func (f *fakeToolBrowser) PressKey(_ context.Context, _, tabID string, in browse
 func (f *fakeToolBrowser) Wait(_ context.Context, _, tabID string, in browser.WaitInput) (browser.ActionResult, error) {
 	in.TabID = tabID
 	f.waitInput = in
-	return browser.ActionResult{Action: "wait", Result: map[string]any{"matched": true}}, f.actionError
+	result := map[string]any{"matched": true}
+	if f.waitFrameID != "" {
+		result["frameID"] = f.waitFrameID
+	}
+	return browser.ActionResult{Action: "wait", Result: result}, f.actionError
 }
 
 func TestBuiltinBrowserKeyAndWait(t *testing.T) {
@@ -589,6 +674,9 @@ func TestBuiltinBrowserKeyAndWait(t *testing.T) {
 	wait := runner.Call(context.Background(), Call{SessionID: "session", Name: BrowserWait, Args: json.RawMessage(`{"tabID":"tab","condition":"text","text":"Saved","timeoutMs":500}`)})
 	if !wait.Ok || fake.waitInput.Condition != "text" || fake.waitInput.Text != "Saved" || fake.waitInput.TimeoutMS == nil || *fake.waitInput.TimeoutMS != 500 {
 		t.Fatalf("wait input lost: %+v %+v", wait, fake.waitInput)
+	}
+	if fake.observeOptions.Include != "" || wait.SummaryKind != SummaryReturnedFields {
+		t.Fatal("wait should only read text on request")
 	}
 	for _, condition := range []string{"enabled", "disabled", "checked", "unchecked", "expanded", "collapsed", "value", "valueChanged"} {
 		args := map[string]any{"tabID": "tab", "selector": "#field", "condition": condition}

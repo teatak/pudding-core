@@ -389,6 +389,7 @@ const filePatchBatchExample = `{"files":[{"path":"a","hunks":[{"old_text":"x","n
 const filePatchHunkSchema = `{"type":"object","properties":{"start_line":{"type":"integer","minimum":1,"description":"Optional 1-based line hint; required only to insert without old_text or when relocate=false."},"relocate":{"type":"boolean","default":true,"description":"Relocate unique exact text."},"old_text":{"type":"string","description":"Exact original lines to replace; empty inserts at start_line."},"new_text":{"type":"string","description":"Replacement text; empty deletes."},"old_lines":{"type":"array","items":{"type":"string"},"description":"Line array alternative to old_text."},"new_lines":{"type":"array","items":{"type":"string"},"description":"Line array alternative to new_text."}},"additionalProperties":false}`
 
 func builtinRunnerDefinitions() []provider.ToolDef {
+	const browserReadTextProperties = `,"readText":{"type":"boolean","description":"Enables mainOnly, linkFilter and maxTextChars as in observe."},"mainOnly":{"type":"boolean"},"linkFilter":{"type":"string","minLength":1},"maxTextChars":{"type":"integer"}`
 	return []provider.ToolDef{
 		{
 			Name:        TimeGetCurrent,
@@ -628,8 +629,8 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 		},
 		{
 			Name:        BrowserOpen,
-			Description: "Open a URL in a new background tab by default. Pass tabID only to navigate a specific existing tab. Use the returned tabID for subsequent actions.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"URL to open. http and https are supported; scheme defaults to https. file:// is allowed only for an existing regular file inside the current session project."},"tabID":{"type":"string","description":"Existing tab ID returned by builtin_browser_status."},"newTab":{"type":"boolean","description":"Create a new tab before opening the URL."}},"required":["url"],"additionalProperties":false}`),
+			Description: "Open in a new background tab unless tabID is given. Reuse the returned tabID. readText includes initial document text.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"HTTP(S), default HTTPS. file:// requires an existing regular file in the session project."},"tabID":{"type":"string","description":"Existing tab from status."},"newTab":{"type":"boolean","description":"Omit tabID if true."}` + browserReadTextProperties + `},"required":["url"],"additionalProperties":false}`),
 			Capability:  store.ModeWork,
 		},
 		{
@@ -688,8 +689,8 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 		},
 		{
 			Name:        BrowserScroll,
-			Description: "Scroll the center container, chaining at its boundary, or target a selector. moved=false can indicate an edge. Set readText to read the resulting viewport in this call.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"windowID":{"type":"string","description":"Observed popup."},"frameID":{"type":"string","description":"Observed frame."},"tabID":{"type":"string","description":"Required with multiple tabs."},"selector":{"type":"string","description":"Optional scrollContainers selector from observe, or unique CSS selector."},"deltaX":{"type":"number","description":"Horizontal pixels."},"deltaY":{"type":"number","description":"Vertical pixels, default 600 if both deltas zero."},"readText":{"type":"boolean","description":"Enables mainOnly, linkFilter and maxTextChars as in observe."},"mainOnly":{"type":"boolean"},"linkFilter":{"type":"string","minLength":1},"maxTextChars":{"type":"integer"}},"additionalProperties":false}`),
+			Description: "Scroll the center container, chaining at its boundary, or target a selector. moved=false can indicate an edge. readText includes viewport text.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"windowID":{"type":"string","description":"Observed popup."},"frameID":{"type":"string","description":"Observed frame."},"tabID":{"type":"string","description":"Required with multiple tabs."},"selector":{"type":"string","description":"Optional scrollContainers selector from observe, or unique CSS selector."},"deltaX":{"type":"number","description":"Horizontal pixels."},"deltaY":{"type":"number","description":"Vertical pixels, default 600 if both deltas zero."},"skipOverlap":{"type":"boolean","description":"With readText, skip unchanged leading blocks from the previous read when scrolling down."}` + browserReadTextProperties + `},"additionalProperties":false}`),
 			Capability:  store.ModeWork,
 		},
 		{
@@ -732,8 +733,8 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 
 		{
 			Name:        BrowserWait,
-			Description: "Wait without sending input. Element states need a selector; text/textAbsent need rendered text; url/urlChanged need the exact target/previous URL. Use CSS for nodes that may be replaced; visible/hidden/text/textAbsent accept multi-match CSS selectors (any match for visible/text, all hidden or absent for hidden/textAbsent), while state waits require one unique element. Mixed checkboxes match neither boolean state. Timeout defaults to 5 s.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"windowID":{"type":"string","description":"Observed popup; omit for main tab."},"frameID":{"type":"string","description":"Observed frame; omit for top document."},"tabID":{"type":"string"},"condition":{"type":"string","enum":["visible","hidden","enabled","disabled","checked","unchecked","expanded","collapsed","value","valueChanged","text","textAbsent","url","urlChanged","newTab","newWindow"]},"selector":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"url":{"type":"string","minLength":1},"value":{"type":"string","description":"Exact expected or complete previous value. Empty allowed; password/file fields unsupported."},"knownIDs":{"type":"array","maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1},"description":"newTab/newWindow require IDs collected before the action ([] if none); optional exact url filter."},"timeoutMs":{"type":"integer","minimum":1,"maximum":15000}},"required":["condition"],"additionalProperties":false}`),
+			Description: "Wait without input (default 5 s). readText includes document text on match except newTab/newWindow. Use CSS for replaceable nodes. For multiple CSS matches, visible/text require any, hidden/textAbsent all. Text must be rendered. Other element states require a unique selector. Mixed checkboxes match neither boolean. url/urlChanged need exact target/previous URL.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"windowID":{"type":"string","description":"Observed popup; omit for main tab."},"frameID":{"type":"string","description":"Observed frame; omit for top document."},"tabID":{"type":"string"},"condition":{"type":"string","enum":["visible","hidden","enabled","disabled","checked","unchecked","expanded","collapsed","value","valueChanged","text","textAbsent","url","urlChanged","newTab","newWindow"]},"selector":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"url":{"type":"string","minLength":1},"value":{"type":"string","description":"Exact expected or complete previous value. Empty allowed; password/file fields unsupported."},"knownIDs":{"type":"array","maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1},"description":"newTab/newWindow require IDs collected before the action ([] if none); optional exact url filter."},"timeoutMs":{"type":"integer","minimum":1,"maximum":15000}` + browserReadTextProperties + `},"required":["condition"],"additionalProperties":false}`),
 			Capability:  store.ModeWork,
 		},
 		{
