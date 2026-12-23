@@ -122,7 +122,16 @@ func TestBuiltinBrowserDownloadsOwnershipAndBaseline(t *testing.T) {
 	if !result.Ok || fake.owner != "owner" || fake.downloadInput.TabID != "closed" || fake.downloadInput.KnownIDs == nil || len(*fake.downloadInput.KnownIDs) != 0 || fake.downloadInput.WindowID == nil || *fake.downloadInput.WindowID != "popup" {
 		t.Fatalf("download scope lost %+v %+v", result, fake)
 	}
-	if !strings.Contains(result.Content, "/downloads/result.txt") {
-		t.Fatal("completed path omitted")
+	if !strings.Contains(result.Content, "/downloads/result.txt") || !strings.Contains(result.Content, `"sessionID":"owner"`) {
+		t.Fatal("stored download lost its completed path or owner")
+	}
+	for path, view := range map[string]string{
+		"native": ModelResultContent(result.Name, result.Ok, result.Content, "turn", "call", true),
+		"mcp":    MCPResultPreview(result, ResultReference{"turn", "call"}, true),
+	} {
+		if strings.Contains(view, `"sessionID"`) || !strings.Contains(view, `"id":"file"`) ||
+			!strings.Contains(view, `"state":"completed"`) || !strings.Contains(view, "/downloads/result.txt") {
+			t.Fatalf("%s: expected the completed download without its session ID: %s", path, view)
+		}
 	}
 }

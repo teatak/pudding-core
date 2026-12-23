@@ -108,6 +108,7 @@ func TestBuiltinBrowserScreenshotClip(t *testing.T) {
 		Tab:  browser.TabSnapshot{ID: "tab_1", SessionID: "sess_browser"},
 		MIME: "image/png", DataBase64: base64.StdEncoding.EncodeToString(imageData.Bytes()),
 		Width: 240, Height: 120, CaptureBounds: clip, ViewportWidth: 1252, ViewportHeight: 994, DeviceScaleFactor: 2,
+		ObservationID: "clip-1",
 	}}
 	runner := NewBuiltinRunner(WithHomeDir(t.TempDir()), WithBrowser(fake))
 	call := Call{SessionID: "sess_browser", Name: BrowserScreenshot, Args: json.RawMessage(`{"tabID":"tab_1","clip":{"x":48,"y":36,"width":0,"height":60}}`)}
@@ -123,6 +124,22 @@ func TestBuiltinBrowserScreenshotClip(t *testing.T) {
 	bounds := payload["captureBounds"].(map[string]any)
 	if bounds["x"] != clip.X || bounds["y"] != clip.Y || payload["modelWidth"] != float64(240) || payload["modelHeight"] != float64(120) {
 		t.Fatalf("lost region origin or native detail: %+v", payload)
+	}
+	for path, view := range map[string]string{
+		"native": ModelResultContent(res.Name, res.Ok, res.Content, "turn", "call", true),
+		"mcp":    MCPResultPreview(res, ResultReference{"turn", "call"}, true),
+	} {
+		fields := decodeToolResult(t, Result{Content: view})
+		hint, _ := fields["coordinateHint"].(string)
+		if fields["exportHint"] != nil || len(hint) >= len(payload["coordinateHint"].(string)) ||
+			!strings.Contains(hint, "captureBounds") || !strings.Contains(hint, "modelWidth") || !strings.Contains(hint, "modelHeight") {
+			t.Fatalf("%s: expected compact coordinate guidance: %s", path, view)
+		}
+		for _, key := range []string{"captureBounds", "modelWidth", "modelHeight", "observationID", "attachmentKey", "exportTool"} {
+			if jsonString(fields[key]) != jsonString(payload[key]) {
+				t.Fatalf("%s: screenshot changed %s: %s", path, key, view)
+			}
+		}
 	}
 }
 

@@ -10,28 +10,99 @@ import (
 	"github.com/teatak/pudding-core/internal/modeloutput"
 )
 
-func TestBrowserModelViewOmitsOnlyTabIconsBeforeBudgeting(t *testing.T) {
+func TestBrowserModelViewCompactsTabMetadataBeforeBudgeting(t *testing.T) {
 	icon := "data:image/png;base64," + strings.Repeat("A", modelResultMaxChars)
-	tab := `{"id":"target","url":"https://example.org","faviconURL":"` + icon + `"}`
+	tab := `{"id":"target","url":"https://example.org","title":"https://example.org","canGoBack":true,
+		"sessionID":"session","targetID":"webContents:1","createdAt":"start","updatedAt":"latest","mode":"webview","faviconURL":"` + icon + `"}`
 	for _, tc := range []struct{ name, raw, keep string }{
 		{BrowserOpen, `{"tab":` + tab + `}`, `"url":"https://example.org"`},
 		{BrowserStatus, `{"tabs":[` + tab + `,{"id":"next","faviconURL":"https://example.org/icon"}]}`, `"id":"next"`},
 		{BrowserClose, `{"tabs":[` + tab + `],"closed":1}`, `"closed":1`},
 		{BrowserObserve, `{"observation":{"tab":` + tab + `,"text":"old page"}}`, `"text":"old page"`},
-		{BrowserScreenshot, `{"tab":` + tab + `,"width":480,"height":320,"attachmentKey":"original"}`, `"attachmentKey":"original"`},
+		{BrowserScreenshot, `{"tab":` + tab + `,"windowID":"","width":480,"height":320,"attachmentKey":"original"}`, `"attachmentKey":"original"`},
 		{BrowserClick, `{"action":{"tab":` + tab + `,"result":{"faviconURL":"page value","n":9007199254740993}}}`, `"result":{"faviconURL":"page value","n":9007199254740993}`},
 	} {
 		for _, canRead := range []bool{true, false} {
-			view := ModelResultContent(tc.name, true, tc.raw, "turn", "call", canRead)
-			if strings.Contains(view, "data:image") || strings.Contains(view, "https://example.org/icon") || strings.Contains(view, "preview_only") ||
-				!strings.Contains(view, `"id":"target"`) || !strings.Contains(view, tc.keep) {
-				t.Fatalf("%s canRead=%v unexpected view: %.200s", tc.name, canRead, view)
+			for path, view := range map[string]string{
+				"native": ModelResultContent(tc.name, true, tc.raw, "turn", "call", canRead),
+				"mcp":    MCPResultPreview(Result{Name: tc.name, Ok: true, Content: tc.raw}, ResultReference{"turn", "call"}, canRead),
+			} {
+				if strings.Contains(view, "data:image") || strings.Contains(view, "https://example.org/icon") || strings.Contains(view, "preview_only") ||
+					strings.Contains(view, `"sessionID"`) || strings.Contains(view, `"targetID"`) || strings.Contains(view, `"windowID":""`) ||
+					strings.Count(view, "https://example.org") != 1 || !strings.Contains(view, `"canGoBack":true`) ||
+					!strings.Contains(view, `"id":"target"`) || !strings.Contains(view, tc.keep) {
+					t.Fatalf("%s %s canRead=%v unexpected view: %.200s", path, tc.name, canRead, view)
+				}
+				for _, key := range []string{`"createdAt"`, `"updatedAt"`, `"mode"`} {
+					if strings.Contains(view, key) != (tc.name == BrowserStatus) {
+						t.Fatalf("%s %s should only show %s in status: %s", path, tc.name, key, view)
+					}
+				}
 			}
 		}
 	}
 	raw := `{"tab":` + tab + `}`
 	if ModelResultContent(HistoryGetMessage, true, raw, "turn", "call", true) != raw || ModelResultContent(WebFetch, true, raw, "", "", false) != raw {
 		t.Fatal("readback or unrelated tool data changed")
+	}
+	for _, name := range []string{HistoryGetMessage, WebFetch} {
+		if MCPResultPreview(Result{Name: name, Ok: true, Content: raw}, ResultReference{"turn", "call"}, true) != raw {
+			t.Fatalf("%s: MCP readback or unrelated tool data changed", name)
+		}
+	}
+}
+
+func TestBrowserActionModelViewKeepsDistinctOutcomes(t *testing.T) {
+	view := func(name, result string) string {
+		raw := `{"ok":true,"action":{"tab":{"id":"tab","url":"https://host/"},"result":` + result + `}}`
+		return ModelResultContent(name, true, raw, "turn", "call", true)
+	}
+	wait := view(BrowserWait, `{"matched":true,"url":"https://host/"}`)
+	if strings.Count(wait, "https://host/") != 1 || !strings.Contains(wait, `"matched":true`) {
+		t.Fatalf("expected one URL and the wait outcome: %s", wait)
+	}
+	frame := view(BrowserWait, `{"frameID":"child","windowID":"popup","url":"https://child/"}`)
+	for _, want := range []string{"https://host/", "https://child/", `"frameID":"child"`, `"windowID":"popup"`} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("wait lost %s: %s", want, frame)
+		}
+	}
+	const point = `{"ok":true,"x":0,"y":42,"cursorX":0,"cursorY":42,"windowID":"","frameID":"","delivered":true,"effect":"unverified"}`
+	for _, name := range []string{BrowserClick, BrowserHover} {
+		got := view(name, point)
+		if strings.Count(got, `"ok":true`) != 1 || strings.Contains(got, "cursor") || strings.Contains(got, "windowID") || strings.Contains(got, "frameID") ||
+			!strings.Contains(got, `"x":0`) || !strings.Contains(got, `"y":42`) || !strings.Contains(got, `"delivered":true`) || !strings.Contains(got, `"effect":"unverified"`) {
+			t.Fatalf("%s should keep one point and the delivery outcome: %s", name, got)
+		}
+	}
+	scroll := view(BrowserScroll, `{"moved":false,"x":0,"y":42,"cursorX":0,"cursorY":42}`)
+	if !strings.Contains(scroll, `"cursorY":42`) || !strings.Contains(scroll, `"y":42`) || !strings.Contains(scroll, `"moved":false`) {
+		t.Fatalf("scroll position and pointer location are independent: %s", scroll)
+	}
+}
+
+func TestBrowserModelObservationDeduplicatesPageAndSelectors(t *testing.T) {
+	const raw = `{"ok":true,"observation":{
+		"tab":{"id":"tab","url":"https://host/","title":"Inbox"},"url":"https://host/","title":"Inbox","windows":[],
+		"frames":[{"frameID":"root","main":true,"url":"https://host/","name":"","parentFrameID":""},
+			{"frameID":"child","main":false,"parentFrameID":"root","name":"editor","url":"https://embed/"}],
+		"scrollContainers":[{"ref":"scroller","selector":"scroller"},{"ref":"panel","selector":"#panel"}],
+		"elements":[{"index":0,"ref":"field","selector":"field","tag":"input","value":""}],
+		"controlTree":[{"depth":0,"elementIndex":0}],"text":"Body","nextOffset":null}}`
+	view := MCPResultPreview(Result{Name: BrowserObserve, Ok: true, Content: raw}, ResultReference{"turn", "call"}, true)
+	for _, once := range []string{"https://host/", "Inbox", `"scroller"`, `"field"`} {
+		if strings.Count(view, once) != 1 {
+			t.Fatalf("expected one copy of %s: %s", once, view)
+		}
+	}
+	for _, want := range []string{`"id":"tab"`, `"frameID":"root"`, `"frameID":"child"`, `"parentFrameID":"root"`, "https://embed/", `"name":"editor"`,
+		`"ref":"scroller"`, `"selector":"#panel"`, `"ref":"field"`, `"value":""`, `"nextOffset":null`, "Body"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("lost %s: %s", want, view)
+		}
+	}
+	if strings.Contains(view, `"windows"`) || strings.Contains(view, `"parentFrameID":""`) || strings.Contains(view, `"name":""`) {
+		t.Fatalf("empty frame metadata: %s", view)
 	}
 }
 
@@ -84,6 +155,62 @@ func TestBrowserObservationModelFilters(t *testing.T) {
 	view = ModelResultContent(BrowserObserve, true, strings.Replace(controls, "#order", "btn", 1), "turn", "call", true)
 	if strings.Count(view, `"btn"`) != 1 || !strings.Contains(view, `"ref":"btn"`) {
 		t.Fatalf("expected one usable ref: %s", view)
+	}
+}
+
+func TestBrowserTextLeavesFrameDiscoveryToControls(t *testing.T) {
+	const raw = `{"ok":true,"observation":{"include":"text","tab":{"id":"tab","title":"Parent"},"windowID":"popup","frameID":"child","frames":[{"frameID":"child","url":"https://embed.example/"}],"unavailableFrames":["https://other.example/"],"title":"Child","url":"https://page.example/","text":"Body","textOffset":0,"nextTextOffset":null,"textMode":"document","elements":[]}}`
+	view := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
+	for _, field := range []string{`"id":"tab"`, `"frameID":"child"`, `"windowID":"popup"`, "Child", "https://page.example/", "Body", "result_ref"} {
+		if !strings.Contains(view, field) {
+			t.Fatalf("lost %s in text view: %s", field, view)
+		}
+	}
+	if strings.Contains(view, "Parent") || strings.Contains(view, `"frames"`) || strings.Contains(view, "unavailableFrames") {
+		t.Fatalf("text view repeated tab or frame metadata: %s", view)
+	}
+	controls := strings.Replace(raw, `"include":"text"`, `"include":"controls"`, 1)
+	view = MCPResultPreview(Result{Name: BrowserObserve, Ok: true, Content: controls}, ResultReference{"turn", "call"}, true)
+	if !strings.Contains(view, "https://embed.example/") || !strings.Contains(view, "https://other.example/") ||
+		!strings.Contains(view, "Parent") || !strings.Contains(view, "Child") {
+		t.Fatalf("frame discovery lost: %s", view)
+	}
+}
+
+func TestMCPBrowserTextPages(t *testing.T) {
+	ref := ResultReference{"turn", "call"}
+	// Shorter than the native character limit, but too large for one MCP response.
+	text := []rune(strings.Repeat("read 骑🚲\n", 1100))
+	const start = 9876
+	observation := map[string]any{"include": "text", "elements": []any{}, "tab": map[string]any{"id": "tab"},
+		"query": "read", "wholeBlock": true, "textMode": "document", "nextTextOffset": nil,
+		"textOffset": start, "text": string(text), "textChars": start + len(text)}
+	raw := func() string { return jsonString(map[string]any{"ok": true, "observation": observation}) }
+	if !strings.HasSuffix(ModelResultContent(BrowserObserve, true, raw(), "turn", "call", true), string(text)) ||
+		!strings.HasSuffix(MCPResultPreview(Result{Name: BrowserObserve, Ok: true, Content: raw()}, ref, false), string(text)) {
+		t.Fatal("MCP byte limit applied to a native or unbounded read")
+	}
+	for _, url := range []string{"https://example.org/", "https://example.org/?" + strings.Repeat("a", 10000)} {
+		observation["url"] = url
+		offset := start
+		for offset < start+len(text) {
+			observation["textOffset"] = offset
+			observation["text"] = string(text[offset-start:])
+			page := MCPResultPreview(Result{Name: BrowserObserve, Ok: true, Content: raw()}, ref, true)
+			header, body, ok := strings.Cut(page, "\nMatching blocks:\n")
+			if !ok || body == "" || len(page) > mcpBrowserTextBytes || !strings.Contains(header, `"id":"tab"`) ||
+				!strings.Contains(header, `"result_ref"`) || !strings.HasPrefix(observation["text"].(string), body) {
+				t.Fatalf("invalid page at %d (%d bytes): %.260s", offset, len(page), page)
+			}
+			offset += utf8.RuneCountInString(body)
+			if offset == start+len(text) {
+				if !strings.Contains(header, `"nextTextOffset":null`) {
+					t.Fatalf("missing final cursor: %s", header)
+				}
+			} else if !strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, offset)) || !strings.Contains(header, `"truncated":true`) {
+				t.Fatalf("cursor must follow the last visible character: %s", header)
+			}
+		}
 	}
 }
 
@@ -231,6 +358,12 @@ func TestBrowserScrollModelTextCursor(t *testing.T) {
 	if !ok || utf8.RuneCountInString(view) > modelResultMaxChars || !strings.Contains(header, `"result_ref"`) || body == "" || !strings.HasPrefix(text, body) ||
 		!strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, utf8.RuneCountInString(body))) {
 		t.Fatalf("scroll preview must resume at the first unread character: %.300s", view)
+	}
+	view = MCPResultPreview(Result{Name: BrowserScroll, Ok: true, Content: raw, SummaryKind: SummaryReadChars}, ResultReference{"turn", "call"}, true)
+	header, body, ok = strings.Cut(view, "\nViewport text:\n")
+	if !ok || len(view) > mcpBrowserTextBytes || !strings.Contains(header, `"moved":true`) || body == "" || !strings.HasPrefix(text, body) ||
+		!strings.Contains(header, fmt.Sprintf(`"nextTextOffset":%d`, utf8.RuneCountInString(body))) || !strings.Contains(header, `"result_ref"`) {
+		t.Fatalf("MCP scroll lost the outcome or cursor: %.300s", view)
 	}
 }
 

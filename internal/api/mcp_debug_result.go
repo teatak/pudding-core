@@ -126,7 +126,7 @@ func (s *Server) externalScreenshotContent(sessionID string, result tool.Result)
 	} else {
 		metadata["localImagePath"] = path
 		metadata["localImageFolder"] = filepath.Dir(filepath.Dir(path))
-		metadata["exportHint"] = "If the image is not visible inline, use your own image reader on the file path supplied by your client or on localImagePath. Use read_file in Antigravity. In Gemini App, connect localImageFolder in Task mode and use view_file. For browser coordinates using localImagePath, use the original width and height with captureBounds."
+		metadata["exportHint"] = "If needed, open localImagePath with read_file (Antigravity) or view_file (Gemini App Task mode, connect localImageFolder). Map original pixels using width/height and captureBounds."
 	}
 	data, err := json.Marshal(metadata)
 	return string(data), err

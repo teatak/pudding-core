@@ -1163,6 +1163,61 @@ func (f *mcpScreenshotBrowser) Screenshot(ctx context.Context, sessionID, tabID 
 	return result, err
 }
 
+func TestExternalMCPBrowserTabMetadataStaysInHistory(t *testing.T) {
+	managed := &fakeBrowserService{tabs: make(map[string]browser.TabSnapshot)}
+	fixture := newDebugMCPTestServer(t, tool.WithBrowser(managed))
+	ctx := context.Background()
+	const id = "browser-icons"
+	if err := fixture.store.CreateSession(ctx, &store.Session{ID: id, Provider: "mock", Model: "mock-model",
+		ActiveMode: store.ModeWork, ModeLease: store.ModeLeaseSession, LoadedPluginIDs: []string{"browser"}}); err != nil {
+		t.Fatal(err)
+	}
+	tab := managed.create(id, "feed")
+	tab.FaviconURL = "data:image/png;base64," + debugMCPTestPNG
+	tab.TargetID = "webContents:17"
+	managed.tabs[tab.ID] = tab
+	post := externalMCPPostForTest(t, fixture.server.URL)
+	invite := post("/sessions/"+id+"/mcp-agents", "", nil, 201)["invite"]
+	credential := post("/agent-mcp/connect", "", map[string]any{"invite": invite, "name": "Example Agent"}, 200)["credential"].(string)
+	turnID := post("/agent-mcp/begin", credential, map[string]string{"task": "Read feed"}, 200)["turnID"].(string)
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{tool.BrowserOpen, map[string]any{"tabID": tab.ID, "url": "https://example.org/feed"}, "https://example.org/feed"},
+		{tool.BrowserStatus, map[string]any{}, `"tab_count":1`},
+		{tool.BrowserScroll, map[string]any{"tabID": tab.ID, "deltaY": 80}, `"y":80`},
+	} {
+		reply := post("/agent-mcp/call", credential, map[string]any{"turnID": turnID, "tool": tc.name, "arguments": tc.args}, 200)
+		content := reply["content"].([]any)[0].(map[string]any)["text"].(string)
+		if reply["isError"] == true || strings.Contains(content, "faviconURL") || strings.Contains(content, debugMCPTestPNG) ||
+			strings.Contains(content, `"targetID"`) || strings.Contains(content, `"sessionID"`) || strings.Contains(content, `"createdAt"`) != (tc.name == tool.BrowserStatus) ||
+			!strings.Contains(content, `"id":"feed"`) || !strings.Contains(content, tc.want) {
+			t.Errorf("%s must keep the target and outcome without internal tab metadata", tc.name)
+		}
+	}
+	post("/agent-mcp/end", credential, map[string]string{"turnID": turnID}, 200)
+	turn, err := fixture.store.GetConversationTurn(ctx, id, turnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var originals int
+	for _, msg := range turn.Messages {
+		for _, part := range msg.Parts {
+			if part.Type == store.ContentPartToolResult && strings.Contains(part.Content, tab.FaviconURL) {
+				if !strings.Contains(part.Content, tab.TargetID) || !strings.Contains(part.Content, `"sessionID":"browser-icons"`) || !strings.Contains(part.Content, `"createdAt"`) {
+					t.Fatalf("%s: stored tab lost metadata", part.Name)
+				}
+				originals++
+			}
+		}
+	}
+	if originals != 3 {
+		t.Fatalf("stored %d original tab snapshots with icons, want 3", originals)
+	}
+}
+
 func TestExternalMCPBrowserScreenshotProvidesLocalFallback(t *testing.T) {
 	const width, height = 1920, 1080
 	var original bytes.Buffer
@@ -1189,6 +1244,8 @@ func TestExternalMCPBrowserScreenshotProvidesLocalFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		tab := managed.create(id, id+"-tab")
+		tab.FaviconURL = "https://example.org/icon.png"
+		managed.tabs[tab.ID] = tab
 		invite := post("/sessions/"+id+"/mcp-agents", "", nil, 201)["invite"]
 		credential := post("/agent-mcp/connect", "", map[string]any{"invite": invite, "name": "Example Agent"}, 200)["credential"].(string)
 		turn := post("/agent-mcp/begin", credential, map[string]string{"task": "Capture a browser screenshot"}, 200)["turnID"].(string)
@@ -1211,10 +1268,15 @@ func TestExternalMCPBrowserScreenshotProvidesLocalFallback(t *testing.T) {
 			Path          string `json:"localImagePath"`
 			Folder        string `json:"localImageFolder"`
 			ExportError   string `json:"localImageExportError"`
+			ExportHint    string `json:"exportHint"`
 			ModelWidth    int    `json:"modelWidth"`
 			ModelHeight   int    `json:"modelHeight"`
 		}
-		if err := json.Unmarshal([]byte(blocks[0].(map[string]any)["text"].(string)), &metadata); err != nil {
+		text := blocks[0].(map[string]any)["text"].(string)
+		if strings.Contains(text, "faviconURL") || !strings.Contains(text, tab.ID) {
+			t.Fatal("screenshot metadata must keep the tab ID without its icon")
+		}
+		if err := json.Unmarshal([]byte(text), &metadata); err != nil {
 			t.Fatal(err)
 		}
 		block := blocks[1].(map[string]any)
@@ -1229,13 +1291,18 @@ func TestExternalMCPBrowserScreenshotProvidesLocalFallback(t *testing.T) {
 			if block["data"] != debugMCPTestPNG {
 				t.Fatal("small screenshot did not retain its original inline bytes")
 			}
-			if metadata.ExportError == "" || metadata.Path != "" {
+			if metadata.ExportError == "" || metadata.Path != "" || metadata.ExportHint != "" {
 				t.Fatalf("expected the inline image with a visible export error, got %+v", metadata)
 			}
 		} else {
 			savedPath = filepath.Join(folder, id, filepath.Base(metadata.AttachmentKey))
 			if metadata.Path != savedPath || metadata.Folder != folder || metadata.ExportError != "" {
 				t.Fatalf("unexpected fallback metadata: %+v", metadata)
+			}
+			for _, key := range []string{"localImagePath", "localImageFolder", "read_file", "view_file", "captureBounds"} {
+				if !strings.Contains(metadata.ExportHint, key) {
+					t.Fatalf("local image guidance lost %s: %s", key, metadata.ExportHint)
+				}
 			}
 			data, err := os.ReadFile(savedPath)
 			if err != nil || !bytes.Equal(data, original.Bytes()) {

@@ -81,13 +81,45 @@ func MCPListPreview(result Result, ref ResultReference) string {
 	return result.Content
 }
 
-// modelResultJSON builds a deterministic model-only view. Canonical history
+// Compact browser metadata before native and MCP previews measure their budgets.
+func modelResultMetadata(name, content string) string {
+	if id, _ := BuiltinPluginIDForTool(name); id == plugin.BuiltinBrowserID {
+		return modelBrowserMetadata(name, content)
+	}
+	return content
+}
+
+// MCPResultPreview formats a successful direct tool call after history is saved.
+func MCPResultPreview(result Result, ref ResultReference, canRead bool) string {
+	name := NormalizeLegacyContentTool(result.Name)
+	result.Content = modelResultMetadata(name, result.Content)
+	switch name {
+	case BrowserScroll:
+		if result.SummaryKind != SummaryReadChars {
+			return result.Content
+		}
+		fallthrough
+	case ComputerListApps, ComputerObserve, BrowserObserve, FilePatch:
+		return modelResultView(name, true, result.Content, ref, canRead, true)
+	case FileSearch, CommandSession, HistoryGetMessage:
+		// Search and command polling have their own presentation. Explicit
+		// history readback must keep the requested original data.
+		return result.Content
+	}
+	if canRead && result.SummaryKind == SummaryReturnedItems {
+		return MCPListPreview(result, ref)
+	}
+	return result.Content
+}
+
+func modelResultJSON(name string, ok bool, content, turnID, callID string, canRead bool) string {
+	return modelResultView(name, ok, modelResultMetadata(name, content), ResultReference{TurnID: turnID, CallID: callID}, canRead, false)
+}
+
+// modelResultView builds a deterministic model-only view. Canonical history
 // and UI results remain unchanged. Only shorten results when a reader is in the
 // request's tool set; skill instructions and explicit readback pages stay intact.
-func modelResultJSON(name string, ok bool, content, turnID, callID string, canRead bool) string {
-	if id, _ := BuiltinPluginIDForTool(name); id == plugin.BuiltinBrowserID {
-		content = modelBrowserTabMetadata(content)
-	}
+func modelResultView(name string, ok bool, content string, ref ResultReference, canRead, mcp bool) string {
 	if name == BrowserScreenshot && ok {
 		content = modelBrowserScreenshotResult(content)
 	}
@@ -97,15 +129,14 @@ func modelResultJSON(name string, ok bool, content, turnID, callID string, canRe
 	if name == HistoryGetMessage {
 		return content
 	}
-	ref := ResultReference{TurnID: turnID, CallID: callID}
 	canRead = canRead && ref.TurnID != "" && ref.CallID != ""
 	if name == BrowserObserve && ok {
-		if tree, formatted := modelBrowserObservation(content, ref, canRead); formatted {
+		if tree, formatted := modelBrowserObservation(content, ref, canRead, mcp); formatted {
 			return tree
 		}
 	}
 	if name == BrowserScroll && ok && strings.Contains(content, `"textMode"`) {
-		if view, formatted := modelBrowserScroll(content, ref, canRead); formatted {
+		if view, formatted := modelBrowserScroll(content, ref, canRead, mcp); formatted {
 			return view
 		}
 	}

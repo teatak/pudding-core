@@ -254,17 +254,9 @@ func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode
 	call.Name = tool.NormalizeLegacyContentTool(call.Name)
 	err := e.completeToolCall(call.SessionID, call.TurnID, allowed, parts, call, result)
 	if mcpPreview && err == nil && result.Ok {
-		// Build previews only after saving the original. Searches and command
-		// polling use their own presentation after the session call completes.
-		switch call.Name {
-		case tool.ComputerListApps, tool.ComputerObserve, tool.BrowserObserve, tool.FilePatch:
-			result.Content = tool.ModelResultContent(call.Name, result.Ok, result.Content, call.TurnID, call.CallID, tool.HasDefinition(allowed, tool.HistoryGetMessage))
-		case tool.FileSearch, tool.CommandSession, tool.HistoryGetMessage:
-		default:
-			if result.SummaryKind == tool.SummaryReturnedItems && tool.HasDefinition(allowed, tool.HistoryGetMessage) {
-				result.Content = tool.MCPListPreview(result, tool.ResultReference{TurnID: call.TurnID, CallID: call.CallID})
-			}
-		}
+		// The history and the UI keep the original tool output.
+		ref := tool.ResultReference{TurnID: call.TurnID, CallID: call.CallID}
+		result.Content = tool.MCPResultPreview(result, ref, tool.HasDefinition(allowed, tool.HistoryGetMessage))
 	}
 	return result, nextMode, err
 }

@@ -10,43 +10,152 @@ import (
 	"github.com/teatak/pudding-core/internal/modeloutput"
 )
 
-// Strip display icons before measuring or formatting the model view. Only
-// touch tab snapshots, never similarly named fields in page or action data.
-func modelBrowserTabMetadata(content string) string {
-	if !strings.Contains(content, `"faviconURL"`) {
-		return content
-	}
+// Only project known browser fields. Page data can use the same field names,
+// and empty form values and null pagination cursors carry information.
+func modelBrowserMetadata(name, content string) string {
 	root, err := modeloutput.Decode(content)
 	if err != nil {
 		return content
 	}
 	result, _ := root.(map[string]any)
-	changed := false
-	stripIcon := func(value any) {
-		tab, _ := value.(map[string]any)
-		if _, ok := tab["faviconURL"]; ok {
-			delete(tab, "faviconURL")
-			changed = true
+	if tab, ok := result["tab"].(map[string]any); ok {
+		compactBrowserTab(tab, false)
+		if name == BrowserScreenshot {
+			omitEmptyBrowserFields(result, "windowID")
+			// exportTool and attachmentKey already identify how to export the original.
+			delete(result, "exportHint")
+			if result["coordinateHint"] != nil {
+				result["coordinateHint"] = "For b=captureBounds, x=b.x+imageX*b.width/modelWidth, y=b.y+imageY*b.height/modelHeight. Use displayed dimensions if resized. Click with a fresh observationID."
+			}
 		}
-	}
-	stripIcon(result["tab"])
-	for _, key := range []string{"action", "observation"} {
-		child, _ := result[key].(map[string]any)
-		stripIcon(child["tab"])
-	}
-	tabs, _ := result["tabs"].([]any)
-	for _, tab := range tabs {
-		stripIcon(tab)
-	}
-	if !changed {
+	} else if downloads, ok := result["downloads"].([]any); name == BrowserDownloads && ok {
+		for _, item := range downloads {
+			download, _ := item.(map[string]any)
+			delete(download, "sessionID")
+		}
+	} else if tabs, ok := result["tabs"].([]any); ok {
+		for _, item := range tabs {
+			tab, _ := item.(map[string]any)
+			compactBrowserTab(tab, name == BrowserStatus)
+		}
+	} else if action, ok := result["action"].(map[string]any); ok {
+		tab, _ := action["tab"].(map[string]any)
+		compactBrowserTab(tab, false)
+		out, _ := action["result"].(map[string]any)
+		omitEmptyBrowserFields(out, "windowID", "frameID")
+		if result["ok"] == true && out["ok"] == true {
+			delete(out, "ok")
+		}
+		if name == BrowserWait && out["url"] == tab["url"] {
+			delete(out, "url")
+		}
+		// Scroll positions and pointer coordinates have different meanings.
+		if (name == BrowserClick || name == BrowserHover) && out["cursorX"] == out["x"] && out["cursorY"] == out["y"] {
+			delete(out, "cursorX")
+			delete(out, "cursorY")
+		}
+	} else if observation, ok := result["observation"].(map[string]any); ok && observation["tab"] != nil {
+		compactBrowserObservationMetadata(observation)
+	} else {
 		return content
 	}
 	return jsonString(result)
 }
 
+func compactBrowserTab(tab map[string]any, status bool) {
+	delete(tab, "faviconURL")
+	delete(tab, "sessionID")
+	delete(tab, "targetID")
+	if !status {
+		delete(tab, "mode")
+		delete(tab, "createdAt")
+		delete(tab, "updatedAt")
+	}
+	if tab["title"] == tab["url"] || tab["title"] == "" {
+		delete(tab, "title")
+	}
+}
+
+func compactBrowserObservationMetadata(observation map[string]any) {
+	tab, _ := observation["tab"].(map[string]any)
+	compactBrowserTab(tab, false)
+	// A popup or child frame can have a different address from its owning tab.
+	for _, key := range []string{"url", "title"} {
+		if tab[key] == observation[key] {
+			delete(tab, key)
+		}
+	}
+	if observation["title"] == observation["url"] {
+		delete(observation, "title")
+	}
+	for _, key := range []string{"windows", "frames", "scrollContainers"} {
+		if items, _ := observation[key].([]any); len(items) == 0 {
+			delete(observation, key)
+		}
+	}
+	frames, _ := observation["frames"].([]any)
+	for _, item := range frames {
+		frame, _ := item.(map[string]any)
+		omitEmptyBrowserFields(frame, "name", "parentFrameID")
+		if frame["main"] == true && observation["frameID"] == nil && observation["windowID"] == nil && frame["url"] == observation["url"] {
+			delete(frame, "url")
+		}
+	}
+	containers, _ := observation["scrollContainers"].([]any)
+	for _, item := range containers {
+		container, _ := item.(map[string]any)
+		omitDuplicateBrowserSelector(container)
+	}
+}
+
+func omitEmptyBrowserFields(fields map[string]any, keys ...string) {
+	for _, key := range keys {
+		if fields[key] == "" {
+			delete(fields, key)
+		}
+	}
+}
+
+func omitDuplicateBrowserSelector(fields map[string]any) {
+	if ref := browserString(fields, "ref"); ref != "" && fields["selector"] == ref {
+		delete(fields, "selector")
+	}
+}
+
+// Keep the complete MCP text payload below 10 KB, including its JSON header.
+// Offsets on the page count Unicode characters, not UTF-8 bytes.
+const mcpBrowserTextBytes = 9800
+
+func mcpBrowserText(header, text string, offset int, previewHeader func(int) string) string {
+	if len(header)+len(text) <= mcpBrowserTextBytes {
+		return header + text
+	}
+	// Reserve enough digits for the furthest possible cursor before cutting.
+	budget := mcpBrowserTextBytes - len(previewHeader(offset+len(text)))
+	end := 0
+	for end < len(text) {
+		_, width := utf8.DecodeRuneInString(text[end:])
+		if end+width > budget {
+			break
+		}
+		end += width
+		offset++
+	}
+	return previewHeader(offset) + text[:end]
+}
+
+func keepBrowserTabID(observation map[string]json.RawMessage) {
+	var tab struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(observation["tab"], &tab) == nil {
+		observation["tab"] = resultJSON(tab)
+	}
+}
+
 // Show viewport text unescaped, keeping the scroll outcome and a cursor that
 // observe can continue without moving the page a second time.
-func modelBrowserScroll(content string, ref ResultReference, canRead bool) (string, bool) {
+func modelBrowserScroll(content string, ref ResultReference, canRead, mcp bool) (string, bool) {
 	var envelope map[string]any
 	if json.Unmarshal([]byte(content), &envelope) != nil {
 		return "", false
@@ -59,25 +168,39 @@ func modelBrowserScroll(content string, ref ResultReference, canRead bool) (stri
 	}
 	delete(result, "text")
 	const label = "\nViewport text:\n"
-	full := jsonString(envelope) + label + text
-	if !canRead || utf8.RuneCountInString(full) <= modelResultMaxChars {
-		return full, true
+	header := jsonString(envelope) + label
+	if !canRead {
+		return header + text, true
 	}
-	envelope["result_ref"] = ref
-	envelope["preview_only"] = true
-	result["truncated"] = true
-	result["nextTextOffset"] = modelResultMaxChars // reserve the cursor width
-	budget := modelResultMaxChars - utf8.RuneCountInString(jsonString(envelope)+label)
+	previewHeader := func(next int) string {
+		envelope["result_ref"] = ref
+		envelope["preview_only"] = true
+		result["truncated"] = true
+		result["nextTextOffset"] = next
+		return jsonString(envelope) + label
+	}
+	if mcp {
+		if len(header) > mcpBrowserTextBytes/2 {
+			tab, _ := action["tab"].(map[string]any)
+			action["tab"] = map[string]any{"id": tab["id"]}
+			envelope["result_ref"] = ref
+			header = jsonString(envelope) + label
+		}
+		return mcpBrowserText(header, text, 0, previewHeader), true
+	}
+	if utf8.RuneCountInString(header)+utf8.RuneCountInString(text) <= modelResultMaxChars {
+		return header + text, true
+	}
+	budget := modelResultMaxChars - utf8.RuneCountInString(previewHeader(modelResultMaxChars))
 	if budget <= 0 {
 		return "", false
 	}
-	result["nextTextOffset"] = budget
-	return jsonString(envelope) + label + string([]rune(text)[:budget]), true
+	return previewHeader(budget) + string([]rune(text)[:budget]), true
 }
 
 // Render the current page of controls together with their DOM context. The
 // canonical observation keeps the original elements, including CSS selectors.
-func modelBrowserObservation(content string, ref ResultReference, canRead bool) (string, bool) {
+func modelBrowserObservation(content string, ref ResultReference, canRead, mcp bool) (string, bool) {
 	var envelope, observation map[string]json.RawMessage
 	var tree []browser.ControlTreeNode
 	var elements []map[string]any
@@ -112,9 +235,6 @@ func modelBrowserObservation(content string, ref ResultReference, canRead bool) 
 	}
 	lines := make([]string, 0, len(tree))
 	short := make([]string, 0, len(tree))
-	// Keep the existing preview threshold and history formatting for ordinary
-	// observations. Filtered reads need only one copy of a ref used as a selector.
-	filtered := observation["include"] != nil || observation["query"] != nil
 	var firstLabel string
 	previousDepth := -1
 	for _, node := range tree {
@@ -163,9 +283,7 @@ func modelBrowserObservation(content string, ref ResultReference, canRead bool) 
 				delete(attributes, key)
 			}
 		}
-		if ref := browserString(attributes, "ref"); filtered && ref != "" && attributes["selector"] == ref {
-			delete(attributes, "selector")
-		}
+		omitDuplicateBrowserSelector(attributes)
 		lines = append(lines, line+"\t"+jsonString(attributes))
 		// On large pages prioritize usable refs and form state over geometry,
 		// positional selectors and full option/file lists (all in result_ref).
@@ -207,15 +325,22 @@ func modelBrowserObservation(content string, ref ResultReference, canRead bool) 
 	} else if observation["query"] != nil {
 		pageText = "\nExcerpts [source offset]:\n"
 	}
-	switch string(observation["include"]) {
+	include := string(observation["include"])
+	switch include {
 	case `"controls"`:
 		pageText = ""
 		for _, key := range []string{"textMode", "textOffset", "nextTextOffset", "textChars", "truncated"} {
 			delete(observation, key)
 		}
 	case `"text"`:
-		for _, key := range []string{"totalElements", "nextOffset", "scrollContainers", "observationID", "coordinateSpace"} {
+		// Frame discovery belongs to control reads. Keep the selected target
+		// and page identity; the original frame list remains in history.
+		for _, key := range []string{"totalElements", "nextOffset", "scrollContainers", "observationID", "coordinateSpace", "frames", "unavailableFrames"} {
 			delete(observation, key)
+		}
+		keepBrowserTabID(observation)
+		if string(observation["textMode"]) == `"document"` {
+			delete(observation, "viewport")
 		}
 	}
 	makeHeader := func() string {
@@ -223,6 +348,20 @@ func modelBrowserObservation(content string, ref ResultReference, canRead bool) 
 		return jsonString(envelope) + controls
 	}
 	header := makeHeader()
+	if mcp && canRead && paged && include == `"text"` {
+		if len(header) > mcpBrowserTextBytes/2 {
+			for _, key := range []string{"windows", "url", "title", "query", "linkFilter"} {
+				delete(observation, key)
+			}
+			header = makeHeader()
+		}
+		return mcpBrowserText(header+pageText, text, textOffset, func(next int) string {
+			envelope["preview_only"] = resultJSON(true)
+			observation["truncated"] = resultJSON(true)
+			observation["nextTextOffset"] = resultJSON(next)
+			return makeHeader() + pageText
+		}), true
+	}
 	full := header + strings.Join(lines, "\n") + pageText + text
 	if !canRead || utf8.RuneCountInString(full) <= modelResultMaxChars {
 		return full, true
@@ -247,12 +386,7 @@ func modelBrowserObservation(content string, ref ResultReference, canRead bool) 
 		for _, key := range []string{"frames", "windows", "unavailableFrames", "scrollContainers", "url", "title"} {
 			delete(observation, key)
 		}
-		var tab struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(observation["tab"], &tab) == nil {
-			observation["tab"] = resultJSON(tab)
-		}
+		keepBrowserTabID(observation)
 		header = makeHeader()
 	}
 	budget := available - utf8.RuneCountInString(header)
