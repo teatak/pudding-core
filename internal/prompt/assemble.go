@@ -44,7 +44,7 @@ var codeCommandsWindows string
 //go:embed assets/code_commands_mxc.md
 var codeCommandsMXC string
 
-const workSharedCapabilities = `- For interactive browser work, use Browser only when it is listed in Available Plugins; never try to load Browser with ` + "`builtin_skill_read`" + `. If it is absent, explain that interactive browsing is disabled or unavailable. After loading Browser, check status and observe or screenshot before acting, and pass an explicit ` + "`tabID`" + ` whenever more than one tab exists.
+const workSharedCapabilities = `- For interactive browser work, use Browser only when it is listed in Available Plugins; never try to load Browser with ` + "`builtin_skill_read`" + `. If it is absent, explain that interactive browsing is disabled or unavailable. After loading Browser, check status and observe or screenshot before acting, and pass an explicit ` + "`tabID`" + ` when targeting an existing tab among several.
 - Configured REST, GraphQL, and MCP tools belong to their plugin. Load only the matching plugin with ` + "`builtin_plugin_load`" + ` first; inspect or search a GraphQL schema before writing a query when field or type names are uncertain.
 - For substantial multi-step work, call ` + "`builtin_plan_update`" + ` before starting and update only when a major step changes status (keep one ordered ` + "`in_progress`" + ` step while unfinished; never mark unfinished or blocked steps completed; skip for short or single-step requests).`
 

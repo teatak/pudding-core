@@ -9,6 +9,7 @@ import (
 
 	"github.com/teatak/cart/v3"
 	"github.com/teatak/pudding-core/internal/projectfs"
+	"github.com/teatak/pudding-core/internal/sessionworkspace"
 )
 
 type createProjectEntryReq struct {
@@ -52,7 +53,47 @@ func (s *Server) createProjectEntry(c *cart.Context) error {
 	if err := decode(c, &req); err != nil {
 		return badRequest(c, "invalid json body")
 	}
-	_, roots, ok := s.sessionWorkspace(c)
+	return s.createEntry(c, req, nil)
+}
+
+// The native save panel needs an existing directory even before the first
+// file is saved. Do not create a scratch directory on ordinary tree reads.
+func (s *Server) prepareProjectSaveRoots(c *cart.Context) error {
+	_, roots, ok := s.sessionWorkspaceWithPolicy(c, sessionworkspace.ScratchEnsure)
+	if ok {
+		c.JSON(http.StatusOK, map[string]any{"roots": roots})
+	}
+	return nil
+}
+
+func (s *Server) createProjectFile(c *cart.Context) error {
+	var req struct {
+		createProjectEntryReq
+		Content string `json:"content"`
+	}
+	if err := decode(c, &req); err != nil {
+		return badRequest(c, "invalid json body")
+	}
+	content := []byte(req.Content)
+	if len(content) > projectfs.MaxTextBytes {
+		return s.projectMutationError(c, projectfs.ErrTooLarge)
+	}
+	if !utf8.Valid(content) || containsBinaryNUL(content) {
+		return projectFileError(c, http.StatusUnsupportedMediaType, "project_file_not_text")
+	}
+	req.Type = "file"
+	return s.createEntry(c, req.createProjectEntryReq, content)
+}
+
+func (s *Server) createEntry(c *cart.Context, req createProjectEntryReq, content []byte) error {
+	policy := sessionworkspace.ScratchExisting
+	if req.RootID == "" && content != nil {
+		policy = sessionworkspace.ScratchEnsure
+	}
+	_, roots, ok := s.sessionWorkspaceWithPolicy(c, policy)
+	if policy == sessionworkspace.ScratchEnsure && len(roots) == 1 && roots[0].Temporary {
+		req.RootID = roots[0].ID
+	}
 	if !ok {
 		return nil
 	}
@@ -69,7 +110,7 @@ func (s *Server) createProjectEntry(c *cart.Context) error {
 		return s.fail(c, err)
 	}
 	defer release()
-	entry, err := projectfs.Create(root.Path, parent, req.Name, req.Type)
+	entry, err := projectfs.CreateWithContent(root.Path, parent, req.Name, req.Type, content)
 	if err != nil {
 		return s.projectMutationError(c, err)
 	}

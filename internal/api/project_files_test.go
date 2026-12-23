@@ -106,6 +106,34 @@ func TestProjectMutationsWaitForWorkspaceWriter(t *testing.T) {
 	}
 }
 
+func TestCreateUntitledProjectFile(t *testing.T) {
+	srv, st, homeDir := newTestServerWithHome(t)
+	const id = "sess_untitled"
+	if err := st.CreateSession(context.Background(), &store.Session{ID: id, Provider: "mock", Model: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	url := srv.URL + "/sessions/" + id + "/project/file"
+	body := map[string]any{"parentPath": ".", "name": "note.md", "content": "hello"}
+	entry := decodeJSON[projectEntryMutationView](t, req(t, http.MethodPost, url, body))
+	if entry.RootID == "" || entry.Path != "note.md" {
+		t.Fatal(entry)
+	}
+	body["content"] = "other"
+	body["rootID"] = entry.RootID
+	res := req(t, http.MethodPost, url, body)
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusConflict {
+		t.Fatal(res.StatusCode)
+	}
+	dir, err := home.PrepareCodeScratch(homeDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "note.md")); err != nil || string(data) != "hello" {
+		t.Fatal(string(data), err)
+	}
+}
+
 func TestSessionWorkspaceListsTemporaryFilesWithoutProject(t *testing.T) {
 	srv, st, homeDir := newTestServerWithHome(t)
 	const sessionID = "sess_temporary_workspace"

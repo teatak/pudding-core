@@ -333,6 +333,25 @@ func TestBuiltinBrowserOpenCanCreateNewTab(t *testing.T) {
 	}
 }
 
+func TestBuiltinBrowserOpenOnlyNavigatesAnExplicitTab(t *testing.T) {
+	user := browser.TabSnapshot{ID: "user", SessionID: "s", URL: "https://draft.example/"}
+	fake := &fakeToolBrowser{tabs: []browser.TabSnapshot{user}}
+	runner := NewBuiltinRunner(WithBrowser(fake))
+	for _, step := range []struct{ args, wantID string }{
+		{`{"url":"https://first.example/"}`, "tab_created_1"},
+		{`{"url":"https://second.example/"}`, "tab_created_2"},
+		{`{"url":"https://next.example/","tabID":"tab_created_1"}`, "tab_created_1"},
+	} {
+		res := runner.Call(context.Background(), Call{SessionID: "s", Name: BrowserOpen, Args: json.RawMessage(step.args)})
+		if !res.Ok || decodeToolResult(t, res)["tab"].(map[string]any)["id"] != step.wantID {
+			t.Fatalf("opening %s should target %s: %+v", step.args, step.wantID, res)
+		}
+	}
+	if fake.createdTabs != 2 || fake.tabs[0].URL != user.URL {
+		t.Fatalf("unexpected tabs: %+v", fake.tabs)
+	}
+}
+
 func TestBuiltinBrowserCloseClosesSessionBrowser(t *testing.T) {
 	fake := &fakeToolBrowser{
 		tabs: []browser.TabSnapshot{
@@ -359,8 +378,7 @@ func TestBuiltinBrowserCloseClosesSessionBrowser(t *testing.T) {
 	}
 }
 
-// Without a tabID the tool picks the only tab itself; a failed open there must
-// still fail the call instead of reporting an empty tab.
+// A failed background open must not fall back to a user tab.
 func TestBuiltinBrowserOpenWithoutTabIDReportsOpenFailure(t *testing.T) {
 	for _, tabs := range [][]browser.TabSnapshot{nil, {{ID: "tab_only", SessionID: "sess_browser"}}} {
 		fake := &fakeToolBrowser{tabs: tabs, openErr: browser.ErrUnavailable}
@@ -413,6 +431,9 @@ func (f *fakeToolBrowser) CreateTab(_ context.Context, sessionID string) (browse
 }
 
 func (f *fakeToolBrowser) OpenNewTab(_ context.Context, sessionID, rawURL string) (browser.TabSnapshot, error) {
+	if f.openErr != nil {
+		return browser.TabSnapshot{}, f.openErr
+	}
 	f.createdTabs++
 	f.openNewTabURL = rawURL
 	tab := browser.TabSnapshot{ID: "tab_created_" + strconv.Itoa(f.createdTabs), SessionID: sessionID, URL: rawURL}

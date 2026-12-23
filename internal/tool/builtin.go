@@ -628,7 +628,7 @@ func builtinRunnerDefinitions() []provider.ToolDef {
 		},
 		{
 			Name:        BrowserOpen,
-			Description: "Open a URL in a managed browser tab. Pass tabID to reuse a tab, or newTab=true to create a separate tab. With multiple tabs, omitting both is an error.",
+			Description: "Open a URL in a new background tab by default. Pass tabID only to navigate a specific existing tab. Use the returned tabID for subsequent actions.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"URL to open. http and https are supported; scheme defaults to https. file:// is allowed only for an existing regular file inside the current session project."},"tabID":{"type":"string","description":"Existing tab ID returned by builtin_browser_status."},"newTab":{"type":"boolean","description":"Create a new tab before opening the URL."}},"required":["url"],"additionalProperties":false}`),
 			Capability:  store.ModeWork,
 		},

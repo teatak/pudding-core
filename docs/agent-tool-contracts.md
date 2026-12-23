@@ -550,7 +550,11 @@ DeepSeek 使用独立的 `/v1/tools/search` 和 `/v1/tools/fetch`。搜索默认
 
 Code 模式在 Browser 出现在可用插件列表时，引导加载该插件，通过 `builtin_browser_open`
 打开授权项目内的 `file://` HTML/SVG 或本地开发服务器，再用 `builtin_browser_observe`
-检查页面、`builtin_browser_screenshot` 返回视口截图附件。修改后复用 tabID 并 reload。
+检查页面、`builtin_browser_screenshot` 返回视口截图附件。
+`builtin_browser_open` 不传 `tabID` 时默认新建后台标签，即使会话只有一个标签也保留原页。
+同一任务后续操作复用返回的 `tabID`，修改后 reload。
+需要用户接手操作时，暂停并在回复里写 `[操作说明](browser-tab://TAB_ID)`。说明按当前任务和用户语言生成，TAB_ID 使用当前会话返回的真实标签 ID。
+用户点击后只切到该标签，标签关闭后提示不可用。普通网页引用仍用 HTTP(S) 链接。点击时，如果当前标签网址完全相同就保留当前页，否则复用本会话中首个匹配的标签，找不到才新开。
 可传 `clip={x,y,width,height}`，按视口 CSS 像素先截取局部，再缩放给模型。坐标操作按返回的 `captureBounds` 换算。
 已有可见页不等于插件已加载；单张截图不证明动画连续性。指定动画时间、多帧采样及任意
 SVG 几何查询仍不在此工具契约中。

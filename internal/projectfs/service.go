@@ -35,6 +35,10 @@ func RenameNoReplace(source, target string) error {
 }
 
 func Create(root, parentPath, name, entryType string) (Entry, error) {
+	return CreateWithContent(root, parentPath, name, entryType, nil)
+}
+
+func CreateWithContent(root, parentPath, name, entryType string, content []byte) (Entry, error) {
 	name, err := validateName(name)
 	if err != nil {
 		return Entry{}, err
@@ -73,7 +77,9 @@ func Create(root, parentPath, name, entryType string) (Entry, error) {
 			}
 			return Entry{}, err
 		}
-		if err := file.Close(); err != nil {
+		_, writeErr := file.Write(content)
+		if err := errors.Join(writeErr, file.Close()); err != nil {
+			os.Remove(target)
 			return Entry{}, err
 		}
 	}

@@ -393,8 +393,12 @@ func projectPreviewResourceAllowed(contentType string) bool {
 }
 
 func (s *Server) sessionWorkspace(c *cart.Context) (sessionworkspace.Workspace, []projectRootView, bool) {
+	return s.sessionWorkspaceWithPolicy(c, sessionworkspace.ScratchExisting)
+}
+
+func (s *Server) sessionWorkspaceWithPolicy(c *cart.Context, policy sessionworkspace.ScratchPolicy) (sessionworkspace.Workspace, []projectRootView, bool) {
 	sessionID, _ := c.Param("id")
-	workspace, err := s.engine.SessionWorkspace(c.Request.Context(), sessionID, "", sessionworkspace.ScratchExisting)
+	workspace, err := s.engine.SessionWorkspace(c.Request.Context(), sessionID, "", policy)
 	if err != nil {
 		_ = s.fail(c, err)
 		return sessionworkspace.Workspace{}, nil, false

@@ -37,21 +37,9 @@ func (r *BuiltinRunner) browserOpen(ctx context.Context, call Call) Result {
 	}
 	var tab browser.TabSnapshot
 	var err error
-	if args.NewTab {
+	// The sole tab may be a page the user is editing. Reuse requires its ID.
+	if strings.TrimSpace(args.TabID) == "" {
 		tab, err = r.browser.OpenNewTab(ctx, call.SessionID, args.URL)
-	} else if strings.TrimSpace(args.TabID) == "" {
-		tabs, tabsErr := r.browserTabs(ctx, call.SessionID)
-		if tabsErr != nil {
-			return browserToolError(out, tabsErr)
-		}
-		switch len(tabs) {
-		case 0:
-		case 1:
-			args.TabID = tabs[0].ID
-		default:
-			return browserToolError(out, browser.ErrTabRequired)
-		}
-		tab, err = r.browser.Open(ctx, call.SessionID, args.TabID, args.URL)
 	} else {
 		tab, err = r.browser.Open(ctx, call.SessionID, args.TabID, args.URL)
 	}
