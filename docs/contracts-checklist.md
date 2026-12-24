@@ -142,7 +142,7 @@ messages（包括工具结果、已交付的提问回答和中断输出）继续
 | `builtin_git_stage` | `code` | `{scope:"project", cwd?, paths:string[]}` | `{ok, status:"staged", cwd, repoRoot, paths, pathCount, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
 | `builtin_git_unstage` | `code` | `{scope:"project", cwd?, paths:string[]}` | `{ok, status:"unstaged", cwd, repoRoot, paths, pathCount, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
 | `builtin_git_commit` | `code` | `{scope:"project", cwd?, message}` | `{ok, status:"committed", cwd, repoRoot, commit, files, fileCount, stagedCount, unstagedCount, untrackedCount, conflictedCount}` |
-| `builtin_file_patch` | `code` | `{scope?:"project"|"temp"|"widget", files:[{path, action:"create"|"replace"|"edit"|"delete", content?, hunks?}]}` | `{ok, status:"applied", projectRoot?, scope?, files, fileCount, additions, deletions, warnings, diff?}`。每批限定一个根目录并原子应用。临时文件限定在当前会话的系统临时子目录，可用 `scope:"temp"` 加相对路径，或省略 scope 并使用该目录内的绝对路径。临时补丁直接返回 Diff，不进入项目撤销记录 |
+| `builtin_file_patch` | `code` | `{scope?, path?, old_text?, new_text?, hunks?, files?, diff?}` | `{ok, status:"applied", projectRoot?, scope?, files, fileCount, additions, deletions, warnings, diff?}`。每批限定一个根目录并原子应用。临时文件限定在当前会话的系统临时子目录，可用 `scope:"temp"` 加相对路径，或省略 scope 并使用该目录内的绝对路径。临时补丁直接返回 Diff，不进入项目撤销记录 |
 
 `builtin_command_run` 接受完整 `command`,由固定平台 shell 执行,模型不能指定 shell
 executable。cwd 必须位于当前 Project/turn grant 授权目录中;前台默认 timeout 为 60 秒,
@@ -206,9 +206,11 @@ transcript 对 command、Git、file tool result 使用结构化 renderer。折�
 i18n 显示名和结构化摘要,不得把内部 snake_case tool name 作为主显示。原始 args /
 result 只在“原始数据”二级 disclosure 展开后渲染。
 
-`builtin_file_patch` 每个 file 必须显式提供 `action`:`create`/`replace` 使用完整
-`content`,`edit` 使用 `hunks`,`delete` 不接受内容。单个 hunk 使用基于修改前文件的
-`start_line` 定位,并以 `old_lines` 精确校验原文、`new_lines` 表示替换结果;数组元素均为
+`builtin_file_patch` 支持单文件 `path`、批量 `files` 或 `diff` 三选一。`diff` 支持
+`*** Begin Patch` 无行号补丁和标准 unified diff。无行号补丁按原文唯一定位，可用 `@@`
+指定函数或类的完整声明行。各格式共用审批和事务。`files` 中默认 `action=edit`，`create`/`replace` 使用完整
+`content`，`edit` 使用 `hunks` 或 `old_text`/`new_text`，`delete` 不接受内容。单个 hunk 可用基于修改前文件的
+`start_line` 定位，并以 `old_lines` 精确校验原文、`new_lines` 表示替换结果;数组元素均为
 不含换行符的整行。空 `old_lines` 表示在 `start_line` 前插入,原文件行数加一表示追加;
 空 `new_lines` 表示删除,两者不能同时为空。hunk 不得重叠,同一文件最多 64 个。工具只
 支持同一 Project root 内的 UTF-8 regular file,单次最多 16 个文件。审批前根据本次 tool call 生成完整

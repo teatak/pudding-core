@@ -156,6 +156,38 @@ func TestTrackerAccumulatesCallsAcrossRoots(t *testing.T) {
 	}
 }
 
+func TestTrackerCombinesToolAndEditorEditsWithinTurn(t *testing.T) {
+	root := t.TempDir()
+	paths := []string{filepath.Join(root, "doc.txt"), filepath.Join(root, "reverted.txt")}
+	tracker := New()
+	for _, p := range paths {
+		writeTestFile(t, root, filepath.Base(p), "existing edits\n")
+	}
+	if err := tracker.BeginCall("turn", "pudding", []string{root}, paths); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		writeTestFile(t, root, filepath.Base(p), "intermediate\n")
+	}
+	if err := tracker.EndCall("turn", "pudding"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The external editor has already written both files when the event arrives.
+	writeTestFile(t, root, "doc.txt", "final\n")
+	writeTestFile(t, root, "reverted.txt", "existing edits\n")
+	if err := tracker.BeginCallWithOrigin("turn", "editor", []string{root}, nil, store.FileChangeOriginStructured, paths...); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracker.EndFileEdit("turn", "editor", nil); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := tracker.Finish("turn")
+	if err != nil || len(changes) != 1 || changes[0].Path != "doc.txt" || changes[0].OldContent != "existing edits\n" || changes[0].NewContent != "final\n" {
+		t.Fatalf("net changes=%+v err=%v", changes, err)
+	}
+}
+
 func TestTrackerMarksCommandObservedChanges(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "formatted.go")
@@ -512,5 +544,67 @@ func writeTestFile(t *testing.T, root, relative, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTrackerOnlyRecordsConfirmedTextEdits(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	roots := []string{root}
+	path := func(name string) string { return filepath.Join(root, name) }
+	tracker := New()
+	for _, name := range []string{"mixed", "unconfirmed", "overwrite", "mismatch"} {
+		writeTestFile(t, root, name, "previous\n")
+	}
+	writeTestFile(t, outside, "external", "new\n")
+	if err := tracker.BeginCall("turn", "pudding", roots, []string{path("mixed")}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "mixed", "middle\n")
+	if err := tracker.EndCall("turn", "pudding"); err != nil {
+		t.Fatal(err)
+	}
+
+	var before TextBaselines
+	before.Capture(roots, []string{path("mixed"), path("overwrite"), path("mismatch")})
+	for _, name := range []string{"mixed", "overwrite", "mismatch", "unconfirmed"} {
+		writeTestFile(t, root, name, "new\n")
+	}
+	previous := "previous\n"
+	tracker.RecordTextEdits("turn", roots, before, []TextEdit{
+		{Path: path("mixed"), NewText: "new\n"},
+		{Path: path("overwrite"), NewText: "new\n"},
+		{Path: path("mismatch"), OldText: &previous, NewText: "different\n"},
+		{Path: path("unconfirmed"), NewText: "new\n"},
+		{Path: filepath.Join(outside, "external"), OldText: &previous, NewText: "new\n"},
+	})
+	changes, err := tracker.Finish("turn")
+	if err != nil || len(changes) != 2 || changes[0].Path != "mixed" || changes[1].Path != "overwrite" {
+		t.Fatalf("changes=%+v err=%v", changes, err)
+	}
+	for _, change := range changes {
+		if change.Kind != store.FileChangeModified || change.OldContent != previous || change.NewContent != "new\n" {
+			t.Fatalf("unverified edit: %+v", change)
+		}
+	}
+}
+
+func TestTrackerMatchesConsecutiveTextEditsAfterBothWrites(t *testing.T) {
+	root := t.TempDir()
+	roots := []string{root}
+	tracker := New()
+	previous, middle, final := "original\n", "middle\n", "final\n"
+	// The ACP start was already late when it was observed. Both completions
+	// arrived after the file had reached its final state.
+	path := filepath.Join(root, "demo.txt")
+	writeTestFile(t, root, "demo.txt", middle)
+	var before TextBaselines
+	before.Capture(roots, []string{path})
+	writeTestFile(t, root, "demo.txt", final)
+	tracker.RecordTextEdits("turn", roots, before, []TextEdit{{Path: path, OldText: &previous, NewText: middle}})
+	tracker.RecordTextEdits("turn", roots, TextBaselines{}, []TextEdit{{Path: path, OldText: &middle, NewText: final}})
+	changes, err := tracker.Finish("turn")
+	if err != nil || len(changes) != 1 || changes[0].OldContent != previous || changes[0].NewContent != final {
+		t.Fatalf("consecutive edits=%+v err=%v", changes, err)
 	}
 }

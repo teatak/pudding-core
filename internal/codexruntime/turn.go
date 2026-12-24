@@ -38,7 +38,9 @@ type Result struct {
 	HasUsage bool
 }
 type Handlers struct {
+	RequestSummary      bool
 	PreviousTotalTokens int
+	TurnDiff            func(string)
 	RecordUsage         func(Tokens)
 	Tool                func(item Item, raw json.RawMessage, completed bool) error
 	Approval            func(context.Context, string, Approval) string
@@ -52,10 +54,10 @@ type turn struct {
 	Error      *struct{ Message string }
 }
 type notification struct {
-	ThreadID, TurnID, ItemID, Delta string
-	Item                            json.RawMessage
-	Turn                            turn
-	TokenUsage                      Usage
+	ThreadID, TurnID, ItemID, Delta, Diff string
+	Item                                  json.RawMessage
+	Turn                                  turn
+	TokenUsage                            Usage
 }
 
 func (c *Client) Run(ctx context.Context, thread, model, effort string, input []Input, h Handlers) (Result, error) {
@@ -65,6 +67,9 @@ func (c *Client) Run(ctx context.Context, thread, model, effort string, input []
 	params := map[string]any{"threadId": thread, "model": model, "input": input}
 	if effort != "" {
 		params["effort"] = effort
+	}
+	if h.RequestSummary {
+		params["summary"] = "auto"
 	}
 	var start struct{ Turn turn }
 	startCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -146,7 +151,7 @@ func (c *Client) Run(ctx context.Context, thread, model, effort string, input []
 		}
 		var p notification
 		switch m.Method {
-		case "item/started", "item/completed", "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "thread/tokenUsage/updated", "turn/completed":
+		case "turn/diff/updated", "item/started", "item/completed", "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "thread/tokenUsage/updated", "turn/completed":
 		default:
 			continue
 		}
@@ -174,6 +179,12 @@ func (c *Client) Run(ctx context.Context, thread, model, effort string, input []
 			return res, nil
 		}
 		if p.TurnID != id {
+			continue
+		}
+		if m.Method == "turn/diff/updated" {
+			if h.TurnDiff != nil {
+				h.TurnDiff(p.Diff)
+			}
 			continue
 		}
 		if m.Method == "item/started" || m.Method == "item/completed" {

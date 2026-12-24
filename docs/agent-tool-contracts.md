@@ -308,16 +308,24 @@ Unix 命令使用 POSIX `/bin/sh`，不会自动切换 shell 或改写执行选�
 `context_lines` 仍为 0–5，越界返回错误，不静默改写参数。准备补丁时可复用已读的完整
 源行；源文不完整或不熟悉时，读取 `file_slice` 的自然顺序源行，不能将截断预览作为 `old_lines`。
 
-`file_patch` 可用单文件 `path`、批量 `files` 或标准 unified diff 字符串 `diff`，三种写法任选一种。
+`file_patch` 可用单文件 `path`、批量 `files` 或补丁字符串 `diff`，三种写法任选一种。
 项目补丁的 `files` 最多 16 项。同一文件的多个 `edit` 按提交顺序合并，基于同一份原文定位，
 只生成一份审批预览。每个文件合并后最多 64 个 hunk。修改范围重叠，或同一路径的多项操作中
 包含创建、整文件替换或删除时，整批拒绝。
 
-`diff` 必须包含 `---` / `+++` 文件头和计数完整的 `@@` hunk，接受普通 Git 文本 diff
+`diff` 可以直接传无行号补丁，例如
+`{"diff":"*** Begin Patch\n*** Update File: demo.py\n@@ def second():\n-    return 1\n+    return 2\n*** End Patch"}`。
+`@@` 单独使用时在原文中找唯一匹配。后面可写完整声明行，忽略声明两端空白，在该行后的缩进块内定位；
+可连续写类和方法两个声明。空格、`-`、`+` 分别标记原样保留、删除、新增的整行。纯插入需要上下文、
+声明（紧接声明插入）或 `*** End of File`（追加）。同一文件的多个片段共用一个文件头。
+`*** Add File: 路径` 搭配 `+` 行，`*** Delete File: 路径` 等同于结构化删除，沿用删除审批。
+无行号编辑不接受 `relocate=false`，不会猜测行号或跨声明查找。
+
+标准 unified diff 必须包含 `---` / `+++` 文件头和计数完整的 `@@` hunk，接受普通 Git 文本 diff
 的 `diff --git` / `index` 头；成对去除路径的 `a/`、`b/` 前缀，`/dev/null` 表示新增
 或删除。路径仍受原有授权约束，多目录时使用绝对路径；删除必须精确描述整个源文件。
 输入保留 LF、CRLF 和 `\ No newline at end of file`，上下文匹配也校验换行。
-`diff` 的 `relocate` 位于顶层，`files` 在各 hunk 上设置；两者默认开启唯一精确重定位。
+标准 diff 的 `relocate` 位于顶层，`files` 在各 hunk 上设置；两者默认开启唯一精确重定位。
 解析后的操作共用审批、快照校验、原子写入和撤销流程，不调用 shell 或 `git apply`。
 格式错误返回 `invalid_arguments` / `invalid_diff`、出错 diff 行及修复提示，整批不写入。
 输入上限 2 MiB，仍限 16 文件、每文件 64 hunk；二进制、重命名、权限变更及空文件

@@ -86,6 +86,7 @@ type patchHunkArg struct {
 	NewText    *string   `json:"new_text,omitempty"`
 	oldEndings []string  // Non-nil only for unified diff; JSON hunks preserve existing endings.
 	newEndings []string
+	location   *contextPatchLocation // Only set by the context diff parser.
 }
 
 func (h patchHunkArg) requestedStartLine() int {
@@ -279,11 +280,11 @@ func decodeFilePatchArgs(raw json.RawMessage) (filePatchArgs, *toolArgumentError
 			err = &toolArgumentError{kind: "missing_field", field: "old_text", expected: "string", detail: "path shortcut requires old_text/new_text or hunks", hint: "Provide old_text and new_text (or hunks) for the target path."}
 		}
 	case wire.Diff != nil:
-		args.Files, err = parseUnifiedPatch(*wire.Diff, wire.Relocate == nil || *wire.Relocate)
+		args.Files, err = parsePatchDiff(*wire.Diff, wire.Relocate == nil || *wire.Relocate)
 	case wire.Relocate != nil:
 		err = &toolArgumentError{kind: "invalid_value", field: "relocate", detail: "top-level relocate applies only to diff or old_text/new_text shortcut", hint: "For files input, set relocate on individual hunks."}
 	case wire.Files == nil:
-		err = &toolArgumentError{kind: "missing_field", field: "files", expected: "array", detail: "files, diff, or path shortcut is required", hint: "Provide path with old_text/new_text (or hunks), a files array, or a unified diff string."}
+		err = &toolArgumentError{kind: "missing_field", field: "files", expected: "array", detail: "files, diff, or path shortcut is required", hint: "Use path with old_text/new_text or hunks, files for a batch, or diff for a context patch or unified diff."}
 	default:
 		args.Files = make([]patchFileArg, 0, len(wire.Files))
 		for i, f := range wire.Files {
@@ -388,7 +389,7 @@ func validateFilePatchArgs(args filePatchArgs) *toolArgumentError {
 				if hunk.OldLines == nil {
 					return &toolArgumentError{kind: "hunk_old_lines_required", detail: "hunk old_lines or old_text is required", hint: "Provide exact original old_text or old_lines, or empty text/array to insert new content.", field: hunkField + ".old_lines", expected: "array"}
 				}
-				if hunk.StartLine == nil && (len(*hunk.OldLines) == 0 || !hunk.allowsRelocation()) {
+				if hunk.location == nil && hunk.StartLine == nil && (len(*hunk.OldLines) == 0 || !hunk.allowsRelocation()) {
 					return &toolArgumentError{kind: "hunk_line_required", detail: "start_line is required for an insertion without source context or when relocate=false", hint: "Provide a one-based start_line, or supply non-empty old_text/old_lines with relocation enabled.", field: hunkField + ".start_line", expected: "integer >= 1"}
 				}
 				if len(*hunk.OldLines) == 0 && len(*hunk.NewLines) == 0 {
@@ -799,6 +800,15 @@ func applyPatchHunks(content, filePath string, hunks []patchHunkArg) (string, []
 	resolved := make([]resolvedHunk, 0, len(hunks))
 	var relocations []patchHunkRelocation
 	for index, hunk := range hunks {
+		if hunk.location != nil {
+			start, err := locateContextHunk(lines, filePath, index, hunk)
+			if err != nil {
+				return "", nil, err
+			}
+			relocations = append(relocations, patchHunkRelocation{Hunk: index + 1, StartLine: start + 1})
+			resolved = append(resolved, resolvedHunk{index: index, start: start, end: start + len(*hunk.OldLines), newLines: *hunk.NewLines})
+			continue
+		}
 		hunk, err := restorePatchLineTabs(hunk, lines, filePath, index)
 		if err != nil {
 			return "", nil, err

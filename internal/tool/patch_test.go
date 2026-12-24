@@ -255,10 +255,6 @@ func TestFilePatchMissingPathRejectsWholeBatch(t *testing.T) {
 }
 
 func TestFilePatchUsesApprovalSnapshotAndWritesAtomicBatch(t *testing.T) {
-	root := t.TempDir()
-	writePatchTestFile(t, filepath.Join(root, "update.txt"), "old line\n")
-	writePatchTestFile(t, filepath.Join(root, "delete.txt"), "remove me\n")
-	runner := NewBuiltinRunner()
 	args, _ := json.Marshal(map[string]any{
 		"scope": "project",
 		"files": []map[string]any{
@@ -267,7 +263,25 @@ func TestFilePatchUsesApprovalSnapshotAndWritesAtomicBatch(t *testing.T) {
 			{"path": "delete.txt", "action": "delete"},
 		},
 	})
+	t.Run("structured", func(t *testing.T) { testPatchAtomicBatch(t, args) })
+	t.Run("context", func(t *testing.T) {
+		testPatchAtomicBatch(t, resultJSON(map[string]any{"diff": "*** Begin Patch\n*** Update File: update.txt\n@@\n-old line\n+new line\n*** Add File: nested/create.txt\n+created\n*** Delete File: delete.txt\n*** End Patch"}))
+	})
+}
+
+func testPatchAtomicBatch(t *testing.T, args json.RawMessage) {
+	root := t.TempDir()
+	writePatchTestFile(t, filepath.Join(root, "update.txt"), "old line\n")
+	writePatchTestFile(t, filepath.Join(root, "delete.txt"), "remove me\n")
+	runner := NewBuiltinRunner()
 	call := Call{SessionID: "session_a", TurnID: "turn_patch", CallID: "call_batch", Name: FilePatch, Args: args, ProjectDirs: []string{root}}
+	risk, ok := ClassifyToolCallForProject(call.Name, call.Args, call.ProjectDirs)
+	if !ok || risk.Class != RiskClassDestructive || len(risk.Paths) != 3 {
+		t.Fatalf("deletion classification: %+v", risk)
+	}
+	if tracking, ok := MutationTrackingForCall(call); !ok || len(tracking.Targets) != 3 {
+		t.Fatalf("tracking: %+v", tracking)
+	}
 	details, err := runner.ApprovalDetails(context.Background(), call)
 	if err != nil {
 		t.Fatal(err)
@@ -891,6 +905,9 @@ func TestUnifiedPatchPreservesTextBytes(t *testing.T) {
 			if got := readPatchTestFile(t, path); got != tc.after {
 				t.Fatalf("bytes = %q, want %q", got, tc.after)
 			}
+			if got, err := ReverseUnifiedHunks(tc.after, tc.body); err != nil || got != tc.before {
+				t.Fatalf("reverse = %q, want %q, err=%v", got, tc.before, err)
+			}
 		})
 	}
 }
@@ -1031,8 +1048,69 @@ func TestUnifiedPatchRejectsMalformedBatchesWithoutWrites(t *testing.T) {
 	}
 }
 
-func TestUnifiedPatchCodexEnvelopeOffersWorkingEditExample(t *testing.T) {
-	_, err := parseUnifiedPatch("*** Begin Patch\n*** Update File: settings.go\n@@\n-const limit = 2\n+const limit = 5\n*** End Patch", true)
+func TestContextPatchLocatesSourceInOriginalFile(t *testing.T) {
+	var example map[string]any
+	if err := json.Unmarshal([]byte(filePatchContextExample), &example); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, before, diff, after string
+	}{
+		{"tool example", "def first():\n    return 1\ndef second():\n    return 1\n", example["diff"].(string),
+			"def first():\n    return 1\ndef second():\n    return 2\n"},
+		{"class and method", "class A:\r\n    def f(self):\r\n        return 1\r\nclass B:\r\n    def f(self):\r\n        return 1",
+			"*** Begin Patch\r\n*** Update File: demo.py\r\n@@ class A:\r\n@@ def f(self):\r\n-        return 1\r\n+        return 3\r\n*** End Patch\r\n",
+			"class A:\r\n    def f(self):\r\n        return 3\r\nclass B:\r\n    def f(self):\r\n        return 1"},
+		{"closing brace as context", "func f() {\n\twork()\n}\nfunc g() {\n\twork()\n}\n",
+			"*** Begin Patch\n*** Update File: demo.py\n@@ func f() {\n-\twork()\n+\tstop()\n }\n*** End Patch",
+			"func f() {\n\tstop()\n}\nfunc g() {\n\twork()\n}\n"},
+		{"insert and replace", "def f():\n    work()\n\nx = 1\nx = 1\n",
+			"*** Begin Patch\n*** Update File: demo.py\n@@ def f():\n+    prep()\n@@\n-x = 1\n+x = 2\n*** End of File\n*** End Patch",
+			"def f():\n    prep()\n    work()\n\nx = 1\nx = 2\n"},
+		{"exact context", "a\nold\nb\nold\n", "*** Begin Patch\n*** Update File: demo.py\n@@\n b\n-old\n+new\n*** End Patch",
+			"a\nold\nb\nnew\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "demo.py")
+			writePatchTestFile(t, path, tc.before)
+			result := patchTestCall(NewBuiltinRunner(), "session", root, FilePatch, map[string]any{"diff": tc.diff})
+			if got := readPatchTestFile(t, path); !result.Ok || got != tc.after {
+				t.Fatalf("context patch: got %q, want %q: %s", got, tc.after, result.Content)
+			}
+		})
+	}
+}
+
+func TestContextPatchRejectsUnsafeEditsBeforeWritingBatch(t *testing.T) {
+	const original = "def first():\n    changed()\ndef second():\n    work()\n    work()\ndef third():\n    return 1\n"
+	for name, body := range map[string]string{
+		"unknown header":     "@@ def missing():\n-    return 1\n+    return 0",
+		"wrong function":     "@@ def first():\n-    return 1\n+    return 0",
+		"ambiguous header":   "@@ work()\n+    stop()",
+		"ambiguous match":    "@@ def second():\n-    work()\n+    stop()",
+		"overlap":            "@@\n-    return 1\n+    return 0\n@@ def third():\n-    return 1\n+    return 2",
+		"no insertion point": "@@\n+extra",
+		"wrong ending":       "@@\n-    changed()\n+    changed(2)\n*** End of File",
+		"no edit":            "@@\n     return 1",
+		"unsupported move":   "*** Move to: moved\n@@\n-    return 1\n+    return 2",
+		"malformed line":     "@@\n-    return 1\nnew",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "x")
+			writePatchTestFile(t, path, original)
+			diff := "*** Begin Patch\n*** Add File: y\n+create\n*** Update File: x\n" + body + "\n*** End Patch"
+			result := patchTestCall(NewBuiltinRunner(), "session", root, FilePatch, map[string]any{"diff": diff})
+			if _, err := os.Stat(filepath.Join(root, "y")); result.Ok || !os.IsNotExist(err) || readPatchTestFile(t, path) != original {
+				t.Fatalf("invalid batch changed files: %s", result.Content)
+			}
+		})
+	}
+}
+
+func TestIncompleteContextPatchOffersWorkingEditExample(t *testing.T) {
+	_, err := parsePatchDiff("*** Begin Patch\n*** Update File: settings.go\n@@\n-const limit = 2\n+const limit = 5", true)
 	if err == nil || err.kind != "invalid_diff" || err.field != "diff" || !strings.Contains(err.hint, filePatchEditExample) {
 		t.Fatalf("expected structured edit guidance, got %+v", err)
 	}
@@ -1071,8 +1149,16 @@ func TestUnifiedPatchInputContractAndLimits(t *testing.T) {
 			fmt.Fprintf(&tooManyFiles, "--- a/f%d\n+++ b/f%d\n@@ -1 +1 @@\n-old\n+new\n", i, i)
 		}
 	}
-	for _, diff := range []string{tooManyFiles.String(), tooManyHunks.String(), strings.Repeat("x", patchMaxTotalBytes+1), "```diff\n" + valid + "```", valid + "\x00", "--- \"bad\"garbage\n+++ x\n"} {
-		if _, err := parseUnifiedPatch(diff, false); err == nil || err.kind != "invalid_diff" || err.field != "diff" {
+	for _, diff := range []string{
+		"*** Begin Patch\n" + strings.Repeat("*** Add File: f\n+x\n", patchMaxFiles+1) + "*** End Patch",
+		"*** Begin Patch\n*** Update File: f\n" + strings.Repeat("@@\n-old\n+new\n", patchMaxHunksPerFile+1) + "*** End Patch",
+	} {
+		if _, err := parsePatchDiff(diff, true); err == nil || err.kind != "invalid_diff" {
+			t.Fatalf("oversized context patch accepted: %+v", err)
+		}
+	}
+	for _, diff := range []string{tooManyFiles.String(), tooManyHunks.String(), "*** Begin Patch\n*** Update File: x\n@@\n-old\n+new\n*** End Patch", strings.Repeat("x", patchMaxTotalBytes+1), "```diff\n" + valid + "```", valid + "\x00", "--- \"bad\"garbage\n+++ x\n"} {
+		if _, err := parsePatchDiff(diff, false); err == nil || err.kind != "invalid_diff" || err.field != "diff" {
 			t.Fatalf("invalid input accepted: size=%d error=%+v", len(diff), err)
 		}
 	}
@@ -1087,6 +1173,7 @@ func TestUnifiedPatchRetainsPathAndApprovalBoundaries(t *testing.T) {
 		name, diff string
 		roots      []string
 	}{
+		{"context outside", "*** Begin Patch\n*** Update File: " + filepath.Join(other, "x") + "\n@@\n-old\n+new\n*** End Patch", []string{root}},
 		{"ambiguous relative", makeDiff("a/x", "b/x"), []string{root, other}},
 		{"outside", makeDiff(filepath.Join(other, "x"), filepath.Join(other, "x")), []string{root}},
 		{"traversal", makeDiff("../x", "../x"), []string{root}},

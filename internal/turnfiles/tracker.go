@@ -33,11 +33,12 @@ type Tracker struct {
 }
 
 type turnState struct {
-	calls   map[string]*callSnapshot
-	initial map[fileKey]fileSnapshot
-	final   map[fileKey]fileSnapshot
-	touched map[fileKey]struct{}
-	origins map[fileKey]store.FileChangeOrigin
+	calls       map[string]*callSnapshot
+	initial     map[fileKey]fileSnapshot
+	final       map[fileKey]fileSnapshot
+	touched     map[fileKey]struct{}
+	origins     map[fileKey]store.FileChangeOrigin
+	pendingText map[string]pendingTextEdit
 	// First-seen canonical roots group entries consistently, not grant access.
 	roots []string
 }
@@ -138,22 +139,7 @@ func (t *Tracker) BeginCallWithOrigin(turnID, callID string, roots, targets []st
 		t.mu.Unlock()
 		return nil
 	}
-	if tracked == nil {
-		tracked = newTurnState()
-		t.turns[turnID] = tracked
-	}
-	for _, root := range roots {
-		known := false
-		for _, existing := range tracked.roots {
-			if existing == root {
-				known = true
-				break
-			}
-		}
-		if !known {
-			tracked.roots = append(tracked.roots, root)
-		}
-	}
+	tracked = t.ensureTurn(turnID, roots)
 	call := &callSnapshot{
 		roots:   roots,
 		targets: targets,
@@ -185,6 +171,16 @@ func (t *Tracker) BeginCallWithOrigin(turnID, callID string, roots, targets []st
 // EndCall captures the same scope after the tool returns and folds its net
 // mutations into the turn. It does not attribute changes outside this call.
 func (t *Tracker) EndCall(turnID, callID string) error {
+	return t.endCall(turnID, callID, false, nil)
+}
+
+// EndFileEdit finishes an external editor's successful file edit. The editor
+// reports exact paths, including files already written when we got the event.
+func (t *Tracker) EndFileEdit(turnID, callID string, patches []TextPatch) error {
+	return t.endCall(turnID, callID, true, patches)
+}
+
+func (t *Tracker) endCall(turnID, callID string, editor bool, patches []TextPatch) error {
 	turnID = strings.TrimSpace(turnID)
 	callID = strings.TrimSpace(callID)
 	t.mu.Lock()
@@ -207,7 +203,15 @@ func (t *Tracker) EndCall(turnID, callID string) error {
 		t.mu.Unlock()
 		return err
 	}
-	changed := changedFileKeys(call.before, after)
+	var changed []fileKey
+	if !editor {
+		changed = changedFileKeys(call.before, after)
+	} else {
+		// Fold even an edit that returned a previously touched file to its
+		// initial contents. Finish compares the endpoints once per turn.
+		call.recoverOriginals(after, patches)
+		changed = call.known
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -217,23 +221,54 @@ func (t *Tracker) EndCall(turnID, callID string) error {
 	}
 	delete(current.calls, callID)
 	for _, key := range changed {
-		// A new parent grant can change the root-relative spelling without
-		// changing the entry. Retain its first baseline and latest result.
-		stableKey := current.stableFileKey(key)
-		if _, seen := current.touched[stableKey]; !seen {
-			current.touched[stableKey] = struct{}{}
-			if file, exists := call.before[key]; exists {
-				current.initial[stableKey] = file
-			}
-		}
-		if file, exists := after[key]; exists {
-			current.final[stableKey] = file
-		} else {
-			delete(current.final, stableKey)
-		}
-		current.origins[stableKey] = mergeFileChangeOrigin(current.origins[stableKey], call.origin)
+		current.mergeFile(key, call.before[key], after[key], call.origin, editor)
 	}
 	return nil
+}
+
+// Caller holds t.mu.
+func (t *Tracker) ensureTurn(turnID string, roots []string) *turnState {
+	tracked := t.turns[turnID]
+	if tracked == nil {
+		tracked = newTurnState()
+		t.turns[turnID] = tracked
+	}
+	for _, root := range roots {
+		known := false
+		for _, existing := range tracked.roots {
+			if existing == root {
+				known = true
+				break
+			}
+		}
+		if !known {
+			tracked.roots = append(tracked.roots, root)
+		}
+	}
+	return tracked
+}
+
+func (current *turnState) mergeFile(key fileKey, before, after fileSnapshot, origin store.FileChangeOrigin, editor bool) {
+	// A new parent grant can change the root-relative spelling without
+	// changing the entry. Retain its first baseline and latest result.
+	stableKey := current.stableFileKey(key)
+	if _, seen := current.touched[stableKey]; !seen {
+		// A late notification with no verified baseline must not mask
+		// the next cumulative diff for the same path.
+		if editor && (before.typeName == "" && after.typeName == "" || sameFileState(before, after)) {
+			return
+		}
+		current.touched[stableKey] = struct{}{}
+		if before.typeName != "" {
+			current.initial[stableKey] = before
+		}
+	}
+	if after.typeName != "" {
+		current.final[stableKey] = after
+	} else {
+		delete(current.final, stableKey)
+	}
+	current.origins[stableKey] = mergeFileChangeOrigin(current.origins[stableKey], origin)
 }
 
 func (t *Tracker) Finish(turnID string) ([]store.TurnFileChangeInput, error) {

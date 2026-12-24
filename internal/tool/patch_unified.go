@@ -12,7 +12,7 @@ var unifiedIndexHeader = regexp.MustCompile(`^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+
 
 // Parse text only. No shell, Git config, path guessing or fuzzy matching is
 // involved; the resulting operations use the normal patch approval transaction.
-func parseUnifiedPatch(diff string, relocate bool) ([]patchFileArg, *toolArgumentError) {
+func parsePatchDiff(diff string, relocate bool) ([]patchFileArg, *toolArgumentError) {
 	if len(diff) > patchMaxTotalBytes {
 		return nil, unifiedPatchError(1, "diff exceeds the 2 MiB input limit; split it into smaller batches")
 	}
@@ -20,15 +20,11 @@ func parseUnifiedPatch(diff string, relocate bool) ([]patchFileArg, *toolArgumen
 		return nil, unifiedPatchError(1, "diff must be non-empty UTF-8 text without NUL bytes")
 	}
 	lines := strings.Split(diff, "\n")
-	if strings.TrimSuffix(lines[0], "\r") == "*** Begin Patch" {
-		return nil, &toolArgumentError{
-			kind: "invalid_diff", field: "diff",
-			detail: "Codex apply_patch format (*** Begin Patch) cannot be used as a unified diff.",
-			hint:   "For edits, copy a unique block of complete original lines into old_text and omit start_line. Example: " + filePatchEditExample,
-		}
-	}
 	if lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
+	}
+	if strings.TrimSuffix(lines[0], "\r") == "*** Begin Patch" {
+		return parseContextPatch(lines, relocate)
 	}
 	var files []patchFileArg
 	for at := 0; at < len(lines); {
@@ -156,6 +152,32 @@ func parseUnifiedPatch(diff string, relocate bool) ([]patchFileArg, *toolArgumen
 	return files, nil
 }
 
+// ReverseUnifiedHunks recovers the original text from an already applied
+// unified diff in memory. Never relocate hunks or open paths from the patch.
+func ReverseUnifiedHunks(current, hunks string) (string, error) {
+	files, parseErr := parsePatchDiff("--- a/file\n+++ b/file\n"+hunks, false)
+	if parseErr != nil {
+		return "", parseErr
+	}
+	if len(files) != 1 {
+		return "", fmt.Errorf("expected one file's hunks")
+	}
+	edits := files[0].Hunks
+	delta := 0
+	for i := range edits {
+		h := &edits[i]
+		*h.StartLine += delta
+		delta += len(*h.NewLines) - len(*h.OldLines)
+		h.OldLines, h.NewLines = h.NewLines, h.OldLines
+		h.oldEndings, h.newEndings = h.newEndings, h.oldEndings
+	}
+	original, _, err := applyPatchHunks(current, "file", edits)
+	if err != nil {
+		return "", err
+	}
+	return original, nil
+}
+
 func parseUnifiedHunk(lines []string, at, start, oldCount, newCount int, relocate bool) (patchHunkArg, int, *toolArgumentError) {
 	oldLines, newLines := []string{}, []string{}
 	h := patchHunkArg{StartLine: &start, Relocate: &relocate, OldLines: &oldLines, NewLines: &newLines, oldEndings: []string{}, newEndings: []string{}}
@@ -259,5 +281,5 @@ func unifiedPatchPath(header string, line int) (string, *toolArgumentError) {
 }
 
 func unifiedPatchError(line int, detail string) *toolArgumentError {
-	return &toolArgumentError{kind: "invalid_diff", field: "diff", detail: fmt.Sprintf("Unified diff line %d: %s", line, detail), hint: "Provide complete ---/+++ headers and exact @@ hunks with matching counts. Use files input for unsupported operations; no files were changed."}
+	return &toolArgumentError{kind: "invalid_diff", field: "diff", detail: fmt.Sprintf("Unified diff line %d: %s", line, detail), hint: "Provide complete ---/+++ headers and exact @@ hunks with matching counts. For edits without line counts use " + filePatchContextExample + ". No files were changed."}
 }

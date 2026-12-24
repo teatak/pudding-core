@@ -553,10 +553,10 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 				return nil, ErrLocalAgentDesktop
 			}
 			if source == assistantResultSource {
-				if previous.LocalAgent.Source != "desktop" {
+				if !isInteractiveAgentSource(previous.LocalAgent.Source) {
 					return nil, ErrLocalAgentDesktop
 				}
-				// Validate the original desktop authorization. The new turn keeps its
+				// Validate the original interactive authorization. The new turn keeps its
 				// result-only source, so its tools cannot delegate further Codex work.
 				accessCtx = WithRequestSource(ctx, previous.LocalAgent.Source)
 			}
@@ -1340,6 +1340,7 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 	calls := map[string]tool.Call{}
 	callOrder := []string{}
 	finished := map[string]bool{}
+	fileCalls := make(map[string]*acpFileCall)
 	// Keep the tool use at its start position. ACP may replace its input later
 	// or identify a previously unlabelled call as a form via elicitation/create.
 	recordACPTool := func(toolID string, call tool.Call) error {
@@ -1485,6 +1486,9 @@ func (e *Engine) promptLocal(ctx context.Context, id, turnID string, resolved *r
 				if outputErr != nil {
 					stop()
 					return
+				}
+				if !finished[call.CallID] && e.turnFiles != nil {
+					e.trackACPFiles(ctx, hostTurn, r.state.CWD, fileCalls, call, update)
 				}
 				if !finished[call.CallID] && (update.Status == "completed" || update.Status == "failed") {
 					if update.ToolCallID == r.state.PendingQuestionID {

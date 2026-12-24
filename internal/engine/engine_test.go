@@ -4477,14 +4477,18 @@ func TestProjectAskApprovalRequiresFileWriteApproval(t *testing.T) {
 }
 
 func TestPatchApprovalCarriesDiffAndAppliesAfterApproval(t *testing.T) {
-	for _, unified := range []bool{false, true} {
-		t.Run(fmt.Sprintf("unified=%t", unified), func(t *testing.T) {
-			testPatchApprovalCarriesDiffAndAppliesAfterApproval(t, unified)
+	for _, tc := range []struct{ name, diff string }{
+		{"structured", ""},
+		{"unified", "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old text\n+new text\n"},
+		{"context", "*** Begin Patch\n*** Update File: notes.txt\n@@\n-old text\n+new text\n*** End Patch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPatchApprovalCarriesDiffAndAppliesAfterApproval(t, tc.diff)
 		})
 	}
 }
 
-func testPatchApprovalCarriesDiffAndAppliesAfterApproval(t *testing.T, unified bool) {
+func testPatchApprovalCarriesDiffAndAppliesAfterApproval(t *testing.T, diff string) {
 	ctx := context.Background()
 	ms := storetest.New(t)
 	hub := event.NewHub()
@@ -4501,7 +4505,7 @@ func testPatchApprovalCarriesDiffAndAppliesAfterApproval(t *testing.T, unified b
 	if err := ms.CreateProject(ctx, project); err != nil {
 		t.Fatal(err)
 	}
-	client := &patchApprovalClient{unified: unified}
+	client := &patchApprovalClient{diff: diff}
 	eng := New(ms, hub, mapResolver{"patch": client}, ms, WithTools(tool.NewBuiltinRunner()), WithPlugins(&mutablePluginSource{defs: plugin.BuiltinDefinitions()}))
 	defer eng.Stop()
 	sid := "sess_patch_approval"
@@ -6481,7 +6485,7 @@ type fileWriteApprovalClient struct {
 
 type patchApprovalClient struct {
 	requests []provider.Request
-	unified  bool
+	diff     string
 }
 
 type gitCommitApprovalClient struct {
@@ -6539,8 +6543,8 @@ func (c *patchApprovalClient) Stream(_ context.Context, req provider.Request) (<
 			"scope": "project",
 			"files": []map[string]any{{"path": "notes.txt", "action": "replace", "content": "new text\n", "expected_hash": fmt.Sprintf("%x", sha256.Sum256([]byte("old text\n")))}},
 		})
-		if c.unified {
-			args, _ = json.Marshal(map[string]any{"scope": "project", "diff": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old text\n+new text\n"})
+		if c.diff != "" {
+			args, _ = json.Marshal(map[string]any{"scope": "project", "diff": c.diff})
 		}
 		out <- provider.Chunk{Tool: &provider.ToolCallChunk{Index: 0, CallID: "call_file_patch", Name: tool.FilePatch, ArgsDelta: string(args)}}
 		out <- provider.Chunk{Done: true, Finish: provider.FinishToolCalls}

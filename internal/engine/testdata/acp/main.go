@@ -225,6 +225,38 @@ func main() {
 			}
 			reply(m.ID, map[string]any{"configOptions": configOptions()})
 		case "":
+			if m.ID == "edit-permission" && pending != nil {
+				var result struct{ Outcome struct{ OptionID string } }
+				if err := json.Unmarshal(m.Result, &result); err != nil {
+					panic(err)
+				}
+				status := "failed"
+				if result.Outcome.OptionID == "allow-this" {
+					if err := os.WriteFile("added.txt", []byte("new\n"), 0600); err != nil {
+						panic(err)
+					}
+					status = "completed"
+				}
+				// The preview arrived before approval. Completion carries only status.
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "create", "status": status})
+				if status == "completed" {
+					// A peer may report edits only after writing, without a separate start.
+					for i, text := range []string{"middle\n", "final\n"} {
+						before, err := os.ReadFile("demo.txt")
+						if err != nil {
+							panic(err)
+						}
+						if err := os.WriteFile("demo.txt", []byte(text), 0600); err != nil {
+							panic(err)
+						}
+						notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": fmt.Sprintf("modify-%d", i), "kind": "edit", "status": "completed",
+							"content": []any{map[string]string{"type": "diff", "path": "demo.txt", "oldText": string(before), "newText": text}}})
+					}
+				}
+				reply(pending, map[string]string{"stopReason": "end_turn"})
+				pending = nil
+				continue
+			}
 			if m.ID == "native-question" && pending != nil {
 				result := m.Result
 				status := "completed"
@@ -538,6 +570,15 @@ func main() {
 					reply(pending, map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 7, "outputTokens": 3}})
 					pending = nil
 				}
+				continue
+			}
+			if strings.HasSuffix(text, "native-file-edits") {
+				pending = m.ID
+				call := map[string]any{"toolCallId": "create", "kind": "edit", "title": "New file", "rawInput": map[string]string{"file_path": "added.txt", "content": "new\n"}}
+				notify(sessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "create", "kind": "edit", "status": "pending",
+					"content": []any{map[string]string{"type": "diff", "path": "added.txt", "newText": "new\n"}}})
+				options := []any{map[string]string{"optionId": "allow-this", "kind": "allow_once"}, map[string]string{"optionId": "deny-this", "kind": "reject_once"}}
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": "edit-permission", "method": "session/request_permission", "params": map[string]any{"sessionId": sessionID, "toolCall": call, "options": options}})
 				continue
 			}
 			if strings.HasSuffix(text, "permission-test") || strings.HasSuffix(text, "host-permission-tools") || strings.HasSuffix(text, "host-permission-call") || strings.HasSuffix(text, "host-permission-lazy-tools") || strings.HasSuffix(text, "host-permission-lazy-call") {

@@ -76,6 +76,9 @@ func Open(ctx, lifetime context.Context, binary, home, cwd string, token func() 
 		`model_providers.openai_chatgpt_plan.wire_api="responses"`, "model_providers.openai_chatgpt_plan.supports_websockets=false",
 		`shell_environment_policy.inherit="none"`, `shell_environment_policy.exclude=["` + tokenEnv + `","ACCESS_TOKEN","PUDDING_MCP_HOST_TOKEN"]`,
 		"features.apps=false", "features.shell_snapshot=false", `web_search="disabled"`,
+		// ChatGPT plan sharing rejects native agent_message history. Pudding
+		// delegates through its own host tools, independently of Codex subagents.
+		"agents.enabled=false",
 	} {
 		args = append(args, "-c", v)
 	}

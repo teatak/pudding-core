@@ -357,15 +357,21 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		input = append([]codexruntime.Input{{Type: "text", Text: hostPrompt}}, input...)
 		e.startLocalHost(secret, hostTurn)
 	}
-	tools := codexToolTurn{engine: e, sessionID: id, turnID: turnID, parts: parts, calls: make(map[string]tool.Call)}
+	tools := codexToolTurn{engine: e, sessionID: id, turnID: turnID, cwd: cfg.CWD, parts: parts, calls: make(map[string]tool.Call)}
 	result, err := cli.Run(hostCtx, thread, resolved.model, cfg.ReasoningEffort, input, codexruntime.Handlers{
+		RequestSummary:      !executor,
 		PreviousTotalTokens: state.CodexReportedTotal,
 		RecordUsage: func(u codexruntime.Tokens) {
 			e.recordUsage(context.WithoutCancel(ctx), id, turnID, resolved.providerName, resolved.model, 0, codexUsageInfo(u), 1)
 		},
+		TurnDiff: tools.finishFileEdit,
 		Tool: func(item codexruntime.Item, raw json.RawMessage, complete bool) error {
 			outputMu.Lock()
 			defer outputMu.Unlock()
+			tools.finishFileEdit("")
+			if item.Type == "fileChange" && item.ID != "" && e.turnFiles != nil && e.LocalHostMode(hostTurn, session.ActiveMode) == store.ModeCode {
+				tools.trackFiles(hostCtx, item, complete)
+			}
 			return tools.update(item, raw, complete, ctx.Err() != nil)
 		},
 		Approval: func(approvalCtx context.Context, method string, req codexruntime.Approval) string {
@@ -415,6 +421,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 			return e.localOutputDelta(id, turnID, parts, part, text)
 		},
 	})
+	tools.finishFileEdit("")
 	if result.Status == "failed" && ctx.Err() == nil {
 		expires := credential.ExpiresAt()
 		slog.WarnContext(ctx, "engine: Codex turn failed", "sessionID", id, "turnID", turnID,

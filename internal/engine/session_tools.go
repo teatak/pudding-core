@@ -13,7 +13,7 @@ import (
 	"github.com/teatak/pudding-core/internal/tool"
 )
 
-var errSessionCollaborationUnavailable = errors.New("cross-conversation tools are available only to local main conversations; child agents and session-scoped remote connections cannot access other conversations")
+var errSessionCollaborationUnavailable = errors.New("cross-conversation tools require a main conversation; child agents and session-scoped connections cannot access other conversations")
 
 func remoteConversationOrigin(config provider.ModelConfig) string {
 	for _, source := range []string{config.ConversationSource, childOrigin(config)} {
@@ -26,11 +26,17 @@ func remoteConversationOrigin(config provider.ModelConfig) string {
 
 func (e *Engine) sessionCollaborationAllowed(ctx context.Context, sessionID string) (bool, error) {
 	source, _ := ctx.Value(requestSourceKey{}).(string)
-	if source == "remote" || source == remoteConversationSource || source == "external-agent" {
+	// Only interactive endpoints promote a paired request to remoteConversationSource.
+	// A raw remote request or a result-only wake has no such authority.
+	if source == "remote" || source == "external-agent" {
 		return false, nil
 	}
-	if running := parentTurnModel(ctx); running != nil && remoteConversationOrigin(running.config) != "" {
-		return false, nil
+	if running := parentTurnModel(ctx); running != nil {
+		origin := remoteConversationOrigin(running.config)
+		resultOnly := source == assistantResultSource || childOrigin(running.config) == assistantResultSource
+		if origin == "remote" || origin == remoteConversationSource && resultOnly {
+			return false, nil
+		}
 	}
 	// External bindings authorize one session, whereas local host MCP calls use
 	// the accepted model turn's context and its ordinary main-session authority.

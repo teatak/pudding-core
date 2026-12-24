@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/store"
@@ -110,8 +114,8 @@ func TestSessionCollaborationDiscoveryReadAndScope(t *testing.T) {
 	}{
 		{"child", ctx, "child"},
 		{"remote-request", WithRequestSource(ctx, "remote"), "source"},
-		{"remote-turn", context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{ConversationSource: remoteConversationSource}}), "source"},
-		{"remote-local-turn", context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: remoteConversationSource}}}), "source"},
+		{"unscoped-remote-turn", context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{ConversationSource: "remote"}}), "source"},
+		{"unscoped-remote-local-turn", context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: "remote"}}}), "source"},
 		{"external-binding", WithRequestSource(ctx, "external-agent"), "source"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,6 +135,29 @@ func TestSessionCollaborationDiscoveryReadAndScope(t *testing.T) {
 			send := eng.executeAllowedTool(tc.ctx, tc.sid, "", store.ModeCode, tool.Call{CallID: "send", Name: tool.SessionSend, Args: mustJSON(map[string]string{"session_id": "target", "prompt": "Check the work"})})
 			if send.Ok || !strings.Contains(send.Content, "session-scoped") {
 				t.Fatal("restricted session reached dispatch", send)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"paired-request", AllowRemoteConversation(WithRequestSource(ctx, "remote"))},
+		{"remote-turn", context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{ConversationSource: remoteConversationSource}})},
+		{"remote-local-turn", context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{config: provider.ModelConfig{LocalAgent: &provider.LocalAgentConfig{Source: remoteConversationSource}}})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defs, err := eng.ToolDefinitions(tc.ctx, "source", store.ModeCode)
+			if err != nil || !tool.HasDefinition(defs, tool.SessionList) || !tool.HasDefinition(defs, tool.SessionRead) || !tool.HasDefinition(defs, tool.SessionSend) {
+				t.Fatalf("paired conversation missing collaboration tools: %v, %v", defs, err)
+			}
+			read := eng.executeAllowedTool(tc.ctx, "source", "", store.ModeChat, tool.Call{CallID: "read", Name: tool.SessionRead, Args: json.RawMessage(`{"session_id":"target","limit":1}`)})
+			if !read.Ok || !strings.Contains(read.Content, `"id":"target"`) {
+				t.Fatal("paired conversation cannot read target", read)
+			}
+			send := eng.executeAllowedTool(tc.ctx, "source", "", store.ModeChat, tool.Call{CallID: "send", Name: tool.SessionSend, Args: json.RawMessage(`{"session_id":"target","prompt":"Review"}`)})
+			if send.Ok || !strings.Contains(send.Content, "capability_required") {
+				t.Fatal("chat mode must still require work capability", send)
 			}
 		})
 	}
@@ -250,6 +277,58 @@ func TestSessionSendQueueSteerAndCollectionChoice(t *testing.T) {
 				t.Fatal("dispatch changed destination permissions", target, err)
 			}
 		})
+	}
+}
+
+func TestPairedCodexSessionDispatchesToAntigravityAndReceivesResult(t *testing.T) {
+	eng, db, _ := newCodexFixtureEngine(t)
+	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
+	parent := &resolvedModel{providerName: codexaccount.Provider, model: "fixture-model", config: provider.ModelConfig{
+		LocalAgent: &provider.LocalAgentConfig{Source: remoteConversationSource, AccountID: "original"},
+	}}
+	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
+	for _, session := range []*store.Session{
+		{ID: "source", Provider: parent.providerName, Model: parent.model, ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession},
+		{ID: "target", Provider: acp.Provider, Model: "flash"},
+	} {
+		if err := db.CreateSession(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: "source", TurnID: "assign", ClientMessageID: "user", UserMessageID: "input", UserText: "Review", Provider: parent.providerName, Model: parent.model, ModelConfig: mustJSON(parent.config)}); err != nil {
+		t.Fatal(err)
+	}
+	host := &LocalHostTurn{
+		SessionID: "source", TurnID: "assign", Context: ctx, mu: new(sync.Mutex),
+		active: &activeTurn{turnID: "assign"}, parts: &turnPartAccumulator{},
+	}
+	reply, err := eng.CallLocalHost(t.Context(), host, tool.SessionSend, json.RawMessage(`{"session_id":"target","prompt":"PAIRED_REVIEW_RESULT","collect_result":true}`))
+	var receipt sessionTaskReceipt
+	if err != nil || !reply.Result.Ok || json.Unmarshal([]byte(reply.Result.Content), &receipt) != nil || receipt.SessionID != "target" || !receipt.CollectResult {
+		t.Fatalf("paired host dispatch: %+v %v", reply.Result, err)
+	}
+	eng.Wait()
+	worker, _, err := db.LookupSubmission(ctx, "target", receipt.ClientMessageID)
+	if err != nil || worker == nil || worker.Status != store.TurnCompleted || worker.Provider != acp.Provider {
+		t.Fatalf("target did not run its own agent: %+v %v", worker, err)
+	}
+	if _, err := db.FinishTurn(ctx, store.FinishTurnInput{TurnID: "assign", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	eng.AssignedWorkChanged()
+	eng.Wait()
+	page, err := db.ListTurnsPage(ctx, "source", "", 3)
+	if err != nil || len(page.Turns) != 2 || page.Turns[1].Status != store.TurnCompleted || page.Turns[1].Provider != codexaccount.Provider {
+		t.Fatalf("missing Codex result: %+v %v", page, err)
+	}
+	if !slices.ContainsFunc(page.Turns[1].Messages, func(m *store.Message) bool {
+		return m.Role == store.RoleAssistant && strings.Contains(m.Text, "PAIRED_REVIEW_RESULT")
+	}) {
+		t.Fatal("the paired Codex conversation did not receive the worker's answer")
+	}
+	runs, err := db.ListAssistantTaskRuns(ctx, "source")
+	if err != nil || len(runs) != 1 || !runs[0].ResultCollected || runs[0].SessionID != "target" {
+		t.Fatal("assigned work not collected", runs, err)
 	}
 }
 

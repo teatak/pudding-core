@@ -85,7 +85,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, prefe
 	}
 	codeToolGuidance := ""
 	if preferHostTools && sess.ActiveMode == store.ModeCode {
-		codeToolGuidance = " In Code mode, find filenames with builtin_file_list, search content with builtin_file_search, and read matches with builtin_file_slice. Use builtin_code_* for LSP queries. Prefer builtin_file_patch (path+old_text/new_text or atomic same-root files[]) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo. Fetch schemas once in a discover_tools(queries:[...]) batch and reuse them via run_tool."
+		codeToolGuidance = " In Code mode, find filenames with builtin_file_list, search content with builtin_file_search, and read matches with builtin_file_slice. Use builtin_code_* for LSP queries. Prefer builtin_file_patch (path+old_text/new_text, a line-number-free *** Begin Patch string in diff, or atomic same-root files[]) and builtin_file_write for authorized project edits so Pudding tracks turn diffs and undo/redo. Fetch schemas once in a discover_tools(queries:[...]) batch and reuse them via run_tool."
 	}
 	if sess.ActiveMode == store.ModeCode && runtime.GOOS == "darwin" {
 		codeToolGuidance += " Reuse authorized directories. Start builds and tests in the project sandbox. Use $TMPDIR in Pudding commands and scope=temp with the same relative paths in Pudding file tools for shared scratch files and the Browser plugin for page screenshots when available. For public JSON metadata use a standalone curl -q -fsSL -- 'URL' without an interpreter pipeline."
@@ -95,7 +95,7 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, prefe
 	if flow := currentOrchestration(ctx); flow != nil {
 		const hostTools = `
 Use only this Pudding server via run_tool({"tool":"<name>","arguments":{...}}). Native tools are read-only. Use these supplied forms directly without discovery: builtin_file_list or builtin_file_slice with {"scope":"project","path":"..."} (list "." for roots). Locate text with builtin_file_search using query. Slices use 1-based start/end. If preview_only, read missing lines with a smaller range before following nextStart. Request include_hash=true for whole-file replacement.`
-		const editTools = ` For builtin_file_patch pass {"path":"...","old_text":"...","new_text":"..."} with exact whole lines, or {"files":[...]} for a batch of such edits. Encode newlines once. Batch missing schemas in one discover_tools call with queries.`
+		const editTools = ` For builtin_file_patch pass {"path":"...","old_text":"...","new_text":"..."} with exact whole lines. For multiple edits use {"diff":"*** Begin Patch\n*** Update File: x\n@@\n-old\n+new\n*** End Patch"} or {"files":[...]}. Use @@ with a complete function header to narrow the match. Encode newlines once. Batch missing schemas in one discover_tools call with queries.`
 		if activeExecution(ctx) != nil {
 			toolGuidance = ""
 			codeToolGuidance = hostTools + editTools

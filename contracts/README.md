@@ -115,9 +115,12 @@ selection of a native multiple select and an empty array clears it. Validation
 precedes mutation and the complete selected set is read back.
 `/browser/tabs/drag` / `builtin_browser_drag` accepts source/target objects with
 an observed selector or x/y plus observationID, optional frameID/windowID,
-modifiers and durationMs (100..2000, default 400). Both endpoints must be visible
-in the same frame/window. Pointer capture and native HTML5 drag data are supported;
-cross-frame/window dragging is unsupported; file upload uses the upload tool. Cancellation
+modifiers and durationMs (100..2000, default 400). Both endpoints must belong to
+the same frame/window. Use refs for loaded offscreen elements. The browser keeps
+visible endpoints in place, scrolls before pressing when both can fit, and scrolls
+while dragging for longer distances. Coordinates are validated before scrolling.
+Pointer capture and native HTML5 drag data are supported.
+Cross-frame/window dragging is unsupported. File upload uses the upload tool. Cancellation
 balances mouse release, cancels native dragging and removes drag interception.
 An interrupted gesture is never automatically replayed. Core and Desktop must
 be updated together; older click and scalar select requests remain valid.
@@ -859,22 +862,32 @@ without it, only creation is allowed. Missing versions report
 `file_version_required`; changed or deleted files report `file_conflict` without
 writing. Skill and temp writes remain compatible and accept the optional check.
 
-`builtin_file_patch` accepts either the existing `files` array or a `diff` string
-containing standard unified text headers and hunks. Optional top-level `relocate`
-applies only to `diff`; structured hunks retain their own option. Both default to
-unique exact relocation. Structured `start_line` is optional for non-empty
+`builtin_file_patch` accepts a single `path` edit, a `files` batch or a `diff` string.
+For edits without line numbers use a context patch such as
+`{"diff":"*** Begin Patch\n*** Update File: demo.py\n@@ def second():\n-    return 1\n+    return 2\n*** End Patch"}`.
+Use `@@` for a unique whole-line match. An optional complete header (trimmed at
+both ends) restricts matching to its indented body. Stack headers for nested
+blocks. Prefix unchanged, removed and added lines with a space, `-` and `+`
+respectively. Pure insertions require context, a header (insert after it)
+or `*** End of File` (append). Use one header per file, `*** Add File: path`
+with `+` lines to create, and `*** Delete File: path` for a destructive deletion.
+Context edits require relocation.
+
+Standard unified diffs and single text edits accept top-level `relocate`.
+Structured hunks retain their own option. Both default to unique exact relocation.
+Structured `start_line` is optional for non-empty
 `old_lines`: omitted coordinates require a unique exact source block. A supplied
 coordinate that already matches selects that occurrence; stale coordinates move
 only to a unique exact match. `relocate=false` requires exact coordinates, and
-empty-source insertions always require a line and cannot relocate. Missing or
+structured insertions without source lines require an explicit line. Missing or
 ambiguous matches and overlapping resolved hunks reject the batch. Explicit
 coordinates remain one-based; zero, negative and null values are invalid.
 `files[].relocations` includes content-located hunks, omitting `requestedStartLine`
 when no coordinate was supplied; failed recovery likewise omits `startLine` when
-absent from the request. Both forms use
+absent from the request. All forms use
 the same permission checks, approval snapshot, atomic writer and turn-file replay.
-Line endings and no-final-newline markers participate in exact matching. Whole
-file deletion must match the entire source. Malformed text reports
+In standard unified diffs, exact matches include line endings and no-final-newline
+markers. A unified deletion must match the entire source. Malformed text reports
 `invalid_arguments` with `errorKind=invalid_diff` and the offending diff line;
 no file is written. Text input is capped at 2 MiB, 16 files and 64 hunks per file.
 Binary/rename/mode changes, executable creation and empty-file creation/deletion

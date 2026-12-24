@@ -9,8 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
 
 	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/engine/testdata/host"
@@ -24,6 +27,10 @@ func main() {
 	// The app-server must not inherit the parent CLI's history database.
 	if !filepath.IsAbs(os.Getenv("CODEX_HOME")) || os.Getenv("CODEX_SQLITE_HOME") != "" {
 		os.Exit(18)
+	}
+	i := slices.Index(os.Args, "agents.enabled=false")
+	if i < 1 || os.Args[i-1] != "-c" {
+		panic("the ChatGPT plan must disable Codex native subagents")
 	}
 	checkToken := func() {
 		var access strings.Builder
@@ -316,6 +323,40 @@ func main() {
 				text("partial")
 				_ = child.Wait()
 				return
+			case strings.HasSuffix(input, "edit-twice"), strings.HasSuffix(input, "edit-again"):
+				path, err := filepath.Abs("demo.txt")
+				if err != nil {
+					panic(err)
+				}
+				start, err := os.ReadFile(path)
+				if err != nil {
+					panic(err)
+				}
+				// App Server may deliver item/started after apply_patch has
+				// written the file. The native diff is cumulative per turn.
+				prior := string(start)
+				values := []string{"new\n", "final\n"}
+				if strings.HasSuffix(input, "edit-again") {
+					values = []string{"last\n"}
+				}
+				for i, next := range values {
+					if err := os.WriteFile(path, []byte(next), 0600); err != nil {
+						panic(err)
+					}
+					hunk := "@@ -1 +1 @@\n-" + prior + "+" + next
+					item := map[string]any{"type": "fileChange", "id": fmt.Sprintf("edit-%d", i), "status": "inProgress",
+						"changes": []any{map[string]any{"path": path, "kind": map[string]string{"type": "update"}, "diff": hunk}}}
+					params := map[string]any{"threadId": thread, "turnId": turn, "item": item}
+					notify("item/started", params)
+					item["status"] = "completed"
+					notify("item/completed", params)
+					patch := fmt.Sprintf("diff --git a/demo.txt b/demo.txt\nindex %s..%s\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-%s+%s",
+						plumbing.ComputeHash(plumbing.BlobObject, start), plumbing.ComputeHash(plumbing.BlobObject, []byte(next)), start, next)
+					notify("turn/diff/updated", map[string]string{"threadId": thread, "turnId": turn, "diff": patch})
+					prior = next
+				}
+				text("fixture edited file")
+				complete("completed")
 			case strings.HasSuffix(input, "permission-test"):
 				const cmd = "echo fixture"
 				if sessionApproved[cmd] {

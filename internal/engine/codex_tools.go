@@ -16,11 +16,12 @@ import (
 )
 
 type codexToolTurn struct {
-	engine            *Engine
-	sessionID, turnID string
-	parts             *turnPartAccumulator
-	calls             map[string]tool.Call
-	order             []string
+	engine               *Engine
+	sessionID, turnID    string
+	cwd, pendingFileEdit string
+	parts                *turnPartAccumulator
+	calls                map[string]tool.Call
+	order                []string
 }
 
 func (t *codexToolTurn) update(item codexruntime.Item, raw json.RawMessage, completed, cancelled bool) error {
@@ -115,7 +116,7 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 		var proposal struct{ Changes json.RawMessage }
 		if json.Unmarshal(call.Args, &proposal) == nil {
 			input["changes"] = proposal.Changes
-			changePaths = codexFileChangePaths(proposal.Changes)
+			changePaths = codexFileChangePaths(proposal.Changes, false)
 			if len(changePaths) > 0 {
 				input["paths"] = changePaths
 			}
@@ -155,28 +156,43 @@ func (t *codexToolTurn) permission(ctx context.Context, method string, p codexru
 	return "cancel"
 }
 
-func codexFileChangePaths(raw json.RawMessage) []string {
+func codexFileChangePaths(raw json.RawMessage, includeMoves bool) []string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
 	var items []struct {
-		Path string `json:"path"`
+		Path string          `json:"path"`
+		Kind json.RawMessage `json:"kind"`
 	}
 	if json.Unmarshal(raw, &items) != nil {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(items))
 	paths := make([]string, 0, len(items))
-	for _, item := range items {
-		path := strings.TrimSpace(item.Path)
-		if path == "" {
-			continue
+	add := func(path string) {
+		if strings.TrimSpace(path) == "" {
+			return
 		}
 		if _, dup := seen[path]; dup {
-			continue
+			return
 		}
 		seen[path] = struct{}{}
 		paths = append(paths, path)
+	}
+	for _, item := range items {
+		if !includeMoves {
+			add(strings.TrimSpace(item.Path))
+			continue
+		}
+		add(item.Path)
+		var kind struct {
+			MovePath      string `json:"move_path"`
+			MovePathCamel string `json:"movePath"`
+		}
+		if json.Unmarshal(item.Kind, &kind) == nil {
+			add(kind.MovePath)
+			add(kind.MovePathCamel)
+		}
 	}
 	return paths
 }

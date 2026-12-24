@@ -61,36 +61,45 @@ func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
 	}
 	steer := make(chan struct{}, 1)
 	type outcome struct {
-		result Result
-		err    error
-		text   string
+		result        Result
+		err           error
+		text, summary string
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		var text string
+		var text, summary string
 		result, err := c.Run(ctx, "thread-A", "chosen", "low", []Input{{Type: "text", Text: "initial"}}, Handlers{
-			Ready: func() { steer <- struct{}{} }, Steering: steer,
+			RequestSummary: true,
+			Ready:          func() { steer <- struct{}{} }, Steering: steer,
 			TakeSteers: func(seal bool) ([]Input, error) {
 				if seal {
 					return nil, nil
 				}
 				return []Input{{Type: "text", Text: "correction"}}, nil
 			},
-			Delta: func(_ bool, s string) error { text += s; return nil },
+			Delta: func(thought bool, s string) error {
+				if thought {
+					summary += s
+				} else {
+					text += s
+				}
+				return nil
+			},
 		})
-		done <- outcome{result, err, text}
+		done <- outcome{result, err, text, summary}
 	}()
 	m := read("turn/start")
 	var start struct {
-		ThreadID, Model, Effort string
-		Input                   []Input
+		ThreadID, Model, Effort, Summary string
+		Input                            []Input
 	}
-	if err := json.Unmarshal(m.Params, &start); err != nil || start.ThreadID != "thread-A" || start.Model != "chosen" || start.Effort != "low" || len(start.Input) != 1 || start.Input[0].Text != "initial" {
+	if err := json.Unmarshal(m.Params, &start); err != nil || start.ThreadID != "thread-A" || start.Model != "chosen" || start.Effort != "low" || start.Summary != "auto" || len(start.Input) != 1 || start.Input[0].Text != "initial" {
 		t.Fatalf("unexpected start %s", m.Params)
 	}
 	notify := func(method, params string) { c.messages <- message{Method: method, Params: json.RawMessage(params)} }
 	notify("item/agentMessage/delta", `{"threadId":"another","turnId":"native-B","delta":"wrong-thread"}`)
 	notify("turn/completed", `{"threadId":"thread-A","turn":{"id":"old-turn","status":"completed"}}`)
+	notify("item/reasoning/summaryTextDelta", `{"threadId":"thread-A","turnId":"native-B","delta":"outline"}`)
 	notify("item/agentMessage/delta", `{"threadId":"thread-A","turnId":"native-B","delta":"partial"}`)
 	c.messages <- message{ID: m.ID, Result: json.RawMessage(`{"turn":{"id":"native-B"}}`)}
 	m = read("turn/steer")
@@ -112,7 +121,7 @@ func TestSteerAndInterruptCurrentNativeTurn(t *testing.T) {
 	c.messages <- message{ID: m.ID, Result: json.RawMessage(`{}`)}
 	select {
 	case outcome := <-done:
-		if outcome.err != nil || outcome.result.TurnID != "native-B" || outcome.result.Status != "interrupted" || outcome.text != "partial" {
+		if outcome.err != nil || outcome.result.TurnID != "native-B" || outcome.result.Status != "interrupted" || outcome.text != "partial" || outcome.summary != "outline" {
 			t.Fatalf("result %+v", outcome)
 		}
 	case <-time.After(3 * time.Second):

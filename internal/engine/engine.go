@@ -562,9 +562,8 @@ func (e *Engine) Submit(ctx context.Context, in SubmitInput) (*SubmitResult, err
 		if err := json.Unmarshal(in.collaborationWake.ModelConfig, &origin); err != nil {
 			return nil, err
 		}
-		// A result-only wake keeps its local-agent admission source, while the
-		// original remote scope still restricts cross-conversation tools even
-		// if the user selected another provider before the result arrived.
+		// Keep the remote origin even if the user switched models before
+		// the result arrived. A result wake is not an interactive request.
 		if originalSource := remoteConversationOrigin(origin); originalSource != "" {
 			resolved.config.ConversationSource = originalSource
 			if err := resolved.refreshConfigJSON(); err != nil {
@@ -695,6 +694,11 @@ func (e *Engine) submitSystem(ctx context.Context, in SubmitInput, resolved *res
 	turnCtx, active := e.registerModelTurnLocked(in.SessionID, res.Turn.ID, resolved.providerName, plugin.RuntimeIDFromContext(ctx))
 	e.mu.Unlock()
 
+	// For API models ConversationSource records the original paired request.
+	// Keep the automatic result source separate from that original authority.
+	if ctx.Value(requestSourceKey{}) == assistantResultSource {
+		turnCtx = WithRequestSource(turnCtx, assistantResultSource)
+	}
 	go e.runTurn(turnCtx, in.SessionID, res.Turn.ID, resolved, client, active)
 
 	return &SubmitResult{TurnID: res.Turn.ID}, nil
