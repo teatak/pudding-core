@@ -826,16 +826,10 @@ func TestCollaborationDispatchSelectsAndRetainsModel(t *testing.T) {
 
 func TestInheritedCodexDispatchPinsParentAccount(t *testing.T) {
 	eng, st, _ := newCollaborationEngine(t, mock.New())
-	home := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "config", "codex-accounts.json"), []byte(`{"active":"second","accounts":[{"id":"first"},{"id":"second"}]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	eng.codexAccounts = codexaccount.New(home, nil)
+	// "other" is signed out while the active account "original" is usable.
+	_, eng.codexAccounts, _ = newCodexFixtureAccounts(t)
 	parent := &resolvedModel{providerName: codexaccount.Provider, model: "original-model", config: provider.ModelConfig{
-		LocalAgent: &provider.LocalAgentConfig{Source: "desktop", AccountID: "first"},
+		LocalAgent: &provider.LocalAgentConfig{Source: "desktop", AccountID: "other"},
 	}}
 	ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
 	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate"}); err != nil {

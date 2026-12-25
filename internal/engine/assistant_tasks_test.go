@@ -198,7 +198,7 @@ func TestAssistantTaskReturnsAfterSwitchingFromAPIToAntigravity(t *testing.T) {
 	}
 }
 
-func newCodexFixtureEngine(t *testing.T) (*Engine, *storetest.Store, func(string)) {
+func newCodexFixtureAccounts(t *testing.T) (string, *codexaccount.Service, func(string)) {
 	t.Helper()
 	home, bin := t.TempDir(), t.TempDir()
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
@@ -238,8 +238,14 @@ func newCodexFixtureEngine(t *testing.T) (*Engine, *storetest.Store, func(string
 		}
 	}
 	setAccount("original")
+	return home, codexaccount.New(home, cipher), setAccount
+}
+
+func newCodexFixtureEngine(t *testing.T) (*Engine, *storetest.Store, func(string)) {
+	t.Helper()
+	home, accounts, setAccount := newCodexFixtureAccounts(t)
 	db := storetest.New(t)
-	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(codexaccount.New(home, cipher)))
+	eng := New(db, event.NewHub(), mapResolver{}, db, WithAttachmentHome(home), WithCodexAccounts(accounts))
 	t.Cleanup(func() { eng.Stop(); eng.Wait() })
 	return eng, db, setAccount
 }
