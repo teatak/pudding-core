@@ -40,12 +40,14 @@ func TestComputerUnavailableGuidanceIsPlatformNeutral(t *testing.T) {
 	}
 }
 
-func TestComputerActionGuidanceLeavesObservationTimingToTheModel(t *testing.T) {
+func TestComputerActionGuidanceDistinguishesAutomaticAndRequestedObservations(t *testing.T) {
 	for _, definition := range BuiltinDefinitions() {
 		if definition.Name != ComputerAct {
 			continue
 		}
-		if !strings.Contains(definition.Description, "do not automatically observe afterward") ||
+		if !strings.Contains(definition.Description, "observeAfter=true") ||
+			!strings.Contains(definition.Description, "only unknown automatically reads the same window") ||
+			!strings.Contains(definition.Description, "Never replay an uncertain action") ||
 			!strings.Contains(definition.Description, "call builtin_computer_observe only when") ||
 			strings.Contains(definition.Description, "observationID") ||
 			strings.Contains(definition.Description, "action_sequence") ||
@@ -76,7 +78,13 @@ func TestComputerActionSchemaUsesOneActionsArrayContract(t *testing.T) {
 		if err := json.Unmarshal(definition.InputSchema, &schema); err != nil {
 			t.Fatal(err)
 		}
-		if len(schema.Properties) != 3 || schema.Properties["actions"] == nil || schema.Properties["action"] != nil || schema.Properties["elementID"] != nil {
+		want := []string{"appID", "windowID", "actions", "observeAfter", "includeAccessibility", "includeScreenshot", "query", "maxElements", "waitForStableMs"}
+		for _, key := range want {
+			if schema.Properties[key] == nil {
+				t.Errorf("missing action parameter %s", key)
+			}
+		}
+		if len(schema.Properties) != len(want) || len(schema.Required) != 3 || schema.Properties["action"] != nil || schema.Properties["elementID"] != nil {
 			t.Fatalf("unexpected top-level action schema: %s", definition.InputSchema)
 		}
 		var actions struct {
@@ -227,10 +235,10 @@ func TestComputerActionsFailurePreservesPartialResult(t *testing.T) {
 			if tc.completed > 0 {
 				actions[0] = computer.NativeAction{AppID: "com.example.App", ElementID: "first", Action: computer.ActionPress, Completed: true}
 			}
-			result := computerActionsFailure(Result{}, computer.ActionsResult{
+			result := computerActionsResult(Result{}, computer.ActionsResult{
 				Actions: actions, CompletedCount: tc.completed, FailedIndex: &tc.completed,
 				Failure: &computer.Failure{Code: "computer_action_blocked", Message: "blocked", Outcome: tc.failureOutcome, Retryable: true},
-			})
+			}, map[string]any{})
 			var payload struct {
 				OK        bool                   `json:"ok"`
 				Outcome   string                 `json:"outcome"`
@@ -668,9 +676,12 @@ type channelComputerController struct {
 	fakeComputerController
 	axError    bool
 	imageError bool
+	captures   int
 }
 
 func (f *channelComputerController) ObserveCapture(_ context.Context, sessionID, appID string, windowID uint32, _ int, output string, ax bool) (computer.NativeObservationCapture, error) {
+	f.captures++
+	f.lastSession = sessionID
 	result := computer.NativeObservationCapture{}
 	failure := &computer.Failure{Code: "computer_permission_required", Message: "channel unavailable", Outcome: "not_started"}
 	if ax {
@@ -713,6 +724,171 @@ func TestComputerObservePreservesSuccessfulChannel(t *testing.T) {
 		})
 	}
 }
+
+type postActionController struct {
+	channelComputerController
+	failure     *computer.Failure
+	readErr     error
+	acts, reads int
+	text        []string
+}
+
+func (c *postActionController) Act(ctx context.Context, sessionID, appID string, windowID uint32, actions []computer.ActionInput) (computer.ActionsResult, error) {
+	c.acts++
+	if c.failure == nil {
+		return c.fakeComputerController.Act(ctx, sessionID, appID, windowID, actions)
+	}
+	failed := len(actions) - 1
+	result, err := c.fakeComputerController.Act(ctx, sessionID, appID, windowID, actions[:failed])
+	result.FailedIndex, result.Failure = &failed, c.failure
+	return result, err
+}
+
+func (c *postActionController) Observe(_ context.Context, sessionID, appID string, windowID uint32, limit int) (computer.Observation, error) {
+	c.reads++
+	if c.acts != 1 || sessionID != "session" || appID != "com.example.App" || windowID != 42 {
+		return computer.Observation{}, errors.New("read before action or wrong observation target")
+	}
+	if c.readErr != nil {
+		return computer.Observation{}, c.readErr
+	}
+	label := "Status"
+	if len(c.text) > 0 {
+		label, c.text = c.text[0], c.text[1:]
+	}
+	return computer.Observation{AppID: appID, WindowID: &windowID, ObservedAt: strings.Repeat("t", c.reads),
+		Elements: []computer.Element{{ElementID: "state", Label: &label}}}, nil
+}
+
+func runObservedAction(t *testing.T, c *postActionController, options string, batch bool) Result {
+	t.Helper()
+	actions := `{"type":"click","x":0.2,"y":0.3}`
+	if batch {
+		actions = `{"type":"press","elementID":"first"},` + actions
+	}
+	args := `{"appID":"com.example.App","windowID":42,"actions":[` + actions + `]` + options + `}`
+	runner := NewBuiltinRunner(WithComputer(c), WithHomeDir(t.TempDir()))
+	return runner.Call(context.Background(), Call{SessionID: "session", CallID: "act", Name: ComputerAct, Args: json.RawMessage(args)})
+}
+
+func TestComputerActObservationDoesNotReplayOrOverrideOutcome(t *testing.T) {
+	unknown := &computer.Failure{Code: "computer_background_unavailable", Message: "interrupted", Outcome: "unknown"}
+	changed := &computer.Failure{Code: "computer_background_unavailable", Outcome: "unknown",
+		PointerProgress: &computer.PointerProgress{WindowState: "process_changed"}}
+	blocked := &computer.Failure{Code: "computer_app_not_foreground", Message: "stopped", Outcome: "not_started"}
+	gone := &computer.OperationError{Code: "computer_window_not_found", Message: "window unavailable", Outcome: "not_started"}
+	for _, tc := range []struct {
+		name, options    string
+		failure          *computer.Failure
+		readErr          error
+		batch            bool
+		reads, completed int
+		outcome          string
+	}{
+		{"default success", "", nil, nil, false, 0, 1, ""},
+		{"batch reads once", `,"observeAfter":true`, nil, nil, true, 1, 2, ""},
+		{"unknown automatically checks", "", unknown, nil, false, 1, 0, "unknown"},
+		{"do not observe a replacement process", `,"observeAfter":true`, changed, nil, true, 0, 1, "unknown"},
+		{"explicit opt out", `,"observeAfter":false`, unknown, nil, false, 0, 0, "unknown"},
+		{"blocked", `,"observeAfter":true`, blocked, nil, false, 0, 0, "not_started"},
+		{"partial batch", `,"observeAfter":true`, blocked, nil, true, 1, 1, "partial"},
+		{"unknown after prefix", "", unknown, nil, true, 1, 1, "unknown"},
+		{"dialog gone after unknown", "", unknown, gone, false, 1, 0, "unknown"},
+		{"dialog gone after success", `,"observeAfter":true`, nil, gone, false, 1, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &postActionController{failure: tc.failure, readErr: tc.readErr}
+			result := runObservedAction(t, c, tc.options, tc.batch)
+			var p struct {
+				OK, Retryable    bool
+				Outcome          string
+				Result           computer.ActionsResult
+				Observation      *computer.Observation
+				ObservationError *computer.Failure
+			}
+			if err := json.Unmarshal([]byte(result.Content), &p); err != nil || c.acts != 1 || c.reads != tc.reads || c.captures != 0 ||
+				result.Ok != (tc.failure == nil) || p.OK != result.Ok || p.Retryable || p.Outcome != tc.outcome ||
+				p.Result.CompletedCount != tc.completed || (p.Observation != nil) != (tc.reads > 0 && tc.readErr == nil) ||
+				(tc.readErr != nil && (p.ObservationError == nil || p.ObservationError.Code != gone.Code)) {
+				t.Fatalf("acts=%d reads=%d captures=%d result=%s", c.acts, c.reads, c.captures, result.Content)
+			}
+			if tc.failure != nil && (p.Result.Failure == nil || p.Result.Failure.Code != tc.failure.Code || p.Result.FailedIndex == nil || *p.Result.FailedIndex != tc.completed) {
+				t.Fatalf("lost failure: %s", result.Content)
+			}
+		})
+	}
+}
+
+func TestComputerActWaitSamplesOnlyReadAndReturnFinalView(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		stable bool
+	}{
+		{[]string{"Done", "Done"}, true}, {[]string{"Loading", "Done", "Done"}, true}, {[]string{"One", "Two", "Three"}, false},
+	} {
+		c := &postActionController{text: tc.values}
+		result := runObservedAction(t, c, `,"observeAfter":true,"waitForStableMs":1,"query":"  Done  "`, false)
+		var p struct {
+			SamplesMatched *bool
+			Observation    computer.Observation
+			Query          string
+		}
+		if !result.Ok || c.acts != 1 || c.reads != len(tc.values) || json.Unmarshal([]byte(result.Content), &p) != nil ||
+			p.Query != "Done" || p.SamplesMatched == nil || *p.SamplesMatched != tc.stable ||
+			len(p.Observation.Elements) != 1 || *p.Observation.Elements[0].Label != tc.values[len(tc.values)-1] {
+			t.Fatalf("reads=%d result=%s", c.reads, result.Content)
+		}
+	}
+}
+
+func TestComputerActScreenshotUsesOriginalTargetAndIndependentChannels(t *testing.T) {
+	for _, tc := range []struct{ ax, axError, imageError, unknown bool }{
+		{false, false, false, false}, {true, true, false, true}, {true, false, true, false}, {true, true, true, false},
+	} {
+		c := &postActionController{channelComputerController: channelComputerController{axError: tc.axError, imageError: tc.imageError}}
+		if tc.unknown {
+			c.failure = &computer.Failure{Code: "computer_background_unavailable", Outcome: "unknown"}
+		}
+		options := `,"observeAfter":true,"includeScreenshot":true`
+		if !tc.ax {
+			options += `,"includeAccessibility":false,"waitForStableMs":1`
+		}
+		result := runObservedAction(t, c, options, false)
+		var p struct {
+			Screenshot                        *computer.Capture
+			Observation                       *computer.Observation
+			ScreenshotError, ObservationError *computer.Failure
+		}
+		wantCaptures, wantAttachments := 1, 1
+		if !tc.ax {
+			wantCaptures = 2
+		}
+		if tc.imageError {
+			wantAttachments = 0
+		}
+		if json.Unmarshal([]byte(result.Content), &p) != nil || result.Ok == tc.unknown || c.acts != 1 || c.captures != wantCaptures ||
+			c.reads != 0 || c.lastSession != "session" || len(result.Attachments) != wantAttachments || len(result.ContextAttachments) != wantAttachments ||
+			(p.ScreenshotError != nil) != tc.imageError || (p.ObservationError != nil) != tc.axError || (p.Observation != nil) != (tc.ax && !tc.axError) ||
+			(!tc.imageError && (p.Screenshot == nil || p.Screenshot.WindowID != 42)) {
+			t.Fatalf("case=%+v result=%+v", tc, result)
+		}
+	}
+}
+
+func TestComputerActRejectsInvalidObservationBeforeInput(t *testing.T) {
+	for _, options := range []string{
+		`,"includeScreenshot":true`, `,"observeAfter":false,"query":"button"`, `,"observeAfter":true,"includeAccessibility":false`,
+		`,"observeAfter":true,"includeAccessibility":false,"includeScreenshot":true,"query":"button"`,
+		`,"observeAfter":true,"maxElements":1001`, `,"observeAfter":true,"waitForStableMs":-1`, `,"observeAfter":true,"waitForStableMs":2001`,
+	} {
+		c := &postActionController{}
+		out := runObservedAction(t, c, options, false)
+		if out.Ok || c.acts != 0 || !strings.Contains(out.Content, "invalid_arguments") {
+			t.Fatalf("executed invalid options %s: %s", options, out.Content)
+		}
+	}
+}
+
 func TestComputerSelectionAndKeyboardApprovalDetails(t *testing.T) {
 	appPath := filepath.Join(t.TempDir(), "Source.app")
 	args, _ := json.Marshal(map[string]any{"appID": "com.github.Electron", "appPath": appPath, "pid": 123})

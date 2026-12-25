@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
@@ -579,6 +580,43 @@ func TestProjectBrowserServesPreviewResources(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("text resource status = %d", resp.StatusCode)
+	}
+
+	wantRange := fmt.Sprintf("bytes %d-%d/%d", projectResourceMaxBytes, projectResourceMaxBytes+3, projectResourceMaxBytes+4)
+	for name, contentType := range map[string]string{"clip.MP4": "video/mp4", "sound.wav": "audio/wav", "video.webm": "video/webm"} {
+		file, err := os.Create(filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = file.WriteAt([]byte("tail"), projectResourceMaxBytes)
+		file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := http.NewRequest(http.MethodGet, resourceBase+name, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+testToken)
+		request.Header.Set("Range", "bytes=-4")
+		resp, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 16))
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusPartialContent || string(data) != "tail" ||
+			resp.Header.Get("Content-Type") != contentType || resp.Header.Get("Content-Range") != wantRange {
+			t.Fatalf("seek %s: status=%d headers=%v data=%q err=%v", name, resp.StatusCode, resp.Header, data, err)
+		}
+	}
+	if err := os.Rename(filepath.Join(root, "clip.MP4"), filepath.Join(root, "large.png")); err != nil {
+		t.Fatal(err)
+	}
+	resp = req(t, http.MethodGet, resourceBase+"large.png", nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized image status = %d", resp.StatusCode)
 	}
 }
 

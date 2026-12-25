@@ -9,6 +9,7 @@ type Kind string
 
 const (
 	SessionDirectoriesChanged Kind = "session.directories.changed"
+	SessionApprovalChanged    Kind = "session.approval.changed"
 	WidgetNotice              Kind = "widget.notice"
 	AssistantCall             Kind = "assistant.call"
 	CollaborationChanged      Kind = "collaboration.changed"
@@ -152,5 +153,6 @@ func (e Event) Persistent() bool {
 		e.Kind != AudioBindings &&
 		e.Kind != AudioInputLevel &&
 		e.Kind != Ping &&
+		e.Kind != SessionApprovalChanged &&
 		e.Kind != SessionTitled
 }

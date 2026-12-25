@@ -580,7 +580,9 @@ func (e *Engine) toolCallApprovalRequired(ctx context.Context, sessionID string,
 	}
 	if copyPlan := tool.FileCopyPlanFromDetails(details); copyPlan != nil {
 		if copyPlan.ExternalAccess {
-			return true, nil
+			// Full access can import a file with the single-use copy plan.
+			// Writing outside the workspace still needs explicit confirmation.
+			return mode != store.ApprovalFull || copyPlan.To.External, nil
 		}
 		if copyPlan.To.Scope != "project" {
 			return false, nil

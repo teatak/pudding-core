@@ -62,7 +62,7 @@ const (
 	isolatedTextMaxOutputTokens = 512
 )
 
-func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID, diffText, language string) (string, error) {
+func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID, accountID, diffText, language string) (string, error) {
 	if providerID == "" || modelID == "" {
 		return "", ErrNoModel
 	}
@@ -77,7 +77,7 @@ func (e *Engine) GenerateCommitMessage(ctx context.Context, providerID, modelID,
 		if !IsDesktopRequest(ctx) {
 			return "", ErrLocalAgentDesktop
 		}
-		return e.localCommitMessage(ctx, providerID, modelID, system+"\nUse only the supplied diff. Do not call tools.\n\n"+prompt)
+		return e.localCommitMessage(ctx, providerID, modelID, system+"\nUse only the supplied diff. Do not call tools.\n\n"+prompt, accountID)
 	}
 	profile, err := e.config.GetProviderProfile(ctx, providerID)
 	if errors.Is(err, store.ErrNotFound) {

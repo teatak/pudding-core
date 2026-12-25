@@ -99,10 +99,11 @@ type projectGitCommitDiffView struct {
 }
 
 type projectGitGenerateCommitMessageReq struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	RootID   string `json:"rootID"`
-	Language string `json:"language,omitempty"`
+	CodexAccountID string `json:"codexAccountID,omitempty"`
+	Provider       string `json:"provider"`
+	Model          string `json:"model"`
+	RootID         string `json:"rootID"`
+	Language       string `json:"language,omitempty"`
 }
 
 type projectGitGenerateCommitMessageResp struct {
@@ -394,7 +395,7 @@ func (s *Server) generateProjectGitCommitMessage(c *cart.Context) error {
 		return nil
 	}
 
-	message, err := s.engine.GenerateCommitMessage(c.Request.Context(), req.Provider, req.Model, diffText, req.Language)
+	message, err := s.engine.GenerateCommitMessage(c.Request.Context(), req.Provider, req.Model, req.CodexAccountID, diffText, req.Language)
 	if errors.Is(err, engine.ErrLocalAgentDesktop) {
 		return localAgentFailure(c, err)
 	}

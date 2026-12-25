@@ -68,22 +68,24 @@ type bridgeObservationCapture struct {
 }
 
 type bridgeNativeAction struct {
-	FocusAfter *FocusState `json:"focusAfter,omitempty"`
-	Delivery   string      `json:"delivery,omitempty"`
-	Key        string      `json:"key,omitempty"`
-	Modifiers  []string    `json:"modifiers,omitempty"`
-	BundleID   string      `json:"bundleID"`
-	ElementID  string      `json:"elementID"`
-	Action     string      `json:"action"`
-	Completed  bool        `json:"completed"`
-	X          *float64    `json:"x,omitempty"`
-	Y          *float64    `json:"y,omitempty"`
-	ToX        *float64    `json:"toX,omitempty"`
-	ToY        *float64    `json:"toY,omitempty"`
-	Button     string      `json:"button,omitempty"`
-	ClickCount int         `json:"clickCount,omitempty"`
-	DeltaX     *int        `json:"deltaX,omitempty"`
-	DeltaY     *int        `json:"deltaY,omitempty"`
+	PointerProgress *PointerProgress `json:"pointerProgress,omitempty"`
+	EffectVerified  bool             `json:"effectVerified"`
+	FocusAfter      *FocusState      `json:"focusAfter,omitempty"`
+	Delivery        string           `json:"delivery,omitempty"`
+	Key             string           `json:"key,omitempty"`
+	Modifiers       []string         `json:"modifiers,omitempty"`
+	BundleID        string           `json:"bundleID"`
+	ElementID       string           `json:"elementID"`
+	Action          string           `json:"action"`
+	Completed       bool             `json:"completed"`
+	X               *float64         `json:"x,omitempty"`
+	Y               *float64         `json:"y,omitempty"`
+	ToX             *float64         `json:"toX,omitempty"`
+	ToY             *float64         `json:"toY,omitempty"`
+	Button          string           `json:"button,omitempty"`
+	ClickCount      int              `json:"clickCount,omitempty"`
+	DeltaX          *int             `json:"deltaX,omitempty"`
+	DeltaY          *int             `json:"deltaY,omitempty"`
 }
 
 type bridgeNativeUse struct {
@@ -104,12 +106,13 @@ type bridgeNativeQuit struct {
 }
 
 type bridgeError struct {
-	Error       string   `json:"error"`
-	Code        string   `json:"code"`
-	Permission  string   `json:"permission"`
-	Permissions []string `json:"permissions"`
-	Retryable   bool     `json:"retryable"`
-	Outcome     string   `json:"outcome"`
+	PointerProgress *PointerProgress `json:"pointerProgress"`
+	Error           string           `json:"error"`
+	Code            string           `json:"code"`
+	Permission      string           `json:"permission"`
+	Permissions     []string         `json:"permissions"`
+	Retryable       bool             `json:"retryable"`
+	Outcome         string           `json:"outcome"`
 }
 
 type bridgeFailure struct {
@@ -234,7 +237,7 @@ func (s *ElectronBridgeService) Act(ctx context.Context, sessionID, appID string
 	if err := s.request(ctx, http.MethodPost, "/computer/act", body, &raw, "unknown"); err != nil {
 		return NativeAction{}, err
 	}
-	return NativeAction{AppID: raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed, X: raw.X, Y: raw.Y, FocusAfter: raw.FocusAfter}, nil
+	return NativeAction{AppID: raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed, X: raw.X, Y: raw.Y, FocusAfter: raw.FocusAfter, EffectVerified: raw.EffectVerified}, nil
 }
 
 func (s *ElectronBridgeService) Pointer(ctx context.Context, sessionID, appID string, windowID uint32, pointer PointerInput) (NativeAction, error) {
@@ -259,9 +262,10 @@ func (s *ElectronBridgeService) Pointer(ctx context.Context, sessionID, appID st
 		return NativeAction{}, err
 	}
 	return NativeAction{
-		FocusAfter: raw.FocusAfter,
-		Delivery:   raw.Delivery,
-		AppID:      raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed,
+		PointerProgress: raw.PointerProgress,
+		FocusAfter:      raw.FocusAfter,
+		Delivery:        raw.Delivery,
+		AppID:           raw.BundleID, ElementID: raw.ElementID, Action: raw.Action, Completed: raw.Completed,
 		X: raw.X, Y: raw.Y, ToX: raw.ToX, ToY: raw.ToY, Button: raw.Button,
 		ClickCount: raw.ClickCount, DeltaX: raw.DeltaX, DeltaY: raw.DeltaY,
 	}, nil
@@ -308,7 +312,7 @@ func (s *ElectronBridgeService) request(ctx context.Context, method, path string
 		if json.Unmarshal(data, &failure) != nil || strings.TrimSpace(failure.Code) == "" {
 			return &OperationError{Code: "computer_unavailable", Message: fmt.Sprintf("Computer Use bridge returned HTTP %d", resp.StatusCode), Outcome: uncertainOutcome}
 		}
-		return &OperationError{Code: failure.Code, Message: failure.Error, Permission: failure.Permission, Permissions: failure.Permissions, Retryable: failure.Retryable, Outcome: validOutcome(failure.Outcome)}
+		return &OperationError{Code: failure.Code, Message: failure.Error, Permission: failure.Permission, Permissions: failure.Permissions, Retryable: failure.Retryable, Outcome: validOutcome(failure.Outcome), PointerProgress: failure.PointerProgress}
 	}
 	if out == nil || len(data) == 0 {
 		return nil

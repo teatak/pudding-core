@@ -841,8 +841,8 @@ func TestInheritedCodexDispatchPinsParentAccount(t *testing.T) {
 	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := eng.dispatchChild(ctx, "root", "parent", "dispatch", childDispatch{Title: "review", Prompt: "review changes"}, store.ModeWork); !errors.Is(err, codexaccount.ErrAccountChanged) {
-		t.Fatalf("expected account switch to stop inherited dispatch, got %v", err)
+	if _, err := eng.dispatchChild(ctx, "root", "parent", "dispatch", childDispatch{Title: "review", Prompt: "review changes"}, store.ModeWork); !errors.Is(err, codexaccount.ErrSignedOut) {
+		t.Fatalf("expected signed-out parent to stop inherited dispatch, got %v", err)
 	}
 	if children, err := st.ListChildSessions(ctx, "root"); err != nil || len(children) != 0 {
 		t.Fatalf("rejected dispatch created children: %+v %v", children, err)

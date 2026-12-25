@@ -159,20 +159,23 @@ var ErrLimit = errors.New("codex_usage_limit")
 var ErrRestricted = errors.New("codex_access_restricted")
 var ErrAccountChanged = errors.New("codex_account_changed")
 
-func (s *Service) Models(ctx context.Context, id string) ([]acp.CatalogModel, error) {
+// Keep grant refresh serialized, but let other registrations start turns
+// and renew their credentials while the catalog request is in flight.
+func (s *Service) catalogCredential(ctx context.Context, id string) (tokens, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.installed() {
-		return nil, ErrNotInstalled
+		return tokens{}, ErrNotInstalled
 	}
-	d, e := s.load()
-	if e != nil {
-		return nil, e
+	d, err := s.load()
+	if err != nil {
+		return tokens{}, err
 	}
-	if id != d.Active {
-		return nil, ErrAccountChanged
-	}
-	t, e := s.credential(ctx, d, d.find(id))
+	return s.credential(ctx, d, d.find(id))
+}
+
+func (s *Service) Models(ctx context.Context, id string) ([]acp.CatalogModel, error) {
+	t, e := s.catalogCredential(ctx, id)
 	if e != nil {
 		return nil, e
 	}
@@ -264,9 +267,6 @@ func (s *Service) BeginTurn(ctx context.Context, id string) (context.Context, *T
 	d, err := s.load()
 	if err != nil {
 		return ctx, nil, nil, err
-	}
-	if id != "" && d.Active != id {
-		return ctx, nil, nil, ErrAccountChanged
 	}
 	t, err := s.credential(ctx, d, d.find(id))
 	if err != nil {

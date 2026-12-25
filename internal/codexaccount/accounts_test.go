@@ -281,12 +281,25 @@ func TestBrowserLoginAndAccountLifecycle(t *testing.T) {
 	if len(state.Accounts) != 2 || state.Active != issued {
 		t.Fatal("duplicate email merged")
 	}
-	if _, e = s.Models(ctx, "client-A"); !errors.Is(e, ErrAccountChanged) {
-		t.Fatalf("old catalog %v", e)
+	issued = "client-A" // expected credential in the mock catalog
+	if models, err := s.Models(ctx, issued); err != nil || len(models) != 1 {
+		t.Fatalf("non-default catalog %v %v", models, err)
 	}
-	if _, _, _, err := s.BeginTurn(ctx, "client-A"); !errors.Is(err, ErrAccountChanged) {
-		t.Fatalf("queued turn switched registrations: %v", err)
+	_, pinned, release, err := s.BeginTurn(ctx, issued)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if token, err := pinned.Token(); err != nil || token != "rotated-client-A" {
+		t.Fatal("queued turn switched registrations")
+	}
+	release()
+	if _, _, _, err := s.BeginTurn(ctx, "unknown"); !errors.Is(err, ErrSignedOut) {
+		t.Fatal("unknown account fell back to default")
+	}
+	if _, err := s.Models(ctx, "unknown"); !errors.Is(err, ErrSignedOut) {
+		t.Fatal("unknown catalog fell back to default")
+	}
+	issued = "client-B"
 	grant = "refresh_token"
 	runB, credentialB, releaseB, err := s.BeginTurn(ctx, "client-B")
 	if err != nil {

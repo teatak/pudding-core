@@ -188,6 +188,9 @@ func TestFileCopyExternalAccessApproval(t *testing.T) {
 		{"source auto", store.ApprovalAuto, true, false, false, "allow"},
 		{"destination ask", store.ApprovalAsk, false, true, false, "allow"},
 		{"both full", store.ApprovalFull, true, true, false, "allow"},
+		{"import full", store.ApprovalFull, true, false, false, "allow"},
+		{"import to temp full", store.ApprovalFull, true, false, true, "allow"},
+		{"export full", store.ApprovalFull, false, true, false, "deny"},
 		{"external to temp", store.ApprovalAuto, true, false, true, "allow"},
 		{"denied", store.ApprovalAuto, true, true, false, "deny"},
 		{"cancelled", store.ApprovalAuto, false, true, false, "cancel"},
@@ -229,9 +232,11 @@ func TestFileCopyExternalAccessApproval(t *testing.T) {
 			defer unsubscribe()
 			resultCh := make(chan tool.Result, 1)
 			go func() { resultCh <- eng.executeAllowedTool(ctx, "session", "turn", store.ModeCode, call) }()
+			wantPrompt := tc.mode != store.ApprovalFull || tc.externalTarget
+			var result tool.Result
 			select {
 			case ev := <-events:
-				if ev.Kind != event.ApprovalRequested {
+				if !wantPrompt || ev.Kind != event.ApprovalRequested {
 					t.Fatalf("unexpected event: %+v", ev)
 				}
 				var payload struct {
@@ -264,25 +269,27 @@ func TestFileCopyExternalAccessApproval(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case result := <-resultCh:
-				t.Fatalf("copy did not ask: %s", result.Content)
+				select {
+				case result = <-resultCh:
+				case <-time.After(time.Second):
+					t.Fatal("copy did not resume or cancel")
+				}
+			case result = <-resultCh:
+				if wantPrompt {
+					t.Fatalf("copy did not ask: %s", result.Content)
+				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			select {
-			case result := <-resultCh:
-				if result.Ok != (tc.decision == "allow") {
-					t.Fatal(result.Content)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("copy did not resume or cancel")
+			if result.Ok != (tc.decision == "allow") {
+				t.Fatal(result.Content)
 			}
 			project, err := ms.GetProject(context.Background(), "project")
 			if err != nil || len(project.RootDirs) != 1 || project.RootDirs[0] != root {
 				t.Fatal("approval expanded project roots")
 			}
 			eng.mu.Lock()
-			grantCount := len(eng.turnProjectAccess)
+			grantCount := len(eng.turnProjectAccess) + len(eng.sessionProjectAccess)
 			eng.mu.Unlock()
 			if grantCount != 0 {
 				t.Fatal("copy retained directory access")

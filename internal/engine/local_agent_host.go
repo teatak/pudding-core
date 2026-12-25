@@ -90,6 +90,9 @@ func (e *Engine) localHostPrompt(ctx context.Context, turn *LocalHostTurn, prefe
 	if sess.ActiveMode == store.ModeCode && runtime.GOOS == "darwin" {
 		codeToolGuidance += " Reuse authorized directories. Start builds and tests in the project sandbox. Use $TMPDIR in Pudding commands and scope=temp with the same relative paths in Pudding file tools for shared scratch files and the Browser plugin for page screenshots when available. For public JSON metadata use a standalone curl -q -fsSL -- 'URL' without an interpreter pipeline."
 	}
+	if sess.ActiveMode == store.ModeCode && sess.ApprovalMode == store.ApprovalAuto {
+		codeToolGuidance += " When requesting command approval, use the request reason to briefly state the task, observed reason the sandbox is insufficient, expected writes and what changed on a rerun. Cite concrete evidence without secrets or raw logs. Do not claim user consent."
+	}
 	// Keep the active role next to the task, after the generic tool catalog guidance.
 	var roleGuidance string
 	if flow := currentOrchestration(ctx); flow != nil {

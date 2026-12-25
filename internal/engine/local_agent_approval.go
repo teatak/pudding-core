@@ -82,23 +82,32 @@ func agentAllowOnce(options []acp.PermissionOption) string {
 	return id
 }
 
-func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command agentCommand, reason string) *event.ToolReview {
+func (e *Engine) reviewAgentCommand(ctx context.Context, call tool.Call, command agentCommand, reason string) (bool, *event.ToolReview) {
 	if strings.TrimSpace(command.command) == "" {
-		return nil
+		return false, nil
 	}
 	session, err := e.store.GetSession(ctx, call.SessionID)
-	if err != nil || session.ApprovalMode != store.ApprovalAuto || session.ApprovalModel == nil || !session.ApprovalModel.Enabled {
-		return nil
+	if err != nil {
+		return false, nil
+	}
+	// The CLI can still be using the sandbox it started with. Honor the
+	// current session mode for this command only, without a lasting grant.
+	if session.ApprovalMode == store.ApprovalFull {
+		return true, nil
+	}
+	if session.ApprovalMode != store.ApprovalAuto || session.ApprovalModel == nil || !session.ApprovalModel.Enabled {
+		return false, nil
 	}
 	_, roots, err := e.localAgentWorkspace(ctx, call.SessionID, call.TurnID)
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	risk, err := prepareAgentCommand(ctx, &call, roots, command, reason)
 	if err != nil {
-		return nil
+		return false, nil
 	}
-	return e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
+	review := e.reviewToolCall(ctx, call, risk, nil, session.ApprovalModel)
+	return review != nil && review.Decision == "allow", review
 }
 
 var errUnverifiedOperation = errors.New("incomplete or unsupported agent operation")
@@ -135,19 +144,25 @@ func prepareAgentCommand(ctx context.Context, call *tool.Call, roots []string, c
 }
 
 func (e *Engine) requestAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, command *agentCommand) acp.Outcome {
+	diagnostic := agentApprovalDiagnostic(source, permission.ToolCall)
 	var review *event.ToolReview
 	if once := agentAllowOnce(permission.Options); command != nil && once != "" && permission.ToolCall.ToolCallID != "" {
 		call := tool.Call{SessionID: sid, TurnID: tid, CallID: callID, Name: command.name}
-		review = e.reviewAgentCommand(ctx, call, *command, permission.ToolCall.Title)
+		var allow bool
+		allow, review = e.reviewAgentCommand(ctx, call, *command, permission.ToolCall.Title)
 		if ctx.Err() != nil {
 			return acp.Outcome{Outcome: "cancelled"}
 		}
-		if review != nil && review.Decision == "allow" {
-			e.recordModelApproval(call, agentApprovalDiagnostic(source, permission.ToolCall), review)
+		if allow {
+			if review != nil {
+				e.recordModelApproval(call, diagnostic, review)
+			} else {
+				e.recordAutoApproval(sid, diagnostic.source, diagnostic.kind, "full_access")
+			}
 			return acp.Outcome{Outcome: "selected", OptionID: once}
 		}
 	}
-	return e.askAgentPermission(ctx, sid, tid, source, callID, permission, review, "", agentApprovalDiagnostic(source, permission.ToolCall))
+	return e.askAgentPermission(ctx, sid, tid, source, callID, permission, review, "", diagnostic)
 }
 
 func (e *Engine) askAgentPermission(ctx context.Context, sid, tid, source, callID string, permission acp.Permission, review *event.ToolReview, reason string, diagnostic approvalDiagnostic) acp.Outcome {

@@ -250,9 +250,42 @@ func TestBrowserObservationModelTableCursor(t *testing.T) {
 	}
 }
 
+func TestBrowserObservationModelControlLinks(t *testing.T) {
+	const base = "https://example.test/"
+	prefix := base + strings.Repeat("p", 199-len(base)) + "界"
+	long := prefix + "?tracking=" + strings.Repeat("x", 1200)
+	var elements, tree []any
+	for i := 0; i < 60; i++ {
+		href := fmt.Sprintf("%s%d", base, i)
+		if i%5 == 0 {
+			href = long
+		} else if i == 1 {
+			href = prefix
+		}
+		elements = append(elements, map[string]any{"index": i, "tag": "a", "ref": fmt.Sprintf("ref-%d", i), "href": href})
+		tree = append(tree, map[string]any{"depth": 0, "elementIndex": i})
+	}
+	raw := jsonString(map[string]any{"ok": true, "observation": map[string]any{
+		"include": "controls", "elements": elements, "controlTree": tree, "nextOffset": nil, "text": "",
+	}})
+	for _, view := range []string{
+		ModelResultContent(BrowserObserve, true, raw, "turn", "call", true),
+		MCPResultPreview(Result{Name: BrowserObserve, Ok: true, Content: raw}, ResultReference{"turn", "call"}, true),
+	} {
+		if got := strings.Count(view, `"ref":"ref-`); got != 60 || !strings.Contains(view, `"nextOffset":null`) {
+			t.Fatalf("tracking links displaced controls: got %d of 60 in %d bytes", got, len(view))
+		}
+		if strings.Count(view, `"href":"`+prefix+`…"`) != 12 || !strings.Contains(view, `"href":"`+prefix+`"`) ||
+			!strings.Contains(view, `"href":"https://example.test/2"`) || !strings.Contains(view, `"result_ref"`) {
+			t.Fatal("expected marked link prefixes, intact short links and a history reference")
+		}
+	}
+}
+
 func TestBrowserObservationModelControlCursor(t *testing.T) {
 	// The desktop groups descendants under their ancestors. A scrolled-out
 	// descendant can therefore precede another visible control in tree order.
+	href := "https://example.test/" + strings.Repeat("z", 410)
 	for _, grouped := range []bool{false, true} {
 		const total = 75
 		for start := 0; start < total; {
@@ -266,7 +299,7 @@ func TestBrowserObservationModelControlCursor(t *testing.T) {
 			for i := start; i < end; i++ {
 				elements = append(elements, map[string]any{
 					"index": i, "tag": "a", "text": fmt.Sprintf("Post %d", i),
-					"ref": fmt.Sprintf("ref-%d", i), "href": "https://example.test/" + strings.Repeat("z", 410),
+					"ref": fmt.Sprintf("ref-%d", i), "href": href,
 				})
 				tree = append(tree, map[string]any{"depth": depth, "elementIndex": i})
 			}
@@ -279,7 +312,7 @@ func TestBrowserObservationModelControlCursor(t *testing.T) {
 			}
 			raw := jsonString(map[string]any{"ok": true, "observation": map[string]any{
 				"elements": elements, "controlTree": tree, "nextOffset": next, "totalElements": total,
-				"text": strings.Repeat("文", 6000), "textOffset": 0, "nextTextOffset": nil,
+				"text": strings.Repeat("文", 6000), "textOffset": 0, "nextTextOffset": nil, "truncated": false,
 			}})
 			view := ModelResultContent(BrowserObserve, true, raw, "turn", "call", true)
 			var header struct {
@@ -304,8 +337,12 @@ func TestBrowserObservationModelControlCursor(t *testing.T) {
 			if grouped && !strings.Contains(view, `list "Posts"`) {
 				t.Fatal("missing group for previewed controls")
 			}
+			if strings.Count(view, "z…") != resume-start {
+				t.Fatal("compact control pages must also shorten long links")
+			}
 			full := ModelResultContent(BrowserObserve, true, raw, "", "", false)
-			if !strings.Contains(full, `"nextOffset":`+jsonString(next)) || strings.Count(full, `"ref":"ref-`) != end-start {
+			if !strings.Contains(full, `"nextOffset":`+jsonString(next)) ||
+				strings.Count(full, `"ref":"ref-`) != end-start || strings.Count(full, href) != end-start {
 				t.Fatal("original observation page changed without a history reader")
 			}
 			start = resume
@@ -480,6 +517,30 @@ func TestComputerObservationModelTree(t *testing.T) {
 	for _, other := range []string{`{"ok":true,"screenshot":{"attachmentKey":"image"},"observationError":{"code":"no_ax"}}`, `{"ok":false,"code":"computer_unavailable"}`} {
 		if got := ModelResultContent(ComputerObserve, !strings.Contains(other, `"ok":false`), other, "turn", "call", true); got != other {
 			t.Fatalf("result without an AX snapshot changed: %s", got)
+		}
+	}
+}
+
+func TestComputerActPreviewKeepsInterruptedStepAndTreeAfterLongBatch(t *testing.T) {
+	// A full batch can exhaust the tree budget in focus metadata alone.
+	click := `{"type":"click","delivery":"background","effectVerified":false,"completed":true,"pointerProgress":{"eventsPosted":2,"eventsPlanned":2},"focusAfter":{"appActive":false,"windowTitle":"` + strings.Repeat("Folder ", 40) + `"}}`
+	prefix := strings.Repeat(click+",", 30) + click
+	for _, snapshot := range []string{"", `,"observation":{"windowID":42,"elements":[{"elementID":"done","role":"AXButton"}]}`} {
+		raw := `{"ok":false,"outcome":"unknown","retryable":false,"result":{"actions":[` + prefix +
+			`],"completedCount":31,"failedIndex":31,"failure":{"outcome":"unknown","pointerProgress":{"eventsPosted":1,"eventsPlanned":2,"appActiveBefore":false,"appActiveAfter":true}}}` + snapshot + `}`
+		view := ModelResultContent(ComputerAct, false, raw, "turn", "act", true)
+		header, _, _ := strings.Cut(view, "\n")
+		for _, field := range []string{`"completedCount":31`, `"failedIndex":31`, `"failure":`, `"eventsPosted":1`, `"appActiveAfter":true`, `"outcome":"unknown"`, `"retryable":false`, `"result_ref":`} {
+			if !strings.Contains(header, field) {
+				t.Errorf("action preview lost %s", field)
+			}
+		}
+		if len(view) > ModelPreviewBytes || strings.Count(header, `"eventsPosted":2`) != 31 ||
+			(snapshot != "" && !strings.Contains(view, "#0 AXButton")) {
+			t.Errorf("action preview lost completed events or tree, bytes=%d", len(view))
+		}
+		if full := ModelResultContent(ComputerAct, false, raw, "turn", "act", false); strings.Count(full, "Folder ") != 31*40 {
+			t.Error("compacted action evidence without history readback")
 		}
 	}
 }

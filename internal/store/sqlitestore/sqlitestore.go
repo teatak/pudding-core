@@ -135,7 +135,7 @@ const messageSelectColumnsAliasM = `m.id,m.session_id,m.turn_id,m.role,m.kind,m.
 
 const projectSelectColumns = `id,name,root_dirs,created_at,updated_at,last_activity_at`
 
-const sessionSelectColumnsAliasS = `s.id,s.title,s.pending_title_turn_id,s.provider,s.model,s.reasoning_effort,s.reasoning_model_key,s.execution_model,s.approval_model,s.approval_mode,s.active_mode,s.mode_lease,s.project_id,s.loaded_plugin_ids,s.pinned,s.pinned_order,s.created_at,s.updated_at,s.last_activity_at,s.archived_at,EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running')`
+const sessionSelectColumnsAliasS = `s.id,s.title,s.pending_title_turn_id,s.provider,s.model,s.reasoning_effort,s.reasoning_model_key,s.codex_account_id,s.execution_model,s.approval_model,s.approval_mode,s.active_mode,s.mode_lease,s.project_id,s.loaded_plugin_ids,s.pinned,s.pinned_order,s.created_at,s.updated_at,s.last_activity_at,s.archived_at,EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running')`
 
 const sqlInBatchSize = 500
 
@@ -394,8 +394,8 @@ func createSessionTx(ctx context.Context, tx *sql.Tx, sess *store.Session) error
 	now := time.Now()
 	sess.CreatedAt, sess.UpdatedAt, sess.LastActivityAt = now, now, now
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,execution_model,approval_model,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		sess.ID, sess.Title, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, encodeSessionModel(sess.ExecutionModel), encodeSessionModel(sess.ApprovalModel), sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(now), unixMS(now), unixMS(now),
+		`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,codex_account_id,execution_model,approval_model,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		sess.ID, sess.Title, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, sess.CodexAccountID, encodeSessionModel(sess.ExecutionModel), encodeSessionModel(sess.ApprovalModel), sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(now), unixMS(now), unixMS(now),
 	)
 	if err != nil {
 		return err
@@ -467,8 +467,8 @@ func (s *Store) CloneSession(ctx context.Context, in store.CloneSessionInput) (*
 		target.Running = false
 		target.BackgroundProcessCount = 0
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,execution_model,approval_model,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			target.ID, target.Title, target.Provider, target.Model, target.ReasoningEffort, target.ReasoningModelKey, encodeSessionModel(target.ExecutionModel), encodeSessionModel(target.ApprovalModel), target.ApprovalMode, target.ActiveMode, target.ModeLease, target.ProjectID, encodeStringList(target.LoadedPluginIDs), 0, 0, unixMS(now), unixMS(now), unixMS(now),
+			`INSERT INTO sessions(id,title,provider,model,reasoning_effort,reasoning_model_key,codex_account_id,execution_model,approval_model,approval_mode,active_mode,mode_lease,project_id,loaded_plugin_ids,pinned,pinned_order,created_at,updated_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			target.ID, target.Title, target.Provider, target.Model, target.ReasoningEffort, target.ReasoningModelKey, target.CodexAccountID, encodeSessionModel(target.ExecutionModel), encodeSessionModel(target.ApprovalModel), target.ApprovalMode, target.ActiveMode, target.ModeLease, target.ProjectID, encodeStringList(target.LoadedPluginIDs), 0, 0, unixMS(now), unixMS(now), unixMS(now),
 		); err != nil {
 			return err
 		}
@@ -627,6 +627,9 @@ func (s *Store) UpdateSession(ctx context.Context, id string, upd store.SessionU
 			sess.ReasoningEffort = ""
 			sess.ReasoningModelKey = ""
 		}
+		if upd.CodexAccountID != nil {
+			sess.CodexAccountID = *upd.CodexAccountID
+		}
 		if upd.ExecutionModel != nil {
 			sess.ExecutionModel = upd.ExecutionModel
 		}
@@ -667,8 +670,8 @@ func (s *Store) UpdateSession(ctx context.Context, id string, upd store.SessionU
 		}
 		sess.UpdatedAt = time.Now()
 		_, err = tx.ExecContext(ctx,
-			`UPDATE sessions SET title=?, pending_title_turn_id=?, provider=?, model=?, reasoning_effort=?, reasoning_model_key=?, execution_model=?, approval_model=?, approval_mode=?, active_mode=?, mode_lease=?, project_id=?, loaded_plugin_ids=?, pinned=?, pinned_order=?, updated_at=? WHERE id=?`,
-			sess.Title, sess.PendingTitleTurnID, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, encodeSessionModel(sess.ExecutionModel), encodeSessionModel(sess.ApprovalModel), sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(sess.UpdatedAt), id,
+			`UPDATE sessions SET title=?, pending_title_turn_id=?, provider=?, model=?, reasoning_effort=?, reasoning_model_key=?, codex_account_id=?, execution_model=?, approval_model=?, approval_mode=?, active_mode=?, mode_lease=?, project_id=?, loaded_plugin_ids=?, pinned=?, pinned_order=?, updated_at=? WHERE id=?`,
+			sess.Title, sess.PendingTitleTurnID, sess.Provider, sess.Model, sess.ReasoningEffort, sess.ReasoningModelKey, sess.CodexAccountID, encodeSessionModel(sess.ExecutionModel), encodeSessionModel(sess.ApprovalModel), sess.ApprovalMode, sess.ActiveMode, sess.ModeLease, sess.ProjectID, encodeStringList(sess.LoadedPluginIDs), boolInt(sess.Pinned), sess.PinnedOrder, unixMS(sess.UpdatedAt), id,
 		)
 		if err != nil {
 			return err
@@ -3176,6 +3179,7 @@ func scanSession(row messageScanner) (*store.Session, error) {
 		&sess.Model,
 		&sess.ReasoningEffort,
 		&sess.ReasoningModelKey,
+		&sess.CodexAccountID,
 		&execution,
 		&approval,
 		&sess.ApprovalMode,

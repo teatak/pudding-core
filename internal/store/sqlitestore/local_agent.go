@@ -34,6 +34,13 @@ func (s *Store) PutLocalAgentState(ctx context.Context, state *store.LocalAgentS
 		return err
 	}
 	return s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// Legacy and assistant sessions can start without an explicit selection.
+		// A finishing turn must never overwrite a later account choice.
+		if state.Provider == "local_agent:codex" && state.AccountID != "" {
+			if _, err := tx.ExecContext(ctx, "UPDATE sessions SET codex_account_id=? WHERE id=? AND codex_account_id=''", state.AccountID, state.SessionID); err != nil {
+				return err
+			}
+		}
 		// Keep every context owned by this chat, including contexts replaced
 		// after a working-directory change. Archiving preserves ownership.
 		if state.Provider == acp.Provider && state.AgentSessionID != "" {

@@ -648,6 +648,20 @@ func TestElectronBridgeKeyboardAndWaitContracts(t *testing.T) {
 	if paths[0] != "/browser/tabs/press-key" || paths[1] != "/browser/tabs/wait" || bodies[0]["sessionID"] != "session" || bodies[0]["tabID"] != "tab" || bodies[0]["key"] != "Tab" || bodies[0]["modifiers"].([]any)[0] != "Shift" || bodies[1]["timeoutMs"] != float64(750) || bodies[1]["text"] != "Saved" {
 		t.Fatalf("lost wire fields: %v %+v", paths, bodies)
 	}
+	repeat := 5
+	sequence := []KeyStep{{Key: "Backspace", Repeat: &repeat}, {Text: "dual"}}
+	if _, err := service.PressKey(context.Background(), "session", "tab", KeyInput{FrameID: "child", Sequence: sequence}); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 3 || paths[2] != "/browser/tabs/press-key" || bodies[2]["key"] != nil || bodies[2]["frameID"] != "child" {
+		t.Fatalf("expected one frame-scoped sequence: %v %+v", paths, bodies)
+	}
+	if encoded, _ := json.Marshal(bodies[2]["sequence"]); string(encoded) != `[{"key":"Backspace","repeat":5},{"text":"dual"}]` {
+		t.Fatalf("lost key steps: %s", encoded)
+	}
+	if _, err := service.PressKey(context.Background(), "session", "tab", KeyInput{Key: "ArrowDown", Repeat: &repeat}); err != nil || bodies[3]["repeat"] != float64(repeat) || bodies[3]["sequence"] != nil {
+		t.Fatalf("lost single key repeat: %v %+v", err, bodies)
+	}
 	_, err = service.Wait(context.Background(), "session", "tab", WaitInput{Condition: "text", Text: "missing"})
 	if ErrorCode(err) != "browser_wait_timeout" {
 		t.Fatalf("lost timeout classification: %v", err)

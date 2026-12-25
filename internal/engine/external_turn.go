@@ -104,7 +104,7 @@ func (e *Engine) runExternalTurn(ctx context.Context, sess *store.Session, a *ac
 	// authority to run local agents or choose a model for delegated work.
 	// Keep the external origin even when the session has no model. A dedicated
 	// reviewer must still treat the client's first message as an external task.
-	ctx = context.WithValue(ctx, externalReviewerKey{}, e.resolveToolReviewer(ctx, sess.Provider, sess.Model))
+	ctx = context.WithValue(ctx, externalReviewerKey{}, e.resolveToolReviewer(ctx, sess.Provider, sess.Model, sess.CodexAccountID))
 	timer := time.NewTimer(externalTurnIdle)
 	defer timer.Stop()
 	var parts turnPartAccumulator

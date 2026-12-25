@@ -109,6 +109,7 @@ func (s *Server) remoteAuthorize(c *cart.Context) error {
 	if err != nil {
 		return s.remoteFail(c, err)
 	}
+	out.CanSetApprovalMode = out.Device.Mode == "relay"
 	c.JSON(http.StatusOK, out)
 	return nil
 }

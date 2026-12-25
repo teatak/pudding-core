@@ -42,6 +42,7 @@ export type SaveAssistantInput = z.infer<typeof saveAssistantRequest>;
 export const approvalMode = z.enum(["ask", "auto", "full"]);
 export type ApprovalMode = z.infer<typeof approvalMode>;
 export const approvalModel = z.object({
+  codexAccountID: z.string().trim().min(1).optional(),
   enabled: z.boolean().default(false),
   provider: z.string().trim().min(1).optional(),
   model: z.string().trim().min(1).optional(),
@@ -58,13 +59,13 @@ const createSessionFields = z.object({
 export const executionModel = z.union([
   z.object({ disabled: z.literal(true) }).strict(),
   z.object({
-    provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().optional(),
+    provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().optional(), codexAccountID: z.string().trim().min(1).optional(),
     disabled: z.literal(true).optional(),
   }).strict(),
 ]);
 export type ExecutionModel = z.infer<typeof executionModel>;
 export const createSessionRequest = z.discriminatedUnion("externalAgent", [
-  createSessionFields.extend({ externalAgent: z.literal(false).optional(), provider: z.string().min(1), model: z.string().min(1), executionModel: executionModel.optional() }),
+  createSessionFields.extend({ externalAgent: z.literal(false).optional(), codexAccountID: z.string().trim().min(1).optional(), provider: z.string().min(1), model: z.string().min(1), executionModel: executionModel.optional() }),
   createSessionFields.extend({ externalAgent: z.literal(true), provider: z.never().optional(), model: z.never().optional() }),
 ]);
 
@@ -103,6 +104,7 @@ export const createScheduledTaskRequest = z.object({
 export const patchScheduledTaskRequest = z.object({ revision: z.number(), name: z.string().optional(), prompt: z.string().optional(), schedule: taskSchedule.optional(), enabled: z.boolean().optional() });
 
 export const session = z.object({
+  codexAccountID: z.string().trim().min(1).optional(),
   executionModel: executionModel.optional(),
   approvalMode,
   approvalModel: approvalModel.optional(),
@@ -395,6 +397,7 @@ export const projectGitCommitDiff = z.object({
 export type ProjectGitCommitDiff = z.infer<typeof projectGitCommitDiff>;
 
 export const projectGitGenerateCommitMessageRequest = projectGitRootRequest.extend({
+  codexAccountID: z.string().trim().min(1).optional(),
   provider: z.string().trim().min(1),
   model: z.string().trim().min(1),
   language: z.string().trim().max(64).optional(),
@@ -1743,7 +1746,7 @@ export const remotePairingCode = z.object({ id: z.string(), code: z.string(), ex
 export const remotePairingRequest = remoteScope.extend({ code: z.string(), deviceName: z.string() });
 export const remotePairingClaim = z.object({ token: z.string(), device: remoteDevice });
 export const remoteAuthorizeInput = remoteScope.extend({ token: z.string() });
-export const remoteAuthorization = z.object({ desktopID: z.string(), device: remoteDevice });
+export const remoteAuthorization = z.object({ desktopID: z.string(), device: remoteDevice, canSetApprovalMode: z.boolean().optional() });
 export const remoteModels = z.object({ models: z.array(z.object({
   provider: z.string(), model: z.string(), label: z.string().optional(),
   providerLabel: z.string(), providerBrand: z.string().optional(), providerProtocol,

@@ -671,6 +671,15 @@ func TestBuiltinBrowserKeyAndWait(t *testing.T) {
 	if !key.Ok || fake.keyInput.Key != "Enter" || fake.keyInput.TabID != "tab" || len(fake.keyInput.Modifiers) != 1 {
 		t.Fatalf("key input lost: %+v %+v", key, fake.keyInput)
 	}
+	batch := runner.Call(context.Background(), Call{SessionID: "session", Name: BrowserPressKey, Args: json.RawMessage(`{"tabID":"tab","selector":"#canvas","sequence":[{"key":"Backspace","repeat":5},{"text":"dual"},{"key":"Tab","modifiers":["Shift"]}]}`)})
+	steps := fake.keyInput.Sequence
+	if !batch.Ok || fake.keyInput.Selector != "#canvas" || len(steps) != 3 || steps[0].Key != "Backspace" || steps[0].Repeat == nil || *steps[0].Repeat != 5 || steps[1].Text != "dual" || steps[2].Key != "Tab" || len(steps[2].Modifiers) != 1 || steps[2].Modifiers[0] != "Shift" {
+		t.Fatalf("key sequence lost: %+v %+v", batch, fake.keyInput)
+	}
+	bad := runner.Call(context.Background(), Call{SessionID: "session", Name: BrowserPressKey, Args: json.RawMessage(`{"tabID":"tab","key":"ArrowDown","repeat":1.5}`)})
+	if bad.Ok || decodeToolResult(t, bad)["reason"] != "invalid_arguments" || fake.keyInput.Selector != "#canvas" {
+		t.Fatal("fractional repeat must fail before dispatch")
+	}
 	wait := runner.Call(context.Background(), Call{SessionID: "session", Name: BrowserWait, Args: json.RawMessage(`{"tabID":"tab","condition":"text","text":"Saved","timeoutMs":500}`)})
 	if !wait.Ok || fake.waitInput.Condition != "text" || fake.waitInput.Text != "Saved" || fake.waitInput.TimeoutMS == nil || *fake.waitInput.TimeoutMS != 500 {
 		t.Fatalf("wait input lost: %+v %+v", wait, fake.waitInput)

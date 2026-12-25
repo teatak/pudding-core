@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,7 @@ type agentAdapter struct {
 	brand, protocol string
 	conversation    func(*Engine, string) hostedRuntime
 	executor        func() hostedRuntime
-	account         func(*Engine, bool) (string, error)
+	account         func(*Engine, string, bool) (string, error)
 }
 
 // Codex owns a separate transport and account lifecycle. Every ACP profile
@@ -124,7 +125,7 @@ func (e *Engine) localExecutionSnapshot(ctx context.Context, s *store.Session) (
 	source, _ := ctx.Value(requestSourceKey{}).(string)
 	cfg := &provider.LocalAgentConfig{Source: source, CWD: cwd, ReasoningEffort: m.ReasoningEffort}
 	if adapter.account != nil {
-		cfg.AccountID, err = adapter.account(e, true)
+		cfg.AccountID, err = adapter.account(e, cmp.Or(m.CodexAccountID, s.CodexAccountID), true)
 		if err != nil {
 			return nil, err
 		}

@@ -19,10 +19,10 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 )
 
-func (e *Engine) localCommitMessage(ctx context.Context, providerID, model, prompt string) (string, error) {
+func (e *Engine) localCommitMessage(ctx context.Context, providerID, model, prompt, accountID string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	result, err := e.isolatedText(ctx, providerID, model, prompt, nil)
+	result, err := e.isolatedText(ctx, providerID, model, prompt, accountID, nil)
 	if err != nil {
 		return "", err
 	}
@@ -34,9 +34,8 @@ func (e *Engine) localCommitMessage(ctx context.Context, providerID, model, prom
 }
 
 type localReviewRequest struct {
-	accountID string
-	usage     *provider.UsageInfo
-	ready     chan<- time.Time
+	usage *provider.UsageInfo
+	ready chan<- time.Time
 }
 
 func (r *localReviewRequest) begin(ctx context.Context) error {
@@ -50,7 +49,7 @@ func (r *localReviewRequest) begin(ctx context.Context) error {
 
 // Drafts and reviews have their own working directory, agent context and
 // lifetime. Neither can call back through the conversation's Pudding MCP.
-func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt string, review *localReviewRequest) (string, error) {
+func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt, accountID string, review *localReviewRequest) (string, error) {
 	root, err := os.MkdirTemp("", "pudding-isolated-")
 	if err != nil {
 		return "", err
@@ -61,7 +60,7 @@ func (e *Engine) isolatedText(ctx context.Context, providerID, model, prompt str
 		return "", err
 	}
 	if providerID == codexaccount.Provider {
-		return e.codexIsolatedText(ctx, cwd, filepath.Join(root, "codex"), model, prompt, review)
+		return e.codexIsolatedText(ctx, cwd, filepath.Join(root, "codex"), model, prompt, accountID, review)
 	}
 	if !isACPProvider(providerID) {
 		return "", ErrNoModel
@@ -147,24 +146,19 @@ func isAntigravityWarningText(text string) bool {
 		antigravityCreditsLowPattern.MatchString(trimmed)
 }
 
-func (e *Engine) codexIsolatedText(ctx context.Context, cwd, home, model, prompt string, review *localReviewRequest) (string, error) {
+func (e *Engine) codexIsolatedText(ctx context.Context, cwd, home, model, prompt, accountID string, review *localReviewRequest) (string, error) {
 	if e.codexAccounts == nil {
 		return "", ErrNoModel
 	}
-	state, err := e.codexAccounts.Status()
-	if err != nil {
-		return "", err
-	}
-	if !state.Installed || state.Active == "" {
-		return "", ErrNoModel
-	}
-	if review != nil {
-		// The active turn has already selected its model and account.
-		if state.Active != review.accountID {
-			return "", codexaccount.ErrAccountChanged
+	if review == nil {
+		if accountID == "" {
+			state, err := e.codexAccounts.Status()
+			if err != nil {
+				return "", err
+			}
+			accountID = state.Active
 		}
-	} else {
-		models, err := e.codexAccounts.Models(ctx, state.Active)
+		models, err := e.codexAccounts.Models(ctx, accountID)
 		if errors.Is(err, codexaccount.ErrSignedOut) || errors.Is(err, codexaccount.ErrNotInstalled) || errors.Is(err, codexaccount.ErrPlan) {
 			return "", ErrNoModel
 		}
@@ -175,7 +169,7 @@ func (e *Engine) codexIsolatedText(ctx context.Context, cwd, home, model, prompt
 			return "", ErrNoModel
 		}
 	}
-	ctx, credential, release, err := e.codexAccounts.BeginTurn(ctx, state.Active)
+	ctx, credential, release, err := e.codexAccounts.BeginTurn(ctx, accountID)
 	if err != nil {
 		return "", err
 	}

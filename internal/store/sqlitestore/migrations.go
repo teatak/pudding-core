@@ -19,7 +19,7 @@ import (
 const (
 	baselineSchemaVersion      = 1
 	currentSchemaLayoutVersion = 8
-	currentSchemaVersion       = 81
+	currentSchemaVersion       = 82
 )
 
 var (
@@ -36,6 +36,26 @@ type schemaMigration func(*sql.Tx) error
 // Unpublished Studio migrations 33–46 are consolidated into destination 47.
 // Handoff development versions 76 and 77 are sources for a single migration to 79.
 var schemaMigrations = map[int]schemaMigration{
+	82: func(tx *sql.Tx) error {
+		if err := addTableColumnIfMissing(tx, "sessions", "codex_account_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+		// Preserve the last registration used in each role, including archived chats.
+		// A registration can be signed out. Never substitute another account for it.
+		_, err := tx.Exec(`UPDATE sessions AS s SET codex_account_id=coalesce((
+			SELECT json_extract(model_config,'$.localAgent.accountID') FROM turns
+			WHERE session_id=s.id AND provider='local_agent:codex' AND json_valid(model_config)
+			AND json_extract(model_config,'$.localAgent.accountID') != ''
+			ORDER BY created_at DESC,rowid DESC LIMIT 1),'')
+			WHERE codex_account_id='' AND EXISTS (SELECT 1 FROM turns WHERE session_id=s.id AND provider='local_agent:codex');
+		UPDATE sessions AS s SET execution_model=json_patch(execution_model,json_object('codexAccountID',(
+			SELECT json_extract(model_config,'$.execution.config.localAgent.accountID') FROM turns
+			WHERE session_id=s.id AND json_valid(model_config) AND json_extract(model_config,'$.execution.provider')='local_agent:codex'
+			AND json_extract(model_config,'$.execution.config.localAgent.accountID') != ''
+			ORDER BY created_at DESC,rowid DESC LIMIT 1)))
+			WHERE json_extract(execution_model,'$.provider')='local_agent:codex' AND json_extract(execution_model,'$.codexAccountID') IS NULL`)
+		return err
+	},
 	81: func(tx *sql.Tx) error {
 		_, err := tx.Exec(store.OutputTurnsSchema)
 		return err
@@ -1240,7 +1260,7 @@ var currentSchemaContract = func() schemaContract {
 	out := extendSchemaContract(schemaV76Contract, map[string][]string{
 		"turn_role_usage": {"turn_id", "role", "provider", "model", "input_uncached_tokens", "input_cached_tokens", "cache_creation_tokens", "output_content_tokens", "output_reasoning_tokens"},
 	})
-	out.tables["sessions"] = append(out.tables["sessions"], "approval_model")
+	out.tables["sessions"] = append(out.tables["sessions"], "approval_model", "codex_account_id")
 	out.forbiddenTables = schemaV76Contract.forbiddenTables
 	return out
 }()

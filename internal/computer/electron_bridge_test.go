@@ -59,6 +59,30 @@ func TestElectronBridgeActivityTurnIsRequestScoped(t *testing.T) {
 	}
 }
 
+func TestElectronBridgePreservesPointerProgressOnInterruption(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]any{
+			"code": "computer_background_unavailable", "error": "target foreground changed", "outcome": "unknown",
+			"pointerProgress": map[string]any{"eventsPosted": 1, "eventsPlanned": 4, "cleanupReleasePosted": true, "appActiveBefore": false, "appActiveAfter": true},
+		})
+	}))
+	defer server.Close()
+	service, err := NewElectronBridgeService(ElectronBridgeConfig{URL: server.URL, Token: "token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := NewManager(service).Act(context.Background(), "session", "com.example.App", 7, pointerActions(backgroundGestures()[1]))
+	if err != nil || result.Failure == nil || result.Failure.Outcome != "unknown" || result.CompletedCount != 0 {
+		t.Fatalf("interrupted double click: %+v %v", result, err)
+	}
+	p := result.Failure.PointerProgress
+	if p == nil || p.EventsPosted == nil || *p.EventsPosted != 1 || p.EventsPlanned == nil || *p.EventsPlanned != 4 ||
+		!p.CleanupReleasePosted || p.AppActiveBefore == nil || *p.AppActiveBefore || p.AppActiveAfter == nil || !*p.AppActiveAfter {
+		t.Fatalf("lost posting or foreground evidence: %+v", p)
+	}
+}
+
 func TestElectronBridgePreservesActionOutcome(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)

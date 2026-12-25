@@ -204,7 +204,7 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 		return nil, err
 	}
 	providerName, model := inheritedWorkModel(ctx, parent)
-	child := &store.Session{ID: store.NewSessionID(), Title: strings.TrimSpace(args.Title), Provider: providerName, Model: model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
+	child := &store.Session{ID: store.NewSessionID(), CodexAccountID: workCodexAccount(ctx, ""), Title: strings.TrimSpace(args.Title), Provider: providerName, Model: model, ReasoningEffort: parent.ReasoningEffort, ReasoningModelKey: parent.ReasoningModelKey, ProjectID: parent.ProjectID, ActiveMode: parent.ActiveMode, ModeLease: parent.ModeLease}
 	if args.Provider != "" {
 		if child.Provider != args.Provider || child.Model != args.Model {
 			child.ReasoningModelKey, child.ReasoningEffort = "", ""
@@ -222,7 +222,7 @@ func (e *Engine) dispatchChild(ctx context.Context, parentID, turnID, callID str
 		e.collaborationMu.Unlock()
 		return nil, err
 	}
-	child.Provider, child.Model = resolved.providerName, resolved.model
+	child.Provider, child.Model, child.CodexAccountID = resolved.providerName, resolved.model, resolved.localAccountID
 	result, err := e.store.DispatchChild(ctx, store.DispatchChildInput{ParentSessionID: parentID, ParentTurnID: turnID, CallID: callID, Child: child, Input: store.QueueInputInput{SessionID: child.ID, ClientMessageID: "dispatch_" + turnID + "_" + callID, Text: args.Prompt, Provider: resolved.providerName, Model: resolved.model, Mode: resolved.mode, ModelConfig: resolved.configJSON}})
 	if err == nil && !result.Duplicate {
 		e.rememberQueuedRuntime(child.ID, "dispatch_"+turnID+"_"+callID, plugin.RuntimeIDFromContext(ctx))

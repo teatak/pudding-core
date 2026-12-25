@@ -903,7 +903,7 @@ func (e *Engine) resolveSessionModel(ctx context.Context, sess *store.Session, c
 		cfg := provider.ModelConfig{}
 		var account string
 		if adapter.account != nil {
-			id, err := adapter.account(e, false)
+			id, err := adapter.account(e, sess.CodexAccountID, false)
 			if err != nil {
 				return nil, err
 			}

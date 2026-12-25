@@ -86,11 +86,11 @@ func TestGenerateCommitMessageWithMock(t *testing.T) {
 	)
 
 	for _, selection := range [][2]string{{"", ""}, {"removed", "mock-model"}, {"mock", "removed"}, {"mock", "retired"}} {
-		if _, err := eng.GenerateCommitMessage(ctx, selection[0], selection[1], "synthetic diff", "en"); !errors.Is(err, ErrNoModel) {
+		if _, err := eng.GenerateCommitMessage(ctx, selection[0], selection[1], "", "synthetic diff", "en"); !errors.Is(err, ErrNoModel) {
 			t.Fatalf("invalid selection %v: %v", selection, err)
 		}
 	}
-	got, err := eng.GenerateCommitMessage(ctx, "mock", "mock-model", "diff --git a/test.txt b/test.txt\n+hello", "en")
+	got, err := eng.GenerateCommitMessage(ctx, "mock", "mock-model", "", "diff --git a/test.txt b/test.txt\n+hello", "en")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestIsolatedAPIReasoning(t *testing.T) {
 			}
 			eng := New(st, event.NewHub(), registry.New(st), st)
 			defer eng.Stop()
-			model := eng.resolveToolReviewer(ctx, "reviewer", tc.model)
+			model := eng.resolveToolReviewer(ctx, "reviewer", tc.model, "")
 			if model == nil {
 				t.Fatal("missing reviewer")
 			}
@@ -159,7 +159,7 @@ func TestIsolatedAPIReasoning(t *testing.T) {
 			if after, _ := json.Marshal(model.config); string(before) != string(after) {
 				t.Fatal("review changed the conversation's reasoning settings")
 			}
-			if _, err := eng.GenerateCommitMessage(ctx, "reviewer", tc.model, "diff", "en"); err != nil {
+			if _, err := eng.GenerateCommitMessage(ctx, "reviewer", tc.model, "", "diff", "en"); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -214,7 +214,7 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 	if err != nil || elapsed <= 0 || text != "ASK\nHost access needs confirmation." || usage.InputUncachedTokens != 12 || usage.InputCachedTokens != 4 || usage.CacheCreationTokens != 2 || usage.OutputContentTokens != 1 || usage.OutputReasoningTokens != 1 || usage.Cost != nil {
 		t.Fatalf("codex review in %v: %q %+v %v", elapsed, text, usage, err)
 	}
-	external := eng.resolveToolReviewer(ctx, codexaccount.Provider, "fixture-model")
+	external := eng.resolveToolReviewer(ctx, codexaccount.Provider, "fixture-model", "")
 	if external == nil || external.localAccountID != "original" {
 		t.Fatalf("missing external review account: %+v", external)
 	}
@@ -231,11 +231,12 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := tool.Call{SessionID: "s", TurnID: "t", Name: tool.CommandRun}
-	for _, tc := range []struct{ provider, model, decision, reason string }{
-		{acp.Provider, "flash", "allow", ""},
-		{codexaccount.Provider, "fixture-model", "ask", "Host access needs confirmation."},
+	for _, tc := range []struct{ provider, model, decision, reason, account string }{
+		{acp.Provider, "flash", "allow", "", ""},
+		{codexaccount.Provider, "fixture-model", "ask", "Host access needs confirmation.", ""},
+		{codexaccount.Provider, "work-model", "ask", "Host access needs confirmation.", "work"},
 	} {
-		reviewer := &store.ApprovalModel{Enabled: true, Provider: tc.provider, Model: tc.model}
+		reviewer := &store.ApprovalModel{Enabled: true, Provider: tc.provider, Model: tc.model, CodexAccountID: tc.account}
 		for _, origin := range []context.Context{context.WithValue(ctx, parentTurnModelKey{}, parent), mcpCtx} {
 			got := eng.reviewToolCall(origin, call, tool.ToolRisk{Class: tool.RiskClassCommand}, map[string]any{"command": "go test ./..."}, reviewer)
 			if got == nil || got.Decision != tc.decision || got.Reason != tc.reason || got.Model != tc.model || got.InputTokens == nil {
@@ -243,12 +244,26 @@ func TestIsolatedLocalToolReviews(t *testing.T) {
 			}
 		}
 	}
-	setAccount("other")
-	if _, _, err := eng.localReview(mcpCtx, external, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
-		t.Fatalf("external review after account change: %v", err)
+	setAccount("work")
+	legacy := &store.ApprovalModel{Enabled: true, Provider: codexaccount.Provider, Model: "work-model"}
+	if review := eng.reviewToolCall(mcpCtx, call, tool.ToolRisk{Class: tool.RiskClassCommand}, map[string]any{"command": "go test ./..."}, legacy); review == nil || review.Decision != "ask" || review.Model != "work-model" {
+		t.Fatalf("legacy explicit reviewer lost its default registration: %+v", review)
 	}
-	if _, _, err := eng.localReview(ctx, model, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrAccountChanged) {
-		t.Fatalf("review after account change: %v", err)
+	setAccount("other")
+	if _, _, err := eng.localReview(mcpCtx, external, toolReviewInstruction, &usage); err != nil {
+		t.Fatalf("external review lost its pinned account: %v", err)
+	}
+	if _, _, err := eng.localReview(ctx, model, toolReviewInstruction, &usage); err != nil {
+		t.Fatalf("review lost its pinned account: %v", err)
+	}
+	if eng.resolveToolReviewer(ctx, codexaccount.Provider, "fixture-model", "original") == nil || eng.resolveToolReviewer(ctx, codexaccount.Provider, "fixture-model", "other") != nil {
+		t.Fatal("explicit reviewer must use only the selected registration")
+	}
+	external.localAccountID, model.config.LocalAgent.AccountID = "other", "other"
+	for origin, reviewer := range map[context.Context]*resolvedModel{mcpCtx: external, ctx: model} {
+		if _, _, err := eng.localReview(origin, reviewer, toolReviewInstruction, &usage); !errors.Is(err, codexaccount.ErrSignedOut) {
+			t.Fatalf("unavailable account did not fail closed: %v", err)
+		}
 	}
 }
 
@@ -287,7 +302,7 @@ func TestAgyTextPool(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "text.log")
 	t.Setenv("PUDDING_TEST_ACP_RPC_LOG", logPath)
 
-	draft, err := e.GenerateCommitMessage(ctx, acp.Provider, "pro", "sample diff", "en")
+	draft, err := e.GenerateCommitMessage(ctx, acp.Provider, "pro", "", "sample diff", "en")
 	if err != nil || !strings.HasPrefix(draft, "pro/low: ") || !strings.Contains(draft, "sample diff") {
 		t.Fatalf("commit draft: %q %v", draft, err)
 	}
@@ -333,7 +348,7 @@ func TestAgyTextPool(t *testing.T) {
 	// A concurrent request must not borrow the active ACP client.
 	first := idle()
 	err = e.withTemporaryAgySession(ctx, agyLaunch{acp.Antigravity, e.localAgentPaths}, t.TempDir(), &e.agyText, func(busy *acp.Client, _ acp.SessionResult) error {
-		_, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "concurrent", "en")
+		_, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "", "concurrent", "en")
 		if err != nil {
 			return err
 		}
@@ -352,7 +367,7 @@ func TestAgyTextPool(t *testing.T) {
 	if _, err := st.SaveAgent("", config.AgentProfile{DisplayName: "AGY", Command: "agy", Args: []string{"acp"}, Enabled: true, Env: map[string]string{config.AgyCompactEnv: "800K"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "new settings", "en"); err != nil || before.client.Alive() {
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "", "new settings", "en"); err != nil || before.client.Alive() {
 		t.Fatalf("did not retire stale process: %v", err)
 	}
 	// A peer without session/close cannot be reused, even after success.
@@ -363,10 +378,10 @@ func TestAgyTextPool(t *testing.T) {
 	if err != nil || idle() != nil {
 		t.Fatalf("retained a process without session/close: %v", err)
 	}
-	if _, err := e.isolatedText(ctx, acp.Provider, "flash", "crash", nil); err == nil || idle() != nil {
+	if _, err := e.isolatedText(ctx, acp.Provider, "flash", "crash", "", nil); err == nil || idle() != nil {
 		t.Fatalf("crashed client returned to the pool: %v", err)
 	}
-	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "after crash", "en"); err != nil {
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "", "after crash", "en"); err != nil {
 		t.Fatal(err)
 	}
 	last := idle()
@@ -409,10 +424,10 @@ func TestTemporaryAgyConversationCleanup(t *testing.T) {
 			t.Fatalf("closed %q, pending cleanup %v: %v", closedID, pending, err)
 		}
 	})
-	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "diff", "en"); err != nil {
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "flash", "", "diff", "en"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "unknown", "diff", "en"); !errors.Is(err, ErrNoModel) {
+	if _, err := e.GenerateCommitMessage(ctx, acp.Provider, "unknown", "", "diff", "en"); !errors.Is(err, ErrNoModel) {
 		t.Fatalf("missing model: %v", err)
 	}
 	cancelCtx, cancel := context.WithTimeout(ctx, time.Minute)

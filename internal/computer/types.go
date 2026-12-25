@@ -174,23 +174,36 @@ type FocusState struct {
 	Label       string `json:"label,omitempty"`
 }
 
+// Counts describe posting to a process, not application acknowledgement.
+// An interrupted worker may leave the count unknown even after posting input.
+type PointerProgress struct {
+	EventsPosted         *int   `json:"eventsPosted,omitempty"`
+	EventsPlanned        *int   `json:"eventsPlanned,omitempty"`
+	CleanupReleasePosted bool   `json:"cleanupReleasePosted,omitempty"`
+	AppActiveBefore      *bool  `json:"appActiveBefore,omitempty"`
+	AppActiveAfter       *bool  `json:"appActiveAfter,omitempty"`
+	WindowState          string `json:"windowState,omitempty"`
+}
+
 type NativeAction struct {
-	FocusAfter *FocusState `json:"focusAfter,omitempty"`
-	Delivery   string      `json:"delivery,omitempty"`
-	Key        string      `json:"key,omitempty"`
-	Modifiers  []string    `json:"modifiers,omitempty"`
-	AppID      string      `json:"appID"`
-	ElementID  string      `json:"elementID"`
-	Action     string      `json:"type"`
-	Completed  bool        `json:"completed"`
-	X          *float64    `json:"x,omitempty"`
-	Y          *float64    `json:"y,omitempty"`
-	ToX        *float64    `json:"toX,omitempty"`
-	ToY        *float64    `json:"toY,omitempty"`
-	Button     string      `json:"button,omitempty"`
-	ClickCount int         `json:"clickCount,omitempty"`
-	DeltaX     *int        `json:"deltaX,omitempty"`
-	DeltaY     *int        `json:"deltaY,omitempty"`
+	PointerProgress *PointerProgress `json:"pointerProgress,omitempty"`
+	EffectVerified  bool             `json:"effectVerified"`
+	FocusAfter      *FocusState      `json:"focusAfter,omitempty"`
+	Delivery        string           `json:"delivery,omitempty"`
+	Key             string           `json:"key,omitempty"`
+	Modifiers       []string         `json:"modifiers,omitempty"`
+	AppID           string           `json:"appID"`
+	ElementID       string           `json:"elementID"`
+	Action          string           `json:"type"`
+	Completed       bool             `json:"completed"`
+	X               *float64         `json:"x,omitempty"`
+	Y               *float64         `json:"y,omitempty"`
+	ToX             *float64         `json:"toX,omitempty"`
+	ToY             *float64         `json:"toY,omitempty"`
+	Button          string           `json:"button,omitempty"`
+	ClickCount      int              `json:"clickCount,omitempty"`
+	DeltaX          *int             `json:"deltaX,omitempty"`
+	DeltaY          *int             `json:"deltaY,omitempty"`
 }
 
 type PointerInput struct {
@@ -207,12 +220,13 @@ type PointerInput struct {
 }
 
 type Failure struct {
-	Code        string   `json:"code"`
-	Message     string   `json:"message"`
-	Permission  string   `json:"permission,omitempty"`
-	Permissions []string `json:"permissions,omitempty"`
-	Retryable   bool     `json:"retryable"`
-	Outcome     string   `json:"outcome"`
+	PointerProgress *PointerProgress `json:"pointerProgress,omitempty"`
+	Code            string           `json:"code"`
+	Message         string           `json:"message"`
+	Permission      string           `json:"permission,omitempty"`
+	Permissions     []string         `json:"permissions,omitempty"`
+	Retryable       bool             `json:"retryable"`
+	Outcome         string           `json:"outcome"`
 }
 
 type ActionInput struct {
@@ -263,13 +277,14 @@ type Controller interface {
 }
 
 type OperationError struct {
-	Code        string
-	Message     string
-	Permission  string
-	Permissions []string
-	Retryable   bool
-	Outcome     string
-	Cause       error
+	PointerProgress *PointerProgress
+	Code            string
+	Message         string
+	Permission      string
+	Permissions     []string
+	Retryable       bool
+	Outcome         string
+	Cause           error
 }
 
 func (e *OperationError) Error() string { return e.Message }
@@ -278,7 +293,7 @@ func (e *OperationError) Unwrap() error { return e.Cause }
 func ErrorFailure(err error) Failure {
 	var operationErr *OperationError
 	if errors.As(err, &operationErr) {
-		return Failure{Code: operationErr.Code, Message: operationErr.Message, Permission: operationErr.Permission, Permissions: operationErr.Permissions, Retryable: operationErr.Retryable, Outcome: validOutcome(operationErr.Outcome)}
+		return Failure{Code: operationErr.Code, Message: operationErr.Message, Permission: operationErr.Permission, Permissions: operationErr.Permissions, Retryable: operationErr.Retryable, Outcome: validOutcome(operationErr.Outcome), PointerProgress: operationErr.PointerProgress}
 	}
 	return Failure{Code: "computer_unavailable", Message: err.Error(), Outcome: "unknown"}
 }

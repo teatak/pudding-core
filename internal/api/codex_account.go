@@ -8,12 +8,67 @@ import (
 	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/credentialstore"
 	"github.com/teatak/pudding-core/internal/engine"
+	"github.com/teatak/pudding-core/internal/store"
 )
 
 func (s *Server) WithCodexAccounts(accounts *codexaccount.Service) *Server {
 	s.codex = accounts
 	return s
 }
+
+// Resolve defaults at selection time. A missing explicit registration must
+// never redirect chat history, a review prompt or a diff to another account.
+func (s *Server) bindCodexAccounts(provider string, account *string, executor *store.ExecutionModel, reviewer *store.ApprovalModel) error {
+	var state *codexaccount.State
+	bind := func(name string, id *string, enabled bool) error {
+		if id == nil {
+			return nil
+		}
+		if name != codexaccount.Provider {
+			if *id != "" {
+				return codexaccount.ErrAccountChanged
+			}
+			return nil
+		}
+		if !enabled {
+			return nil
+		}
+		if s.codex == nil {
+			if *id != "" {
+				return codexaccount.ErrNotInstalled
+			}
+			return nil
+		}
+		if state == nil {
+			current, err := s.codex.Status()
+			if err != nil {
+				return err
+			}
+			state = &current
+		}
+		if *id == "" {
+			*id = state.Active
+			return nil
+		}
+		if !state.CanUse(*id) {
+			return codexaccount.ErrSignedOut
+		}
+		return nil
+	}
+	if err := bind(provider, account, true); err != nil {
+		return err
+	}
+	if executor != nil {
+		if err := bind(executor.Provider, &executor.CodexAccountID, !executor.Disabled); err != nil {
+			return err
+		}
+	}
+	if reviewer != nil {
+		return bind(reviewer.Provider, &reviewer.CodexAccountID, reviewer.Enabled)
+	}
+	return nil
+}
+
 func (s *Server) codexAllowed(c *cart.Context) bool {
 	if !engine.IsDesktopRequest(c.Request.Context()) {
 		_ = localAgentFailure(c, engine.ErrLocalAgentDesktop)

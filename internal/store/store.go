@@ -46,6 +46,7 @@ const EventsRetainPerSession = 1000
 // ExecutionModel selects a separate executor for code turns. Old sessions
 // without a setting keep their single model until explicitly configured.
 type ExecutionModel struct {
+	CodexAccountID  string `json:"codexAccountID,omitempty"`
 	Provider        string `json:"provider,omitempty"`
 	Model           string `json:"model,omitempty"`
 	ReasoningEffort string `json:"reasoningEffort,omitempty"`
@@ -72,9 +73,10 @@ func (m *ExecutionModel) Normalize() error {
 // AI review is opt-in. An enabled reviewer without a provider/model pair
 // follows the conversation. Turning it off can keep the pair for later.
 type ApprovalModel struct {
-	Enabled  bool   `json:"enabled"`
-	Provider string `json:"provider,omitempty"`
-	Model    string `json:"model,omitempty"`
+	CodexAccountID string `json:"codexAccountID,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Provider       string `json:"provider,omitempty"`
+	Model          string `json:"model,omitempty"`
 }
 
 func (m *ApprovalModel) normalize() error {
@@ -90,6 +92,7 @@ func (m *ApprovalModel) normalize() error {
 }
 
 type Session struct {
+	CodexAccountID      string          `json:"codexAccountID,omitempty"`
 	ApprovalModel       *ApprovalModel  `json:"approvalModel,omitempty"`
 	ExecutionModel      *ExecutionModel `json:"executionModel,omitempty"`
 	PendingTitleTurnID  string          `json:"-"`
@@ -132,6 +135,7 @@ type ComputerAppGrant struct {
 }
 
 type SessionUpdate struct {
+	CodexAccountID *string         `json:"codexAccountID,omitempty"`
 	ApprovalModel  *ApprovalModel  `json:"approvalModel,omitempty"`
 	ExecutionModel *ExecutionModel `json:"executionModel,omitempty"`
 	ApprovalMode   *ApprovalMode   `json:"approvalMode"`

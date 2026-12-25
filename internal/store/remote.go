@@ -85,8 +85,9 @@ type RemoteAuthorizeInput struct {
 	Token string `json:"token"`
 }
 type RemoteAuthorization struct {
-	DesktopID string       `json:"desktopID"`
-	Device    RemoteDevice `json:"device"`
+	DesktopID          string       `json:"desktopID"`
+	Device             RemoteDevice `json:"device"`
+	CanSetApprovalMode bool         `json:"canSetApprovalMode,omitempty"`
 }
 
 // RemoteStore keeps canonical identity and credentials in SQLite. Live

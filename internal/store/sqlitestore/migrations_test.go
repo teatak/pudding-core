@@ -20,6 +20,7 @@ func TestSchemaReleaseContract(t *testing.T) {
 	// Published fingerprints through v32 are immutable. Unpublished Studio
 	// layouts 33–46 remain recognized sources, with v47 the only destination.
 	releasedFingerprints := map[int]string{
+		82: "9e39172711c6492d07a2210f750d74373710341c1715855d84b4270afd6e0899",
 		81: "92e8016cc5860ff48ae5fa40c1a3349132c80c6ff051edc1239e2d6b46186e03",
 		80: "9be85e81d56dc48767ce8c6ad6d679d8d9c73be645e63b999c88dfea42fec8fa",
 		79: "9898a90beda9af1f9736e0e94f49e00fa1c09d2d6e64dafc03eba6a146be9b7e",
@@ -422,6 +423,41 @@ func TestSessionApprovalModeMigrationAndRestart(t *testing.T) {
 	}
 	if s, err := st.GetSession(ctx, "child"); err != nil || s.ApprovalModel == nil || *s.ApprovalModel != *clear.ApprovalModel {
 		t.Fatalf("inherited selection not cleared: %+v, %v", s, err)
+	}
+}
+
+func TestCodexAccountMigration(t *testing.T) {
+	ctx := t.Context()
+	st, path := openTestStore(t)
+	const provider = "local_agent:codex"
+	if err := st.CreateSession(ctx, &store.Session{ID: "chat", Provider: provider, Model: "main", ExecutionModel: &store.ExecutionModel{Provider: provider, Model: "work", Disabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"old", "new"} {
+		if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "chat", TurnID: id, UserMessageID: "msg-" + id, ClientMessageID: "client-" + id, UserText: "hello", Provider: provider, Model: "main", ModelConfig: []byte(fmt.Sprintf(`{"localAgent":{"accountID":"%s"},"execution":{"provider":"local_agent:codex","config":{"localAgent":{"accountID":"work-%s"}}}}`, id, id))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: id, Status: store.TurnCompleted}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.db.Exec("ALTER TABLE sessions DROP COLUMN codex_account_id; PRAGMA user_version=81"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, err := db.GetSession(ctx, "chat")
+	if err != nil || got.CodexAccountID != "new" || got.ExecutionModel == nil || got.ExecutionModel.CodexAccountID != "work-new" || !got.ExecutionModel.Disabled || got.ExecutionModel.Model != "work" {
+		t.Fatalf("binding after upgrade: %+v %v", got, err)
+	}
+	if m, err := db.GetMessage(ctx, "chat", "msg-old"); err != nil || m.Text != "hello" {
+		t.Fatal("history changed")
 	}
 }
 

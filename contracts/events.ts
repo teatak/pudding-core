@@ -234,6 +234,11 @@ export const sessionDirectoriesChangedEvent = z.object({
   sessionID: z.string(),
 });
 
+export const sessionApprovalChangedEvent = z.object({
+  kind: z.literal("session.approval.changed"),
+  sessionID: z.string(),
+});
+
 export const sessionEvent = z.discriminatedUnion("kind", [
   widgetNoticeEvent,
   widgetNoticeEvent.extend({ kind: z.literal("assistant.call") }),
@@ -261,6 +266,7 @@ export const sessionEvent = z.discriminatedUnion("kind", [
   processRemovedEvent,
   sessionTitledEvent,
   sessionDirectoriesChangedEvent,
+  sessionApprovalChangedEvent,
   pingEvent,
 ]);
 

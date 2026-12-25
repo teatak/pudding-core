@@ -49,7 +49,7 @@ type AssignAssistantTaskInput struct {
 }
 
 type AssistantTaskStore interface {
-	AssignedTaskAccount(ctx context.Context, taskID, provider string) (string, error)
+	AssignedTaskAccounts(ctx context.Context, taskID, provider string) (primary, executor string, err error)
 	IsAssistantCreatedSession(context.Context, string, string) (bool, error)
 	AssignAssistantTask(context.Context, AssignAssistantTaskInput) (*AssistantTaskRun, error)
 	ListAssistantTaskRuns(context.Context, string) ([]AssistantTaskRun, error)

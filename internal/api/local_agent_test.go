@@ -289,7 +289,9 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			return nil, fmt.Errorf("unexpected Codex catalog path")
 		}
 		extra := ""
-		if model == "fixture-model" {
+		if model == "work-model" {
+			extra = `,{"slug":"fixture-model","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}`
+		} else if model == "fixture-model" {
 			extra = `,{"slug":"fixture-planner","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}`
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(
@@ -504,9 +506,79 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				t.Fatalf("removed model: %v", failure)
 			}
 		}
+		body["provider"], body["model"], body["codexAccountID"] = codexaccount.Provider, "work-model", "work-registration"
+		var draft projectGitGenerateCommitMessageResp
+		requestFrom(t, "desktop", "POST", path, body, 200, &draft)
+		if !strings.Contains(draft.Message, "included.txt") {
+			t.Fatal("no draft from second login")
+		}
+		body["codexAccountID"] = accountID
+		requestFrom(t, "desktop", "POST", path, body, 400, nil)
 		sess, err := ms.GetSession(ctx, "draft-session")
 		if err != nil || sess.Model != "mock" || sess.Provider != "mock" {
 			t.Fatalf("draft changed session model: %+v %v", sess, err)
+		}
+	})
+	t.Run("Codex sessions retain independent accounts and threads", func(t *testing.T) {
+		create := func(id string) store.Session {
+			var sess store.Session
+			requestFrom(t, "desktop", "POST", "/sessions", map[string]string{"provider": codexaccount.Provider, "model": "fixture-model", "codexAccountID": id}, 201, &sess)
+			return sess
+		}
+		a, b := create(""), create("work-registration")
+		if a.CodexAccountID != accountID || b.CodexAccountID != "work-registration" {
+			t.Fatalf("accounts: %s, %s", a.CodexAccountID, b.CodexAccountID)
+		}
+		probe := func(sid, message string, work, resumed bool) {
+			t.Helper()
+			var res engine.SubmitResult
+			requestFrom(t, "desktop", "POST", "/sessions/"+sid+"/submit", map[string]string{"clientMessageID": message, "text": "account probe"}, 202, &res)
+			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			if err := eng.WaitSession(wait, sid); err != nil {
+				t.Fatal(err)
+			}
+			turn, err := ms.GetConversationTurn(ctx, sid, res.TurnID)
+			want := fmt.Sprintf("work=%t continued=%t", work, resumed)
+			if err != nil || turn.Status != store.TurnCompleted || !slices.ContainsFunc(turn.Messages, func(m *store.Message) bool { return m.Role == store.RoleAssistant && m.Text == want }) {
+				t.Fatalf("missing %q for %s, err=%v", want, message, err)
+			}
+		}
+		probe(a.ID, "a1", false, false)
+		change := func(id string, status int) {
+			requestFrom(t, "desktop", "PATCH", "/sessions/"+a.ID, map[string]string{"provider": codexaccount.Provider, "model": "fixture-model", "codexAccountID": id}, status, nil)
+		}
+		// Hold one turn at a real approval while switching its next request
+		// and running an independent conversation on the other account.
+		var active engine.SubmitResult
+		path := "/sessions/" + a.ID
+		requestFrom(t, "desktop", "POST", path+"/submit", map[string]string{"clientMessageID": "in-flight", "text": "permission-test"}, 202, &active)
+		defer eng.Cancel(a.ID)
+		deadline := time.Now().Add(5 * time.Second)
+		for len(eng.PendingApprovals(a.ID)) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		pending := eng.PendingApprovals(a.ID)
+		if len(pending) != 1 || pending[0].TurnID != active.TurnID {
+			t.Fatal("expected approval for first account")
+		}
+		change("work-registration", 200)
+		probe(b.ID, "b1", true, false)
+		requestFrom(t, "desktop", "POST", path+"/approvals/"+pending[0].ID+"/approve", map[string]string{"optionID": "accept"}, 202, nil)
+		eng.Wait()
+		turn, _, err := ms.LookupSubmission(ctx, a.ID, "in-flight")
+		var cfg provider.ModelConfig
+		if err != nil || turn == nil || turn.ID != active.TurnID || turn.Status != store.TurnCompleted || json.Unmarshal(turn.ModelConfig, &cfg) != nil || cfg.LocalAgent == nil || cfg.LocalAgent.AccountID != accountID {
+			t.Fatalf("in-flight turn lost original account: %v", err)
+		}
+		probe(a.ID, "a2", true, false)
+		change("signed-out", 409)
+		probe(b.ID, "b2", true, true)
+		change(accountID, 200)
+		probe(a.ID, "a3", false, true)
+		state, err := codex.Status()
+		if err != nil || state.Active != accountID {
+			t.Fatal("chat changed default")
 		}
 	})
 	t.Run("orchestration", func(t *testing.T) {
@@ -559,7 +631,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			lead, worker source
 			action       string
 		}
-		cases := []scenario{{api, cli, "projectless-apply"}}
+		cases := []scenario{{api, cli, "projectless-apply"}, {cli, cli, "accounts-apply"}}
 		for _, lead := range sources {
 			if lead != api {
 				for _, action := range []string{"shared-apply", "shared-rework", "shared-steer", "same-direct"} {
@@ -606,8 +678,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				dir, sid := t.TempDir(), "pair-"+name
 				sess := &store.Session{ID: sid, Provider: lead.provider, Model: lead.model, ApprovalMode: store.ApprovalAsk,
 					ExecutionModel: &store.ExecutionModel{Provider: worker.provider, Model: worker.model, ReasoningEffort: worker.effort}}
+				action, accounts := strings.CutPrefix(action, "accounts-")
 				input := "handoff fixture " + action
 				switch {
+				case accounts:
+					sess.CodexAccountID, sess.ExecutionModel.CodexAccountID = accountID, "work-registration"
+					sess.ReasoningModelKey, sess.ReasoningEffort = lead.provider+":"+lead.model, worker.effort
 				case shared:
 					sess.ReasoningModelKey, sess.ReasoningEffort = lead.provider+":"+lead.model, "high"
 					// With one level unspecified, pin the adapter's default
@@ -699,11 +775,16 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					}
 					finishPrior()
 					host.TryDrainQueued(sid)
-				} else if action != "unfinished" {
+					action = "apply" // The queued account was still authorized. Exercise approval, execution and undo.
+				}
+				if action != "unfinished" {
 				wait:
 					for {
 						select {
 						case ev := <-sub:
+							if ev.TurnID == "prior-"+sid {
+								continue
+							}
 							if ev.Kind == event.TurnTool && ev.Phase == "running" {
 								switch ev.Name {
 								case "builtin_handoff_execution":
@@ -716,6 +797,13 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 								if lead == api && worker == api && action == "apply" &&
 									(livePlan == "" || livePatch == "" || livePatch == livePlan || ev.CallID != livePatch) {
 									t.Errorf("live handoff=%q patch=%q approval=%q", livePlan, livePatch, ev.CallID)
+								}
+								if res.Queued {
+									running, _, err := db.LookupSubmission(ctx, sid, "run")
+									if err != nil || running == nil {
+										t.Fatalf("queued turn did not start: %v", err)
+									}
+									res.TurnID = running.ID
 								}
 								if ev.TurnID != res.TurnID || ev.SessionID != sid {
 									t.Fatalf("wrong approval %+v", ev)
@@ -751,6 +839,22 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 					t.Fatalf("turns %+v %v", page, err)
 				}
 				turn := page.Turns[1]
+				if accounts || test.action == "queue" {
+					var snapshot struct {
+						Execution struct{ Config provider.ModelConfig }
+					}
+					expected := accountID
+					if accounts {
+						expected = "work-registration"
+					}
+					stored, _, err := db.LookupSubmission(ctx, sid, "run")
+					if err != nil || stored == nil {
+						t.Fatalf("no snapshot: %v", err)
+					}
+					if err := json.Unmarshal(stored.ModelConfig, &snapshot); err != nil || snapshot.Execution.Config.LocalAgent == nil || snapshot.Execution.Config.LocalAgent.AccountID != expected {
+						t.Fatalf("executor lost registration %s: %v", expected, err)
+					}
+				}
 				status := store.TurnCompleted
 				if action == "cancel" {
 					status = store.TurnCancelled
@@ -761,7 +865,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 				if turn.Status != status || turn.Provider != lead.provider {
 					t.Fatalf("turn %s %s: %s", turn.Status, turn.Provider, turn.Error)
 				}
-				want := map[string]string{"direct": "direct verified result", "direct-deny": "direct blocked", "apply": "reviewed verified result", "revise": "reviewed verified result", "deny": "reviewed blocker", "steer": "reviewed new instructions", "queue": "account changed"}[action]
+				want := map[string]string{"direct": "direct verified result", "direct-deny": "direct blocked", "apply": "reviewed verified result", "revise": "reviewed verified result", "deny": "reviewed blocker", "steer": "reviewed new instructions"}[action]
 				applied := action == "apply" || action == "retry" || action == "direct"
 				repair := action == "takeover" || action == "rework"
 				wantReview := `"status":"completed"`
@@ -843,7 +947,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 						t.Fatalf("revised read-only plan repeated an edit or left a stale approval")
 					}
 				}
-				if uses != wantPlans || results != wantPlans || final != want || (action == "unfinished" || action == "queue") && patches != 0 {
+				if uses != wantPlans || results != wantPlans || final != want || action == "unfinished" && patches != 0 {
 					t.Fatalf("uses=%d results=%d edits=%d final=%q", uses, results, patches, final)
 				}
 				if action == "apply" || action == "direct" || action == "direct-deny" || action == "unfinished" {
@@ -980,7 +1084,7 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Fatalf("expected one Codex child, got %v, %v", children, err)
 		}
 		child := children[0]
-		if child.Provider != codexaccount.Provider || child.Model != "fixture-model" {
+		if child.Provider != codexaccount.Provider || child.Model != "fixture-model" || child.CodexAccountID != accountID {
 			t.Fatalf("wrong model: %s/%s", child.Provider, child.Model)
 		}
 		page, err := ms.ListTurnsPage(ctx, child.ID, "", 3)
@@ -1012,6 +1116,12 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 		}
 		path := "/sessions/" + child.ID
 		followUp := map[string]string{"clientMessageID": "desktop-follow-up", "text": "subsession follow-up"}
+		other := "work-registration"
+		requestFrom(t, "desktop", http.MethodPatch, path, map[string]string{"provider": codexaccount.Provider, "model": "fixture-model", "codexAccountID": other}, http.StatusConflict, nil)
+		// Simulate an actual cross-account dispatch mismatch, independent of the app default.
+		if _, err := ms.UpdateSession(ctx, child.ID, store.SessionUpdate{CodexAccountID: &other}); err != nil {
+			t.Fatal(err)
+		}
 		var denial struct{ Error string }
 		requestFrom(t, "desktop", http.MethodPost, path+"/submit", followUp, http.StatusConflict, &denial)
 		if denial.Error != "codex_account_changed" {
@@ -1036,6 +1146,10 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Fatal("follow-up did not report the changed Codex account")
 		}
 		if err := codex.Select(ctx, accountID); err != nil {
+			t.Fatal(err)
+		}
+		original := accountID
+		if _, err := ms.UpdateSession(ctx, child.ID, store.SessionUpdate{CodexAccountID: &original}); err != nil {
 			t.Fatal(err)
 		}
 		fresh, err := eng.Submit(engine.WithRequestSource(ctx, "desktop"), engine.SubmitInput{SessionID: parent.ID, ClientMessageID: "reset", Text: "reset fixture Codex"})
@@ -1198,10 +1312,14 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			}
 			var workCatalog struct{ Models []acp.CatalogModel }
 			request(http.MethodGet, "/remote/models/codex?account=work-registration", nil, http.StatusOK, &workCatalog)
-			if len(workCatalog.Models) != 1 || workCatalog.Models[0].ID != "work-model" {
+			if len(workCatalog.Models) != 2 || workCatalog.Models[0].ID != "work-model" || workCatalog.Models[1].ID != "fixture-model" {
 				t.Fatalf("wrong active account's models: %+v", workCatalog)
 			}
-			request(http.MethodGet, "/remote/models/codex?account="+accountID, nil, http.StatusConflict, nil)
+			request(http.MethodGet, "/remote/models/codex?account="+accountID, nil, http.StatusOK, &workCatalog)
+			if len(workCatalog.Models) != 2 || workCatalog.Models[0].ID != "fixture-model" {
+				t.Fatalf("wrong alternate account catalog: %+v", workCatalog)
+			}
+			request(http.MethodGet, "/remote/models/codex?account=signed-out", nil, http.StatusConflict, nil)
 			request(http.MethodPost, selectPath, map[string]string{"id": "signed-out"}, http.StatusConflict, nil)
 			request(http.MethodGet, "/remote/codex/account", nil, http.StatusOK, &accounts)
 			if accounts.Active != "work-registration" {

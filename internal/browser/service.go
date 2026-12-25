@@ -421,12 +421,21 @@ type ActionResult struct {
 }
 
 type KeyInput struct {
-	FrameID   string   `json:"frameID,omitempty"`
-	WindowID  string   `json:"windowID,omitempty"`
-	TabID     string   `json:"tabID,omitempty"`
-	Selector  string   `json:"selector,omitempty"`
-	Key       string   `json:"key"`
+	FrameID   string    `json:"frameID,omitempty"`
+	WindowID  string    `json:"windowID,omitempty"`
+	TabID     string    `json:"tabID,omitempty"`
+	Selector  string    `json:"selector,omitempty"`
+	Key       string    `json:"key,omitempty"`
+	Modifiers []string  `json:"modifiers,omitempty"`
+	Repeat    *int      `json:"repeat,omitempty"`
+	Sequence  []KeyStep `json:"sequence,omitzero"`
+}
+
+type KeyStep struct {
+	Key       string   `json:"key,omitempty"`
 	Modifiers []string `json:"modifiers,omitempty"`
+	Repeat    *int     `json:"repeat,omitempty"`
+	Text      string   `json:"text,omitempty"`
 }
 
 type DialogInput struct {

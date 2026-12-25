@@ -293,6 +293,11 @@ func modelBrowserObservation(content string, ref ResultReference, canRead, mcp b
 			}
 		}
 		omitDuplicateBrowserSelector(attributes)
+		// Limit tracking URLs in both views when the full link is available via result_ref.
+		const maxHrefChars = 200
+		if href := browserString(attributes, "href"); canRead && utf8.RuneCountInString(href) > maxHrefChars {
+			attributes["href"] = string([]rune(href)[:maxHrefChars]) + "…"
+		}
 		lines = append(lines, line+"\t"+jsonString(attributes))
 		// On large pages prioritize usable refs and form state over geometry,
 		// positional selectors and full option/file lists (all in result_ref).

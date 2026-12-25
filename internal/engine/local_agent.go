@@ -571,7 +571,7 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 			return nil, ErrLocalAgentDesktop
 		}
 		if resolved.providerName == codexaccount.Provider {
-			registered, err := e.checkCodexChildDispatch(ctx, sess.ID, resolved.localAccountID)
+			registered, err := e.CheckCodexChildDispatch(ctx, sess.ID, resolved.localAccountID)
 			if err != nil {
 				return nil, err
 			}

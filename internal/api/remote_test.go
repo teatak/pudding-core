@@ -67,14 +67,20 @@ func TestRemoteAPIStartupAuthDirectClaimAndRevoke(t *testing.T) {
 		}
 	}
 	auth := decodeJSON[store.RemoteAuthorization](t, req(t, http.MethodPost, server.URL+"/remote/authorize", store.RemoteAuthorizeInput{RemoteScope: scope, Token: claimed.Token}))
-	if auth.DesktopID != initial.DesktopID || auth.Device.ID != claimed.Device.ID {
+	if auth.DesktopID != initial.DesktopID || auth.Device.ID != claimed.Device.ID || auth.CanSetApprovalMode {
 		t.Fatal(auth)
 	}
-	wrong := store.RemoteScope{Mode: "relay", Origin: "https://phone.example.com"}
-	resp = req(t, http.MethodPost, server.URL+"/remote/authorize", store.RemoteAuthorizeInput{RemoteScope: wrong, Token: claimed.Token})
+	relay := store.RemoteScope{Mode: "relay", Origin: "https://phone.example.com"}
+	resp = req(t, http.MethodPost, server.URL+"/remote/authorize", store.RemoteAuthorizeInput{RemoteScope: relay, Token: claimed.Token})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatal("cross-mode credential accepted", resp.StatusCode)
+	}
+	relayCode := decodeJSON[store.RemotePairingCode](t, req(t, http.MethodPost, server.URL+"/remote/pairings", relay))
+	phone := decodeJSON[store.RemotePairingClaim](t, req(t, http.MethodPost, server.URL+"/remote/pairings/request", store.RemotePairingRequest{RemoteScope: relay, Code: relayCode.Code, DeviceName: "Phone"}))
+	paired := decodeJSON[store.RemoteAuthorization](t, req(t, http.MethodPost, server.URL+"/remote/authorize", store.RemoteAuthorizeInput{RemoteScope: relay, Token: phone.Token}))
+	if !paired.CanSetApprovalMode || paired.Device.ID != phone.Device.ID {
+		t.Fatal("Relay pairing did not authorize session approval selection")
 	}
 	resp = req(t, http.MethodDelete, server.URL+"/remote/devices/"+claimed.Device.ID, nil)
 	resp.Body.Close()

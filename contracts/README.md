@@ -35,6 +35,22 @@ The Go daemon embeds it through this package; desktop generates `web/contracts/`
 `api.ts` and `events.ts` are the TypeScript/Zod client validation definitions for the REST and SSE protocol.
 Server structs and lifecycle semantics remain owned by core; verify both sides when changing a wire field.
 
+Paired Relay devices receive `canSetApprovalMode` in their authorization.
+They can set `approvalMode` to `ask`, `auto` or `full` on session creation or
+PATCH. LAN devices can still resolve individual requests. After a mode change,
+`session.approval.changed` tells clients to refresh the session and its inherited
+approvals. This live event has no sequence number.
+
+For `local_agent:codex`, `codexAccountID` identifies a saved registration.
+Pass it alongside the provider and model on session creation or PATCH.
+The session, `executionModel`, `approvalModel` and Git commit message request can
+each specify their own registration. A chat account change leaves the global
+default, already queued turns and running turns unchanged. Each registration
+keeps its own Codex thread. An unavailable explicit registration requires
+reconnecting or choosing another account. A reviewer following the conversation
+uses that turn's account. Older explicit reviewer and Git selections without an
+account ID continue to use the default.
+
 Desktop clients can set `approvalModel` on session creation or PATCH. AI approval
 is off by default and only runs in `auto` mode. Set `approvalModel: {enabled: true}`
 to follow the conversation model, or include both `provider` and `model` to pick
@@ -103,6 +119,14 @@ the pre-compaction snapshot until the next normal request reports usage.
 Compaction costs still count toward session totals and, when performed within
 an active conversation turn, that turn's total. They do not replace the normal
 request snapshot or its input calibration.
+
+`builtin_browser_press_key` and `/browser/tabs/press-key` accept either a single
+`key` with optional `modifiers` and positive `repeat`, or a `sequence` of such
+steps. A step can also contain just `text` (ASCII letters, digits and spaces),
+e.g. `{"sequence":[{"key":"Backspace","repeat":5},{"text":"dual"}]}`.
+The host validates at most 64 expanded presses before focusing the optional
+selector once. Each key follows the current focus. Batch results report
+`count` and delivery status. Check the page before retrying interrupted input.
 
 Protocol 69 adds persisted `ConversationTurn.localAgentContext` and the
 `turn.local_agent_context` SSE event for automatic ACP context handoff.
@@ -225,7 +249,8 @@ limits rows (default 30, maximum 100). Reading never loads more rows by scrollin
 
 Optional `query` matches a literal phrase ignoring case and differences in
 whitespace. Filtering happens before pagination in the loaded document or
-specified frame. It finds controls by name, displayed text or placeholder.
+specified frame. It finds controls by name, displayed text, placeholder,
+role (including `textbox` for rich text editors) or HTML tag such as `textarea`.
 Matching a record such as an order number can also locate actions in its row
 or list item. By default text matches return nearby excerpts, merging overlaps. Each
 `[source offset]` is the start of that excerpt in the unfiltered text. To
@@ -233,6 +258,10 @@ expand it, remove `query` and pass the number as `textOffset` in the same
 `textMode`. With a query, text counts and cursors refer to the joined excerpts
 and control indices refer to the filtered list. Keep the query for pagination
 and option reads. Restart both cursors when changing the query.
+
+When history readback is available, the model sees the first 200 characters
+of longer control `href` values followed by `…`. The original observation
+keeps the full URL. Use the control ref to click or `result_ref` to read it.
 
 With a text query, `wholeBlock: true` returns each matching article, list item,
 comment or ordinary text block once. Blank lines separate matches. There are

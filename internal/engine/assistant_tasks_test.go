@@ -221,9 +221,18 @@ func newCodexFixtureEngine(t *testing.T) (*Engine, *storetest.Store, func(string
 	if err := os.MkdirAll(filepath.Join(home, "config"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	workToken, _ := json.Marshal(map[string]any{"access_token": "fixture-work-account", "deadline": time.Now().Add(time.Hour)})
+	workRef, err := creds.Write("work", workToken)
+	if err != nil {
+		t.Fatal(err)
+	}
 	setAccount := func(active string) {
 		t.Helper()
-		data, _ := json.Marshal(map[string]any{"active": active, "accounts": []any{map[string]any{"id": "original", "ref": ref, "planEnabled": true}, map[string]string{"id": "other"}}})
+		data, _ := json.Marshal(map[string]any{"active": active, "accounts": []any{
+			map[string]any{"id": "original", "ref": ref, "planEnabled": true},
+			map[string]any{"id": "work", "ref": workRef, "planEnabled": true},
+			map[string]string{"id": "other"},
+		}})
 		if err := os.WriteFile(filepath.Join(home, "config", "codex-accounts.json"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -296,12 +305,40 @@ func TestAssistantDispatchKeepsTargetExecutor(t *testing.T) {
 	if local := work.Config.LocalAgent; local == nil || local.Source != "desktop" || local.AccountID != "original" || local.CWD != root || local.ReasoningEffort != "high" {
 		t.Fatalf("executor lost its source, project, account or effort: %+v", local)
 	}
-	if account, err := db.AssignedTaskAccount(ctx, task.TaskID, codexaccount.Provider); err != nil || account != "original" {
-		t.Fatalf("follow-up lost the executor registration: %q %v", account, err)
+	if primary, executor, err := db.AssignedTaskAccounts(ctx, task.TaskID, codexaccount.Provider); err != nil || primary != "" || executor != "original" {
+		t.Fatalf("follow-up lost the executor registration: %q %q %v", primary, executor, err)
 	}
 	saved, err := db.GetSession(ctx, target.ID)
 	if err != nil || saved.Provider != target.Provider || saved.Model != target.Model || saved.ExecutionModel == nil || *saved.ExecutionModel != *target.ExecutionModel {
 		t.Fatalf("dispatch modified the saved pair: %+v %v", saved, err)
+	}
+
+	// The same model can plan on one registration and execute on another.
+	pair := &store.Session{ID: "pair", ProjectID: "project", Provider: codexaccount.Provider, Model: "fixture-model", CodexAccountID: "original",
+		ActiveMode: store.ModeCode, ModeLease: store.ModeLeaseSession,
+		ExecutionModel: &store.ExecutionModel{Provider: codexaccount.Provider, Model: "fixture-model", CodexAccountID: "work", ReasoningEffort: "high"}}
+	if err := db.CreateSession(ctx, pair); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BeginTurn(ctx, store.BeginTurnInput{SessionID: pair.ID, TurnID: "pair-busy", ClientMessageID: "existing", UserMessageID: "pair-first", UserText: "ongoing work"}); err != nil {
+		t.Fatal(err)
+	}
+	call.CallID = "dispatch-pair"
+	call.Args = mustJSON(map[string]string{"title": "Pair", "prompt": "Review code", "session_id": pair.ID})
+	if result := eng.executeAssistantTask(ctx, sid, "assign", call); !result.Ok || json.Unmarshal([]byte(result.Content), &task) != nil {
+		t.Fatalf("pair dispatch: %+v", result)
+	}
+	follow := sessionTaskInput{Target: pair, TaskID: task.TaskID}
+	if _, err := eng.sessionTaskModel(ctx, sid, follow); err != nil {
+		t.Fatalf("unchanged pair rejected: %v", err)
+	}
+	pair.ExecutionModel.CodexAccountID = "original"
+	if _, err := eng.sessionTaskModel(ctx, sid, follow); !errors.Is(err, codexaccount.ErrAccountChanged) {
+		t.Fatalf("executor change accepted: %v", err)
+	}
+	pair.CodexAccountID, pair.ExecutionModel.CodexAccountID = "work", "work"
+	if _, err := eng.sessionTaskModel(ctx, sid, follow); !errors.Is(err, codexaccount.ErrAccountChanged) {
+		t.Fatalf("planner change accepted: %v", err)
 	}
 }
 

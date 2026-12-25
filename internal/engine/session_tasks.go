@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,7 +51,8 @@ func (e *Engine) sessionTaskModel(ctx context.Context, sessionID string, in sess
 	if resolved.config.LocalAgent == nil || origin == "remote" || origin == remoteConversationSource {
 		resolved.config.ConversationSource = origin
 	}
-	accountID := resolved.localAccountID
+	primary := resolved.localAccountID
+	var executor string
 	if needsHandoff(target, resolved, "") {
 		roleCtx := WithRequestSource(ctx, origin)
 		if acp.IsProvider(target.ExecutionModel.Provider) {
@@ -65,18 +67,21 @@ func (e *Engine) sessionTaskModel(ctx context.Context, sessionID string, in sess
 			return nil, err
 		}
 		if resolved.execution.Provider == codexaccount.Provider {
-			accountID = resolved.execution.Config.LocalAgent.AccountID
-			if err := checkWorkCodexAccount(ctx, accountID); err != nil {
+			executor = resolved.execution.Config.LocalAgent.AccountID
+			if err := checkWorkCodexAccount(ctx, executor); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if in.TaskID != "" && accountID != "" {
-		account, err := e.store.AssignedTaskAccount(ctx, in.TaskID, codexaccount.Provider)
+	if in.TaskID != "" && (primary != "" || executor != "") {
+		firstPrimary, firstExecutor, err := e.store.AssignedTaskAccounts(ctx, in.TaskID, codexaccount.Provider)
 		if err != nil {
 			return nil, err
 		}
-		if account != "" && account != accountID {
+		// Match each role to the original dispatch. If only one role used
+		// Codex, its registration remains the boundary for either role.
+		if (primary != "" && primary != cmp.Or(firstPrimary, firstExecutor, primary)) ||
+			(executor != "" && executor != cmp.Or(firstExecutor, firstPrimary, executor)) {
 			return nil, codexaccount.ErrAccountChanged
 		}
 	}

@@ -58,14 +58,49 @@ type computerControlRow struct {
 	shown    bool
 }
 
+// Repeated focus labels in a long batch can crowd out both the failure and
+// the AX tree. Preserve every step's evidence and the final focus for typing.
+func compactComputerActions(envelope map[string]json.RawMessage, ref ResultReference) {
+	var batch map[string]json.RawMessage
+	var actions []map[string]json.RawMessage
+	if len(envelope["result"]) <= ModelPreviewBytes/2 || json.Unmarshal(envelope["result"], &batch) != nil ||
+		len(batch["actions"]) <= ModelPreviewBytes/2 || json.Unmarshal(batch["actions"], &actions) != nil {
+		return
+	}
+	for i, action := range actions {
+		for key := range action {
+			switch key {
+			case "type", "delivery", "effectVerified", "pointerProgress":
+				continue
+			case "focusAfter":
+				if i == len(actions)-1 {
+					continue
+				}
+			}
+			delete(action, key)
+		}
+	}
+	batch["actions"] = resultJSON(actions)
+	envelope["result"] = resultJSON(batch)
+	envelope["preview_only"] = resultJSON(true)
+	envelope["result_ref"] = resultJSON(ref)
+}
+
 // Keep the observation and capture metadata, including independent channel errors.
-// Only the elements array is replaced in this model-facing view.
 func modelComputerObservation(content string, ref ResultReference, canRead bool) (string, bool) {
 	var envelope, observation map[string]json.RawMessage
 	var elements []computer.Element
 	var query string
-	if json.Unmarshal([]byte(content), &envelope) != nil ||
-		json.Unmarshal(envelope["observation"], &observation) != nil ||
+	if json.Unmarshal([]byte(content), &envelope) != nil {
+		return "", false
+	}
+	if canRead {
+		compactComputerActions(envelope, ref)
+		if envelope["observation"] == nil && envelope["preview_only"] != nil {
+			return jsonString(envelope), true
+		}
+	}
+	if json.Unmarshal(envelope["observation"], &observation) != nil ||
 		json.Unmarshal(observation["elements"], &elements) != nil ||
 		(envelope["query"] != nil && json.Unmarshal(envelope["query"], &query) != nil) {
 		return "", false

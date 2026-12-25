@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     archived_at INTEGER NOT NULL DEFAULT 0,
     pending_title_turn_id TEXT NOT NULL DEFAULT '',
     execution_model TEXT NOT NULL DEFAULT 'null',
-    approval_model TEXT NOT NULL DEFAULT 'null'
+    approval_model TEXT NOT NULL DEFAULT 'null',
+    codex_account_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS sessions_archived_at

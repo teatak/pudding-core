@@ -900,6 +900,10 @@ func (app mcpObservedApp) Observe(context.Context, string, string, uint32, int) 
 	return app.window, nil
 }
 
+func (app mcpObservedApp) Pointer(context.Context, string, string, uint32, computer.PointerInput) (computer.NativeAction, error) {
+	return computer.NativeAction{}, &computer.OperationError{Code: "computer_background_unavailable", Message: "interrupted", Outcome: "unknown"}
+}
+
 func TestExternalMCPComputerObservationAndReadback(t *testing.T) {
 	const sessionID, appID = "tree-preview", "com.example.Editor"
 	windowID, parent := uint32(42), 0
@@ -983,6 +987,21 @@ func TestExternalMCPComputerObservationAndReadback(t *testing.T) {
 	controls := call(tool.HistoryGetMessage, map[string]any{"result_ref": meta.Ref, "field": "/observation/elements", "unit": "items", "offset": 1})
 	if !strings.Contains(controls, `"elementID":"field"`) || !strings.Contains(controls, `"total_items":2`) {
 		t.Fatalf("missing original AX control: %s", controls)
+	}
+	interrupted := post("/agent-mcp/call", credential, map[string]any{"turnID": turn, "tool": tool.ComputerAct, "arguments": map[string]any{
+		"appID": appID, "windowID": windowID, "actions": []map[string]any{{"type": "click", "x": 0.1, "y": 0.2}},
+	}}, 200)
+	text := interrupted["content"].([]any)[0].(map[string]any)["text"].(string)
+	if interrupted["isError"] != true || !strings.Contains(text, `"outcome":"unknown"`) || !strings.Contains(text, "\n└─ #1 AXTextField\t") {
+		t.Fatalf("uncertain action must keep both the error and the tree: %v", interrupted)
+	}
+	header, _, _ = strings.Cut(text, "\n")
+	if err := json.Unmarshal([]byte(header), &meta); err != nil {
+		t.Fatal(err)
+	}
+	page = call(tool.HistoryGetMessage, map[string]any{"result_ref": meta.Ref})
+	if json.Unmarshal([]byte(page), &original) != nil || !strings.Contains(original.Content, `"elements":[`) || !strings.Contains(original.Content, `"failedIndex":0`) {
+		t.Fatalf("missing canonical action or observation: %s", page)
 	}
 }
 

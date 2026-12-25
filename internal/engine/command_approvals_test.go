@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/teatak/pudding-core/internal/acp"
+	"github.com/teatak/pudding-core/internal/codexruntime"
 	"github.com/teatak/pudding-core/internal/event"
 	"github.com/teatak/pudding-core/internal/provider"
 	"github.com/teatak/pudding-core/internal/provider/mock"
@@ -358,8 +359,8 @@ func TestNativeCommandReviewScope(t *testing.T) {
 	const script = "/opt/homebrew/bin/bash -lc \"set -e\npython3 - <<'PY'\nprint('sample')\nPY\ngit diff --exit-code -- sample.txt 2>/dev/null\""
 	call := tool.Call{SessionID: "s", TurnID: "t", CallID: "codex:one", Name: "codex.commandExecution"}
 	command := agentCommand{name: call.Name, command: script, cwd: second, host: true}
-	review := e.reviewAgentCommand(ctx, call, command, "Check sample")
-	if review == nil || review.Decision != "deny" || len(client.requests) != 1 {
+	allowed, review := e.reviewAgentCommand(ctx, call, command, "Check sample")
+	if allowed || review == nil || review.Decision != "deny" || len(client.requests) != 1 {
 		t.Fatalf("missing review: %+v", review)
 	}
 	var got struct {
@@ -377,9 +378,88 @@ func TestNativeCommandReviewScope(t *testing.T) {
 		{command: "echo fixture", cwd: outside},
 		{command: "cat " + filepath.Join(outside, "file"), cwd: root, host: true},
 	} {
-		if e.reviewAgentCommand(ctx, call, cmd, "") != nil || len(client.requests) != 1 {
+		if allow, review := e.reviewAgentCommand(ctx, call, cmd, ""); allow || review != nil || len(client.requests) != 1 {
 			t.Fatal("sent an outside directory request for model review")
 		}
+	}
+	// A previous confirmation can explain a rerun but cannot approve it.
+	for _, run := range []struct{ id, dir, decision string }{
+		{"first", cwd, "approved"}, {"other", root, "approved"}, {"declined", cwd, "denied"},
+	} {
+		data := mustJSON(map[string]any{"cwd": run.dir, "command": "build " + run.id + " token=test-credential-value", "exitCode": 0, "aggregatedOutput": "hidden log"})
+		if _, err := db.AppendTurnOutput(ctx, store.AppendTurnOutputInput{TurnID: "t", Parts: []store.ContentPart{
+			{Type: store.ContentPartToolUse, CallID: run.id, Name: call.Name, Args: mustJSON(map[string]string{"command": "build " + run.id})},
+			{Type: store.ContentPartToolResult, CallID: run.id, Name: call.Name, Content: string(data),
+				Approval: &event.ToolApproval{Source: "user", Status: run.decision}},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	allowed, review = e.reviewAgentCommand(ctx, call, command, "Re-run after fixing the build")
+	if allowed || review == nil || review.Decision != "deny" || len(client.requests) != 2 {
+		t.Fatal("previous approval bypassed review")
+	}
+	var rerun struct {
+		PreviousRun  map[string]any
+		UserMessages []string
+	}
+	payload := client.requests[1].Messages[0].Text
+	if json.Unmarshal([]byte(payload), &rerun) != nil || !reflect.DeepEqual(rerun.UserMessages, got.UserMessages) ||
+		!reflect.DeepEqual(rerun.PreviousRun, map[string]any{"command": "build first token=[REDACTED]", "exitCode": float64(0)}) ||
+		strings.Contains(payload, "hidden log") || strings.Contains(payload, "test-credential-value") {
+		t.Fatalf("incorrect evidence for rerun: %s", payload)
+	}
+}
+
+func TestNativeCommandUsesLatestApprovalMode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, hub := storetest.New(t), event.NewHub()
+	if err := db.CreateSession(ctx, &store.Session{ID: "s", ApprovalMode: store.ApprovalAuto}); err != nil {
+		t.Fatal(err)
+	}
+	e := New(db, hub, registry.Static(mock.New()), db)
+	defer e.Stop()
+	turn := codexToolTurn{engine: e, sessionID: "s", turnID: "t"}
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		mode       store.ApprovalMode
+		id, kind   string
+		wantPrompt bool
+	}{
+		{store.ApprovalAuto, "first", "command", true},
+		{store.ApprovalFull, "compile", "command", false},
+		{store.ApprovalFull, "rerun", "command", false},
+		{store.ApprovalFull, "checkpoint", "humanCommand", true},
+		{store.ApprovalAuto, "back", "command", true},
+	} {
+		if _, err := db.UpdateSession(ctx, "s", store.SessionUpdate{ApprovalMode: &tc.mode}); err != nil {
+			t.Fatal(err)
+		}
+		e.InvalidateSessionCommandApprovals("s")
+		events, unsubscribe := hub.Subscribe("s")
+		request, stop := context.WithCancel(ctx)
+		result := make(chan string, 1)
+		go func() {
+			result <- turn.permission(request, "item/commandExecution/requestApproval", codexruntime.Approval{
+				ItemID: tc.id, Kind: tc.kind, Cwd: dir, Command: "build -logFile " + tc.id + ".log",
+			})
+		}()
+		select {
+		case ev := <-events:
+			stop()
+			if !tc.wantPrompt || ev.Kind != event.ApprovalRequested || <-result != "cancel" {
+				t.Fatalf("%s: unexpected %s", tc.id, ev.Kind)
+			}
+		case got := <-result:
+			if tc.wantPrompt || got != "accept" {
+				t.Fatalf("%s: unexpected decision %q", tc.id, got)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		stop()
+		unsubscribe()
 	}
 }
 

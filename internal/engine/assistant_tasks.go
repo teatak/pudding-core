@@ -130,6 +130,7 @@ func (e *Engine) executeAssistantTask(ctx context.Context, sessionID, turnID str
 					ProjectID: args.ProjectID, ModeLease: store.ModeLeaseSession,
 				}
 				if running := parentTurnModel(ctx); running != nil && running.config.LocalAgent != nil {
+					target.CodexAccountID = running.config.LocalAgent.AccountID
 					target.ReasoningEffort = running.config.LocalAgent.ReasoningEffort
 					target.ReasoningModelKey = running.modelKey()
 				}

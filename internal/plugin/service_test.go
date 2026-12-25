@@ -162,7 +162,9 @@ func TestBuiltinPluginsMergeEnablementAndSkills(t *testing.T) {
 		!strings.Contains(computerSkill.Content, "Success confirms event delivery") ||
 		!strings.Contains(computerSkill.Content, "never call builtin_computer_list_apps to refresh windows") ||
 		!strings.Contains(computerSkill.Content, "Observations are state snapshots") ||
-		!strings.Contains(computerSkill.Content, "Actions do not automatically observe afterward") ||
+		!strings.Contains(computerSkill.Content, "observeAfter=true") ||
+		!strings.Contains(computerSkill.Content, "unknown") ||
+		!strings.Contains(computerSkill.Content, "effectVerified") ||
 		!strings.Contains(computerSkill.Content, "Reuse known element IDs") ||
 		!strings.Contains(computerSkill.Content, "normalized current-window coordinates") ||
 		strings.Contains(computerSkill.Content, "observationID") ||

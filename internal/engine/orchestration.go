@@ -93,6 +93,7 @@ func needsHandoff(s *store.Session, lead *resolvedModel, requested string) bool 
 	}
 	m := s.ExecutionModel
 	return lead.providerName != m.Provider || lead.model != m.Model ||
+		(m.CodexAccountID != "" && lead.localAccountID != m.CodexAccountID) ||
 		activeReasoningEffort(requested, s, lead) != m.ReasoningEffort
 }
 
@@ -639,9 +640,14 @@ func (e *Engine) executionUserMessages(ctx context.Context, sid, tid string) ([]
 	if err != nil {
 		return nil, err
 	}
+	return e.turnUserMessages(ctx, turn)
+}
+
+func (e *Engine) turnUserMessages(ctx context.Context, turn *store.ConversationTurn) ([]*store.Message, error) {
 	var users []*store.Message
 	if turn.RetryOfTurnID != "" {
-		users, err = e.executionUserMessages(ctx, sid, turn.RetryOfTurnID)
+		var err error
+		users, err = e.executionUserMessages(ctx, turn.SessionID, turn.RetryOfTurnID)
 		if err != nil {
 			return nil, err
 		}

@@ -36,6 +36,14 @@ func inheritedWorkModel(ctx context.Context, parent *store.Session) (string, str
 	return parent.Provider, parent.Model
 }
 
+// Use the accepted turn even if the user has changed the next turn's account.
+func workCodexAccount(ctx context.Context, fallback string) string {
+	if parent := parentTurnModel(ctx); parent != nil && parent.providerName == codexaccount.Provider && parent.config.LocalAgent != nil {
+		return parent.config.LocalAgent.AccountID
+	}
+	return fallback
+}
+
 func childOrigin(cfg provider.ModelConfig) string {
 	if cfg.LocalAgent != nil {
 		return cfg.LocalAgent.Source
@@ -97,7 +105,7 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 				if err != nil {
 					return nil, err
 				}
-				if state.Installed && slices.ContainsFunc(state.Accounts, func(a codexaccount.Account) bool { return a.ID == state.Active && a.SignedIn && a.PlanEnabled }) {
+				if state.Installed && state.CanUse(workCodexAccount(ctx, state.Active)) {
 					ids = append(ids, codexaccount.Provider)
 				}
 			}
@@ -137,7 +145,7 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 	if err != nil {
 		return nil, err
 	}
-	models, err := e.codexAccounts.Models(local, state.Active)
+	models, err := e.codexAccounts.Models(local, workCodexAccount(ctx, state.Active))
 	if err != nil {
 		return nil, err
 	}
@@ -183,10 +191,13 @@ func (e *Engine) configureWorkModel(ctx context.Context, parentID string, child 
 			return err
 		}
 		if r.providerName == codexaccount.Provider {
+			if _, err := e.codexAccountID(r.localAccountID, true); err != nil {
+				return err
+			}
 			if err := checkWorkCodexAccount(ctx, r.localAccountID); err != nil {
 				return err
 			}
-			if _, err := e.checkCodexChildDispatch(ctx, child.ID, r.localAccountID); err != nil {
+			if _, err := e.CheckCodexChildDispatch(ctx, child.ID, r.localAccountID); err != nil {
 				return err
 			}
 		}
@@ -212,7 +223,7 @@ func checkWorkCodexAccount(ctx context.Context, accountID string) error {
 
 // A desktop user may switch a dispatched child to Codex. If it started on
 // Codex, follow-ups and retries must still use the original registration.
-func (e *Engine) checkCodexChildDispatch(ctx context.Context, childID, accountID string) (bool, error) {
+func (e *Engine) CheckCodexChildDispatch(ctx context.Context, childID, accountID string) (bool, error) {
 	originalProvider, raw, err := e.store.ChildDispatchModelConfig(ctx, childID)
 	if err != nil || originalProvider == "" {
 		return false, err

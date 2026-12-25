@@ -89,11 +89,13 @@ func modelResultMetadata(name, content string) string {
 	return content
 }
 
-// MCPResultPreview formats a successful direct tool call after history is saved.
+// MCPResultPreview formats a direct tool call after history is saved.
 func MCPResultPreview(result Result, ref ResultReference, canRead bool) string {
 	name := NormalizeLegacyContentTool(result.Name)
 	result.Content = modelResultMetadata(name, result.Content)
 	switch name {
+	case ComputerAct:
+		return modelResultView(name, result.Ok, result.Content, ref, canRead, true)
 	case BrowserOpen, BrowserWait, BrowserScroll:
 		if result.SummaryKind != SummaryReadChars {
 			return result.Content
@@ -145,7 +147,7 @@ func modelResultView(name string, ok bool, content string, ref ResultReference, 
 			return apps
 		}
 	}
-	if name == ComputerObserve && ok {
+	if (name == ComputerObserve && ok) || name == ComputerAct {
 		if tree, formatted := modelComputerObservation(content, ref, canRead); formatted {
 			return tree
 		}

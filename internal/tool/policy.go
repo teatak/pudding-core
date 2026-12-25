@@ -94,6 +94,9 @@ func classifyToolCall(name string, raw json.RawMessage, projectDirs []string, ma
 			operation = "computer_actions"
 			summary = "Perform ordered actions in a local macOS application."
 		}
+		if args.IncludeScreenshot {
+			summary += " Capture the same window afterward."
+		}
 		return ToolRisk{
 			Class: RiskClassWrite, Operation: operation, Scope: "computer",
 			Paths: compactRiskPaths(paths...), Summary: summary,

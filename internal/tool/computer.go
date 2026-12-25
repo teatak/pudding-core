@@ -3,6 +3,7 @@ package tool
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -38,9 +39,10 @@ type computerQuitAppArgs struct {
 }
 
 type computerActArgs struct {
-	AppID    string                 `json:"appID"`
-	WindowID uint32                 `json:"windowID"`
-	Actions  []computer.ActionInput `json:"actions"`
+	computerObserveArgs
+	ObserveAfter    *bool                  `json:"observeAfter"`
+	WaitForStableMs int                    `json:"waitForStableMs"`
+	Actions         []computer.ActionInput `json:"actions"`
 }
 
 func (r *BuiltinRunner) computerListApps(ctx context.Context, call Call) Result {
@@ -134,35 +136,67 @@ func (r *BuiltinRunner) computerObserve(ctx context.Context, call Call) Result {
 	if err != nil {
 		return toolJSONError(out, "invalid_arguments", err.Error())
 	}
-	// Search the model view only. Keep the original AX slots and parent links
-	// available to the transcript and history reader for both capture modes.
 	payload := map[string]any{}
+	if err := r.observeComputerWindow(ctx, call.SessionID, args, 0, &out, payload); err != nil {
+		return computerToolError(out, err)
+	}
+	out.Ok = payload["observation"] != nil || len(out.Attachments) > 0
+	payload["ok"] = out.Ok
+	out.Content = jsonString(payload)
+	out.SummaryKind = SummaryReturnedItems
+	return out
+}
+
+// Both observe and act use the same window, channel errors, model-only query
+// and attachment paths. Never open, activate or switch windows to obtain a result.
+func (r *BuiltinRunner) observeComputerWindow(ctx context.Context, sessionID string, args computerObserveArgs, waitMs int, out *Result, payload map[string]any) error {
 	if args.Query != nil {
 		payload["query"] = *args.Query
 	}
-	if !args.IncludeScreenshot {
-		observed, err := r.computer.Observe(ctx, call.SessionID, args.AppID, args.WindowID, args.MaxElements)
+	var output string
+	if args.IncludeScreenshot {
+		tempDir, err := os.MkdirTemp("", "pudding-computer-")
 		if err != nil {
-			return computerToolError(out, err)
+			return err
 		}
-		payload["ok"] = true
-		payload["observation"] = observed
-		out.Ok = true
-		out.Content = jsonString(payload)
-		out.SummaryKind = SummaryReturnedItems
-		out.SummaryCount = len(observed.Elements)
-		return out
+		defer os.RemoveAll(tempDir)
+		output = filepath.Join(tempDir, fmt.Sprintf("computer-window-%d.png", args.WindowID))
 	}
-
-	tempDir, err := os.MkdirTemp("", "pudding-computer-")
-	if err != nil {
-		return computerToolError(out, err)
+	read := func() (computer.NativeObservationCapture, error) {
+		if args.IncludeScreenshot {
+			return r.computer.ObserveCapture(ctx, sessionID, args.AppID, args.WindowID, args.MaxElements, output, args.IncludeAccessibility == nil || *args.IncludeAccessibility)
+		}
+		observed, err := r.computer.Observe(ctx, sessionID, args.AppID, args.WindowID, args.MaxElements)
+		return computer.NativeObservationCapture{Observation: &observed}, err
 	}
-	defer os.RemoveAll(tempDir)
-	output := filepath.Join(tempDir, fmt.Sprintf("computer-window-%d.png", args.WindowID))
-	combined, err := r.computer.ObserveCapture(ctx, call.SessionID, args.AppID, args.WindowID, args.MaxElements, output, args.IncludeAccessibility == nil || *args.IncludeAccessibility)
-	if err != nil {
-		return computerToolError(out, err)
+	var combined computer.NativeObservationCapture
+	var previous []byte
+	for sample := 0; ; sample++ {
+		var err error
+		combined, err = read()
+		if err != nil {
+			return err
+		}
+		if waitMs == 0 || combined.ObservationError != nil || combined.CaptureError != nil {
+			break
+		}
+		// Only the final sample enters history. Equal samples are evidence of
+		// a stable view, never confirmation of the requested task.
+		current, err := computerSampleDigest(combined)
+		if err != nil {
+			payload["stabilityError"] = computer.ErrorFailure(err)
+			break
+		}
+		if bytes.Equal(previous, current) || sample == 2 {
+			payload["samplesMatched"] = bytes.Equal(previous, current)
+			break
+		}
+		previous = current
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(waitMs) * time.Millisecond):
+		}
 	}
 	if combined.Observation != nil {
 		payload["observation"] = combined.Observation
@@ -175,7 +209,7 @@ func (r *BuiltinRunner) computerObserve(ctx context.Context, call Call) Result {
 		payload["screenshotError"] = combined.CaptureError
 	}
 	if captured := combined.Capture; captured != nil {
-		stored, storeErr := attachment.NewService(r.homeDir).StorePath(call.SessionID, captured.Output)
+		stored, storeErr := attachment.NewService(r.homeDir).StorePath(sessionID, captured.Output)
 		if storeErr != nil {
 			payload["screenshotError"] = computer.ErrorFailure(storeErr)
 		} else {
@@ -186,11 +220,29 @@ func (r *BuiltinRunner) computerObserve(ctx context.Context, call Call) Result {
 				"scaleFactor": captured.ScaleFactor, "attachmentKey": stored.AttachmentKey, "url": stored.URL, "coordinateSpace": "window_normalized_top_left"}
 		}
 	}
-	out.Ok = combined.Observation != nil || len(out.Attachments) > 0
-	payload["ok"] = out.Ok
-	out.Content = jsonString(payload)
-	out.SummaryKind = SummaryReturnedItems
-	return out
+	return nil
+}
+
+func computerSampleDigest(sample computer.NativeObservationCapture) ([]byte, error) {
+	h := sha256.New()
+	if sample.Observation != nil {
+		snapshot := *sample.Observation
+		snapshot.ObservedAt = ""
+		if err := json.NewEncoder(h).Encode(snapshot); err != nil {
+			return nil, err
+		}
+	}
+	if sample.Capture != nil {
+		file, err := os.Open(sample.Capture.Output)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		if _, err := io.Copy(h, file); err != nil {
+			return nil, err
+		}
+	}
+	return h.Sum(nil), nil
 }
 
 func (r *BuiltinRunner) computerAct(ctx context.Context, call Call) Result {
@@ -207,17 +259,49 @@ func (r *BuiltinRunner) computerAct(ctx context.Context, call Call) Result {
 	if err != nil {
 		return computerToolError(out, err)
 	}
-	if result.Failure != nil {
-		return computerActionsFailure(out, result)
+	payload := map[string]any{}
+	if ctx.Err() == nil && args.shouldObserve(result) {
+		if err := r.observeComputerWindow(ctx, call.SessionID, args.computerObserveArgs, args.WaitForStableMs, &out, payload); err != nil {
+			failure := computer.ErrorFailure(err)
+			if args.IncludeAccessibility == nil || *args.IncludeAccessibility {
+				payload["observationError"] = failure
+			}
+			if args.IncludeScreenshot {
+				payload["screenshotError"] = failure
+			}
+		}
 	}
-	out.Ok = true
-	out.Content = jsonString(map[string]any{"ok": true, "result": result})
+	return computerActionsResult(out, result, payload)
+}
+
+func computerActionsResult(out Result, result computer.ActionsResult, payload map[string]any) Result {
+	// A read failure must never turn an executed action into a retryable one,
+	// and even a successful read cannot promote an uncertain action to success.
+	out.Ok = result.Failure == nil
+	payload["ok"], payload["result"] = out.Ok, result
+	if !out.Ok {
+		computerActionsFailure(payload, result)
+	}
+	out.Content = jsonString(payload)
 	out.SummaryKind = SummaryReturnedFields
-	out.SummaryCount = 2
+	out.SummaryCount = len(payload)
 	return out
 }
 
-func computerActionsFailure(out Result, result computer.ActionsResult) Result {
+func (args computerActArgs) shouldObserve(result computer.ActionsResult) bool {
+	failure := result.Failure
+	uncertain := failure != nil && failure.Outcome == "unknown"
+	if failure != nil && (failure.Code == "computer_action_cancelled" ||
+		failure.PointerProgress != nil && failure.PointerProgress.WindowState == "process_changed") {
+		return false
+	}
+	if args.ObserveAfter == nil {
+		return uncertain
+	}
+	return *args.ObserveAfter && (result.CompletedCount > 0 || uncertain)
+}
+
+func computerActionsFailure(payload map[string]any, result computer.ActionsResult) {
 	failure := result.Failure
 	// The failed item's outcome is not the batch outcome. Never mark an unexecuted
 	// item completed or advertise replaying a batch whose prefix already ran.
@@ -225,22 +309,15 @@ func computerActionsFailure(out Result, result computer.ActionsResult) Result {
 	if result.CompletedCount > 0 && outcome == "not_started" {
 		outcome = "partial"
 	}
-	payload := map[string]any{
-		"ok": false, "code": failure.Code, "error": failure.Message,
-		"retryable": result.CompletedCount == 0 && outcome == "not_started" && failure.Retryable,
-		"outcome":   outcome, "result": result,
-	}
+	payload["code"], payload["error"] = failure.Code, failure.Message
+	payload["retryable"] = result.CompletedCount == 0 && outcome == "not_started" && failure.Retryable
+	payload["outcome"] = outcome
 	if failure.Permission != "" {
 		payload["permission"] = failure.Permission
 	}
 	if len(failure.Permissions) > 0 {
 		payload["permissions"] = failure.Permissions
 	}
-	out.Ok = false
-	out.Content = jsonString(payload)
-	out.SummaryKind = SummaryReturnedFields
-	out.SummaryCount = len(payload)
-	return out
 }
 
 func (r *BuiltinRunner) computerReady(call Call, out Result) *Result {
@@ -289,6 +366,10 @@ func decodeComputerObserveArgs(raw []byte) (computerObserveArgs, error) {
 	if err := decodeStructToolArgs(raw, &args); err != nil {
 		return args, err
 	}
+	return validateComputerObservation(args)
+}
+
+func validateComputerObservation(args computerObserveArgs) (computerObserveArgs, error) {
 	args.AppID = strings.TrimSpace(args.AppID)
 	if err := validateComputerToolAppID(args.AppID); err != nil {
 		return args, err
@@ -347,12 +428,16 @@ func decodeComputerActArgs(raw []byte) (computerActArgs, error) {
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return args, fmt.Errorf("arguments must contain one JSON object")
 	}
-	args.AppID = strings.TrimSpace(args.AppID)
-	if err := validateComputerToolAppID(args.AppID); err != nil {
+	observe, err := validateComputerObservation(args.computerObserveArgs)
+	if err != nil {
 		return args, err
 	}
-	if args.WindowID == 0 {
-		return args, fmt.Errorf("appID and windowID are required")
+	args.computerObserveArgs = observe
+	if args.WaitForStableMs < 0 || args.WaitForStableMs > 2000 {
+		return args, fmt.Errorf("waitForStableMs must be between 0 and 2000")
+	}
+	if (args.ObserveAfter == nil || !*args.ObserveAfter) && (args.IncludeScreenshot || args.IncludeAccessibility != nil || args.MaxElements != 0 || args.Query != nil || args.WaitForStableMs != 0) {
+		return args, fmt.Errorf("observation options require observeAfter=true")
 	}
 	validated, err := computer.NormalizeActions(args.Actions)
 	if err != nil {
@@ -420,6 +505,9 @@ func computerActApprovalDetails(call Call) (map[string]any, error) {
 	actions := make([]map[string]any, 0, len(args.Actions))
 	for _, action := range args.Actions {
 		item := map[string]any{"type": action.Type}
+		if action.Delivery != "" {
+			item["delivery"] = action.Delivery
+		}
 		if action.Key != "" {
 			item["key"] = action.Key
 		}
@@ -457,6 +545,10 @@ func computerActApprovalDetails(call Call) (map[string]any, error) {
 	details := map[string]any{
 		"appID": args.AppID, "windowID": args.WindowID,
 		"actionCount": len(actions), "actions": actions,
+	}
+	if args.ObserveAfter != nil {
+		details["observeAfter"] = *args.ObserveAfter
+		details["includeScreenshot"] = args.IncludeScreenshot
 	}
 	if len(actions) == 1 {
 		for key, value := range actions[0] {

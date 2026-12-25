@@ -214,6 +214,17 @@ func (d *snapshot) find(id string) *registration {
 	}
 	return nil
 }
+
+// Active is the default for new choices. Each saved registration remains usable independently.
+func (s State) CanUse(id string) bool {
+	for _, a := range s.Accounts {
+		if a.ID == id && a.SignedIn && a.PlanEnabled {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) state(d snapshot) State {
 	out := State{Installed: s.installed(), Active: d.Active, Pending: s.pending != nil, Notice: s.notice, Accounts: []Account{}}
 	for _, a := range d.Accounts {

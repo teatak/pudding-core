@@ -26,7 +26,7 @@ import (
 
 // Ordinary conversation lookup also runs for usage display when signed out.
 // An executor must pin a usable registration before its turn enters the queue.
-func (e *Engine) codexAccountID(executor bool) (string, error) {
+func (e *Engine) codexAccountID(id string, executor bool) (string, error) {
 	if e.codexAccounts == nil {
 		return "", ErrLocalAgent
 	}
@@ -34,15 +34,18 @@ func (e *Engine) codexAccountID(executor bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if id == "" {
+		id = state.Active
+	}
 	if executor {
 		if !state.Installed {
 			return "", codexaccount.ErrNotInstalled
 		}
-		if state.Active == "" || !slices.ContainsFunc(state.Accounts, func(a codexaccount.Account) bool { return a.ID == state.Active && a.SignedIn && a.PlanEnabled }) {
+		if !state.CanUse(id) {
 			return "", codexaccount.ErrSignedOut
 		}
 	}
-	return state.Active, nil
+	return id, nil
 }
 
 type codexSessionRuntime struct {

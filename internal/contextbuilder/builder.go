@@ -261,7 +261,7 @@ func (b *Builder) buildMessagesWithCooling(ctx context.Context, sess *store.Sess
 	if len(configs) > 0 {
 		cfg = configs[0]
 	}
-	if !imageAttachmentsAllowed(cfg) && toolIncluded(allowedTools, tool.ComputerObserve) {
+	if !imageAttachmentsAllowed(cfg) && (toolIncluded(allowedTools, tool.ComputerObserve) || toolIncluded(allowedTools, tool.ComputerAct)) {
 		system.SystemInstruction = appendInstruction(system.SystemInstruction, noImageComputerUseGuidance)
 	}
 	if toolIncluded(allowedTools, tool.SetTurnTopic) {

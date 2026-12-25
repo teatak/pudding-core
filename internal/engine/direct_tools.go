@@ -253,7 +253,8 @@ func (e *Engine) executeDirectToolCall(ctx context.Context, mode store.AgentMode
 	}
 	call.Name = tool.NormalizeLegacyContentTool(call.Name)
 	err := e.completeToolCall(call.SessionID, call.TurnID, allowed, parts, call, result)
-	if mcpPreview && err == nil && result.Ok {
+	// An uncertain Computer Act may also include a full AX observation.
+	if mcpPreview && err == nil && (result.Ok || call.Name == tool.ComputerAct) {
 		// The history and the UI keep the original tool output.
 		ref := tool.ResultReference{TurnID: call.TurnID, CallID: call.CallID}
 		result.Content = tool.MCPResultPreview(result, ref, tool.HasDefinition(allowed, tool.HistoryGetMessage))

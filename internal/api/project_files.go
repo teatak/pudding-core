@@ -360,22 +360,29 @@ func (s *Server) getProjectResource(c *cart.Context) error {
 	if err != nil {
 		return projectResolveError(c, err)
 	}
-	file, info, ok := openProjectRegularFile(c, target, projectResourceMaxBytes)
+	// Only known media are streamed without the image/PDF size limit.
+	// ServeContent handles byte ranges for seeking without buffering the file.
+	mediaType := projectMediaTypes[strings.ToLower(filepath.Ext(target))]
+	limit := int64(projectResourceMaxBytes)
+	if mediaType != "" {
+		limit = 0
+	}
+	file, info, ok := openProjectRegularFile(c, target, limit)
 	if !ok {
 		return nil
 	}
 	defer file.Close()
-	var header [512]byte
-	n, readErr := file.Read(header[:])
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return s.fail(c, readErr)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return s.fail(c, err)
-	}
-	contentType := projectMIME(target, header[:n])
-	if !projectPreviewResourceAllowed(contentType) {
-		return projectFileError(c, http.StatusUnsupportedMediaType, "project_resource_not_previewable")
+	contentType := mediaType
+	if contentType == "" {
+		var header [512]byte
+		n, readErr := file.ReadAt(header[:], 0)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return s.fail(c, readErr)
+		}
+		contentType = projectMIME(target, header[:n])
+		if !projectPreviewResourceAllowed(contentType) {
+			return projectFileError(c, http.StatusUnsupportedMediaType, "project_resource_not_previewable")
+		}
 	}
 	c.Header("Cache-Control", "private, max-age=60")
 	c.Header("Content-Type", contentType)
@@ -386,6 +393,14 @@ func (s *Server) getProjectResource(c *cart.Context) error {
 	}
 	http.ServeContent(c.Response, c.Request, filepath.Base(target), info.ModTime(), file)
 	return nil
+}
+
+var projectMediaTypes = map[string]string{
+	".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+	".webm": "video/webm", ".ogv": "video/ogg", ".mkv": "video/x-matroska",
+	".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+	".aac": "audio/aac", ".flac": "audio/flac", ".weba": "audio/webm",
+	".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
 }
 
 func projectPreviewResourceAllowed(contentType string) bool {
@@ -501,7 +516,7 @@ func openProjectRegularFile(c *cart.Context, target string, maxBytes int64) (*os
 		_ = projectFileError(c, http.StatusUnsupportedMediaType, "project_file_not_regular")
 		return nil, nil, false
 	}
-	if info.Size() > maxBytes {
+	if maxBytes > 0 && info.Size() > maxBytes {
 		file.Close()
 		_ = projectFileError(c, http.StatusRequestEntityTooLarge, "project_file_too_large")
 		return nil, nil, false

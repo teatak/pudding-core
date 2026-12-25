@@ -32,11 +32,13 @@ func main() {
 	if i < 1 || os.Args[i-1] != "-c" {
 		panic("the ChatGPT plan must disable Codex native subagents")
 	}
+	var workAccount bool
 	checkToken := func() {
 		var access strings.Builder
-		if os.Getenv("ACCESS_TOKEN") != "" || codexruntime.WriteAccessToken(&access) != nil || access.String() != "fixture-active-account" {
+		if os.Getenv("ACCESS_TOKEN") != "" || codexruntime.WriteAccessToken(&access) != nil || (access.String() != "fixture-active-account" && access.String() != "fixture-work-account") {
 			os.Exit(2)
 		}
+		workAccount = access.String() == "fixture-work-account"
 	}
 	checkToken()
 	const thread = "fixture-thread"
@@ -112,6 +114,9 @@ func main() {
 			reply(msg.ID, result)
 		case "turn/start":
 			checkToken()
+			if msg.Params.Model == "work-model" && !workAccount {
+				os.Exit(25)
+			}
 			turns++
 			turn = fmt.Sprintf("fixture-turn-%d", turns)
 			continued := resumed || turns > 1
@@ -130,6 +135,9 @@ func main() {
 			}
 			reply(msg.ID, map[string]any{"turn": map[string]string{"id": turn, "status": "inProgress"}})
 			switch {
+			case strings.HasSuffix(input, "account probe"):
+				text(fmt.Sprintf("work=%t continued=%t", workAccount, continued))
+				complete("completed")
 			case strings.HasPrefix(input, "Review a single proposed operation"):
 				if !ephemeral || continued || hostURL != "" || len(msg.Params.Input) != 1 || msg.Params.Effort != "low" {
 					os.Exit(17)

@@ -834,7 +834,7 @@ func TestLocalAgentConversation(t *testing.T) {
 	if usage.ContextSource != "agent" || usage.LastUsageScope != "turn" || usage.LastTurnUsage == nil || *usage.LastTurnUsage != wantTurnUsage || usage.CumulativeTotalTokens != 30 {
 		t.Fatalf("expected agent context and turn totals: %+v", usage)
 	}
-	if _, err = e.GenerateCommitMessage(ctx, acp.Provider, "not-listed", "diff", "en"); !errors.Is(err, ErrNoModel) {
+	if _, err = e.GenerateCommitMessage(ctx, acp.Provider, "not-listed", "", "diff", "en"); !errors.Is(err, ErrNoModel) {
 		t.Fatalf("unavailable commit model: %v", err)
 	}
 	// A visible widget/browser accompanies ordinary follow-up messages. Keep
