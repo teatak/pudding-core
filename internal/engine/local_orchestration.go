@@ -92,7 +92,8 @@ func (e *Engine) hostedAdapter(ctx context.Context, name, model string, executin
 	if e.localHostEndpoint == "" {
 		return agentAdapter{}, fmt.Errorf("%w: local orchestration requires Pudding tools", ErrProviderConfig)
 	}
-	if !interactiveAgentRequest(ctx) {
+	source, _ := ctx.Value(requestSourceKey{}).(string)
+	if !isAgentSource(source) {
 		return agentAdapter{}, ErrLocalAgentDesktop
 	}
 	if executing && adapter.executor == nil {

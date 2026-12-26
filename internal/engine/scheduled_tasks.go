@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/teatak/pudding-core/internal/codexaccount"
 	"github.com/teatak/pudding-core/internal/plugin"
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
@@ -46,7 +48,14 @@ func (e *Engine) CreateScheduledTask(ctx context.Context, in store.ScheduledTask
 	}
 	var session *store.Session
 	if in.NewSession != nil {
-		session = &store.Session{ID: t.SessionID, Title: t.Name, Provider: in.NewSession.Provider, Model: in.NewSession.Model}
+		session = &store.Session{ID: t.SessionID, Title: t.Name, Provider: strings.TrimSpace(in.NewSession.Provider), Model: in.NewSession.Model}
+		// Pin the default at creation, just as for a new interactive conversation.
+		if session.Provider == codexaccount.Provider {
+			session.CodexAccountID, err = e.codexAccountID("", false)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	t, err = e.store.CreateScheduledTask(ctx, t, session)
 	if err == nil {
@@ -59,6 +68,13 @@ func (e *Engine) UpdateScheduledTask(ctx context.Context, id string, in store.Sc
 	defer e.scheduleMu.Unlock()
 	return e.store.UpdateScheduledTask(ctx, id, in, time.Now().UTC().Truncate(time.Millisecond))
 }
+
+func (e *Engine) deleteScheduledTasks(ctx context.Context, sessionID string, refs []store.ScheduledTaskRef) ([]*store.ScheduledTask, error) {
+	e.scheduleMu.Lock()
+	defer e.scheduleMu.Unlock()
+	return e.store.DeleteScheduledTasks(ctx, sessionID, refs, time.Now().UTC().Truncate(time.Millisecond))
+}
+
 func (e *Engine) rememberScheduledRuntime(sessionID, runtimeID string) {
 	if runtimeID == "" {
 		return
@@ -83,6 +99,7 @@ func (e *Engine) ScheduledTasks(ctx context.Context, sessionID string, includeDe
 		titles[session.ID] = session.Title
 		archived[session.ID] = session.ArchivedAt != nil
 	}
+	now := time.Now()
 	out := make([]ScheduledTaskView, 0, len(tasks))
 	for _, t := range tasks {
 		v := ScheduledTaskView{ScheduledTask: t, State: "enabled"}
@@ -97,6 +114,11 @@ func (e *Engine) ScheduledTasks(ctx context.Context, sessionID string, includeDe
 			v.State = "deleted"
 		} else if !t.Enabled {
 			v.State = "paused"
+			// Paused tasks do not advance NextAt. Once the window has
+			// closed, a new schedule is needed before they can resume.
+			if active == nil && t.Schedule.EndsAt != nil && !now.Before(*t.Schedule.EndsAt) {
+				v.State = "ended"
+			}
 		} else if t.NextAt == nil && active == nil {
 			v.State = "ended"
 		}
@@ -154,12 +176,7 @@ func (e *Engine) ScheduledRuns(ctx context.Context, taskID string, limit, offset
 func (e *Engine) ScheduledRun(ctx context.Context, r *store.ScheduledTaskRun) (*ScheduledRunView, error) {
 	v := &ScheduledRunView{ScheduledTaskRun: r, Status: r.Handoff, Detail: r.Reason}
 	if r.Handoff == "skipped" {
-		v.SkippedCount = 1
-		if r.SkippedThrough != nil {
-			for at := r.Schedule.Next(r.ScheduledFor); at != nil && !at.After(*r.SkippedThrough); at = r.Schedule.Next(*at) {
-				v.SkippedCount++
-			}
-		}
+		v.SkippedCount = r.SkippedCount()
 	}
 	if r.Handoff == "skipped" || r.Handoff == "failed" {
 		return v, nil
@@ -349,15 +366,17 @@ func (e *Engine) RunScheduledTask(ctx context.Context, id, requestID string) (*S
 			break
 		}
 	}
-	// Run now uses the paired browser session. Keep the original request source
-	// for API, Antigravity and Codex tasks, and leave timer runs unchanged.
+	// Check the linked conversation before accepting a paired manual run.
+	// A rejected request must not consume a one-time schedule.
 	if ctx.Value(requestSourceKey{}) == "remote" {
 		target, err := e.store.GetSession(ctx, t.SessionID)
 		if err != nil {
 			return nil, err
 		}
-		if standardACPProvider(target.Provider) {
-			if !e.SupportsRemoteLocalAgent(target.Provider) {
+		standardACP := standardACPProvider(target.Provider)
+		codexExecutor := hasExecutionModel(target) && target.ExecutionModel.Provider == codexaccount.Provider
+		if standardACP || target.Provider == codexaccount.Provider || codexExecutor {
+			if standardACP && !e.SupportsRemoteLocalAgent(target.Provider) {
 				return nil, ErrLocalAgentDesktop
 			}
 			ctx = AllowRemoteConversation(ctx)

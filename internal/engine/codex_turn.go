@@ -181,7 +181,7 @@ func (rt *codexSessionRuntime) prompt(ctx context.Context, e *Engine, t hostedTu
 		return store.TurnFailed, err.Error(), mode
 	}
 	cfg := resolved.config.LocalAgent
-	if cfg == nil || (!isInteractiveAgentSource(cfg.Source) && cfg.Source != assistantResultSource && !isWidgetAction(ctx, cfg.Source)) || e.codexAccounts == nil {
+	if cfg == nil || (!isAgentSource(cfg.Source) && !isWidgetAction(ctx, cfg.Source)) || e.codexAccounts == nil {
 		return fail(ErrLocalAgentDesktop)
 	}
 	// Keep the same process and native turn while its account credential rotates.

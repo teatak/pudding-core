@@ -62,8 +62,6 @@ func isTaskAgentSource(source string) bool {
 	return source == scheduledTaskSource || source == assistantResultSource
 }
 
-// A parent turn can offer local work before the target agent is selected.
-// Each selected profile still has to pass agentSourceAllowed.
 func isAgentSource(source string) bool {
 	return isInteractiveAgentSource(source) || isTaskAgentSource(source)
 }
@@ -76,8 +74,10 @@ func standardACPProvider(id string) bool {
 	return isACPProvider(id) && id != acp.Provider
 }
 
+// Background turns may run a selected local agent, but do not get
+// interactive access to desktop-only endpoints.
 func agentSourceAllowed(source, providerName string) bool {
-	return isInteractiveAgentSource(source) || isACPProvider(providerName) && isTaskAgentSource(source)
+	return isInteractiveAgentSource(source) || isTaskAgentSource(source) && acp.IsProvider(providerName)
 }
 
 func interactiveAgentRequest(ctx context.Context) bool {
@@ -534,9 +534,6 @@ func (e *Engine) checkLocalAgentOwner(ctx context.Context, sessionID string) err
 func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *store.Session, resolved *resolvedModel, parentID string) (*SubmitResult, error) {
 	accessCtx := ctx
 	source, _ := ctx.Value(requestSourceKey{}).(string)
-	if source == scheduledTaskSource && resolved.providerName == codexaccount.Provider {
-		return nil, errors.New("Codex requires a manual start for scheduled tasks")
-	}
 	if strings.TrimSpace(in.Kind) == "system" && in.retryOfTurnID == "" {
 		if in.collaborationWake == nil {
 			return nil, ErrLocalAgentDesktop
@@ -553,11 +550,11 @@ func (e *Engine) preflightLocal(ctx context.Context, in *SubmitInput, sess *stor
 				return nil, ErrLocalAgentDesktop
 			}
 			if source == assistantResultSource {
-				if !isInteractiveAgentSource(previous.LocalAgent.Source) {
+				if !agentSourceAllowed(previous.LocalAgent.Source, codexaccount.Provider) {
 					return nil, ErrLocalAgentDesktop
 				}
-				// Validate the original interactive authorization. The new turn keeps its
-				// result-only source, so its tools cannot delegate further Codex work.
+				// Recheck the original conversation access without promoting
+				// the result turn to an interactive request.
 				accessCtx = WithRequestSource(ctx, previous.LocalAgent.Source)
 			}
 			if previous.LocalAgent.AccountID != resolved.localAccountID {

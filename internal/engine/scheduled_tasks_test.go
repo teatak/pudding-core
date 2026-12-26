@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +20,254 @@ import (
 	"github.com/teatak/pudding-core/internal/store"
 	"github.com/teatak/pudding-core/internal/tool"
 )
+
+func TestScheduledToolCronRunsAndSkipsOfflineHours(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	defs, err := eng.toolDefinitions(ctx, "root", store.ModeChat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, ok := providerToolDefinition(defs, tool.ScheduledTask)
+	if !ok {
+		t.Fatal("missing chat schedule tool")
+	}
+	type schema struct {
+		Type       string
+		Properties map[string]schema
+		Enum       []string
+		Items      *schema
+		Required   []string
+	}
+	var input schema
+	if err := json.Unmarshal(def.InputSchema, &input); err != nil {
+		t.Fatal(err)
+	}
+	items := input.Properties["tasks"].Items
+	if !slices.Contains(input.Properties["action"].Enum, "delete_many") || input.Properties["compact"].Type != "boolean" ||
+		items == nil || !slices.Contains(items.Required, "taskID") || !slices.Contains(items.Required, "revision") {
+		t.Fatal("chat tool doesn't expose versioned batch deletion")
+	}
+	fields := input.Properties["schedule"].Properties
+	if fields["startsAt"].Type != "string" || fields["endsAt"].Type != "string" {
+		t.Fatal("chat tool doesn't expose optional schedule bounds")
+	}
+	if !slices.Contains(fields["kind"].Enum, "cron") || fields["cron"].Type != "string" {
+		t.Fatal("chat tool doesn't expose Cron")
+	}
+
+	call := tool.Call{Name: tool.ScheduledTask, CallID: "hourly", Args: json.RawMessage(`{"action":"create","name":"Check","prompt":"Check the project","schedule":{"kind":"cron","timezone":"UTC","cron":"0 * * * *"}}`)}
+	result := eng.executeScheduledTask(ctx, "root", "turn", call)
+	if !result.Ok {
+		t.Fatal(result.Content)
+	}
+	tasks, err := st.ListScheduledTasks(ctx, "root", false)
+	if err != nil || len(tasks) != 1 || tasks[0].Schedule.Cron != "0 * * * *" || tasks[0].NextAt == nil {
+		t.Fatalf("hourly task: %+v %v", tasks, err)
+	}
+	task := tasks[0]
+	due := task.CreatedAt.Truncate(time.Hour).Add(time.Hour)
+	if !task.NextAt.Equal(due) {
+		t.Fatalf("next = %v, want %v", task.NextAt, due)
+	}
+	if err := eng.scheduledTick(ctx, due.Add(3*time.Hour+time.Minute), true); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := eng.ScheduledRuns(ctx, task.ID, 5, 0)
+	if err != nil || len(runs) != 1 || runs[0].Reason != "missed" || runs[0].SkippedCount != 4 {
+		t.Fatalf("skipped hours: %+v %v", runs, err)
+	}
+	next := due.Add(4 * time.Hour)
+	if err := eng.scheduledTick(ctx, next.Add(time.Second), false); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	views, err := eng.ScheduledTasks(ctx, "root", false)
+	if err != nil || len(views) != 1 || views[0].LatestRun == nil || views[0].NextAt == nil {
+		t.Fatalf("task missing: %+v %v", views, err)
+	}
+	v := views[0]
+	if v.LatestRun.Status != "completed" || !v.LatestRun.ScheduledFor.Equal(next) || !v.NextAt.Equal(next.Add(time.Hour)) || v.LatestRun.Schedule.Cron != task.Schedule.Cron {
+		t.Fatalf("unexpected hourly run: %+v next %v", v.LatestRun, v.NextAt)
+	}
+}
+
+func TestScheduledToolCronWindow(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	start := time.Now().UTC().Truncate(time.Hour).Add(48*time.Hour + 2*time.Minute)
+	end := start.Add(2*time.Hour + 3*time.Minute)
+	args := fmt.Sprintf(`{"action":"create","name":"Check","prompt":"Check progress","schedule":{"kind":"cron","timezone":"UTC","cron":"5 * * * *","startsAt":%q,"endsAt":%q}}`, start.Format(time.RFC3339), end.Format(time.RFC3339))
+	result := eng.executeScheduledTask(ctx, "root", "turn", tool.Call{Name: tool.ScheduledTask, CallID: "bounded", Args: json.RawMessage(args)})
+	if !result.Ok {
+		t.Fatal(result.Content)
+	}
+	tasks, err := st.ListScheduledTasks(ctx, "root", false)
+	if err != nil || len(tasks) != 1 || tasks[0].NextAt == nil || !tasks[0].NextAt.Equal(start.Add(3*time.Minute)) {
+		t.Fatalf("window changed the expression: %+v %v", tasks, err)
+	}
+	task := tasks[0]
+	if err := eng.scheduledTick(ctx, start, false); err != nil {
+		t.Fatal(err)
+	}
+	if runs, err := eng.ScheduledRuns(ctx, task.ID, 5, 0); err != nil || len(runs) != 0 {
+		t.Fatalf("window start caused an extra trigger: %v %v", runs, err)
+	}
+	if err := eng.scheduledTick(ctx, end.Add(24*time.Hour), true); err != nil {
+		t.Fatal(err)
+	}
+	views, err := eng.ScheduledTasks(ctx, "root", false)
+	if err != nil || len(views) != 1 || views[0].State != "ended" || views[0].NextAt != nil {
+		t.Fatalf("schedule didn't end: %+v %v", views, err)
+	}
+	last := views[0].LatestRun
+	if last == nil || last.SkippedCount != 3 || last.SkippedThrough == nil || !last.SkippedThrough.Equal(end) {
+		t.Fatalf("missed count outside window: %+v", last)
+	}
+	if _, err := eng.RunScheduledTask(ctx, task.ID, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+	views, err = eng.ScheduledTasks(ctx, "root", false)
+	if err != nil || len(views) != 1 || views[0].State != "ended" || views[0].NextAt != nil {
+		t.Fatalf("manual run rearmed the task: %+v %v", views, err)
+	}
+
+	// A paused task keeps a stale nextAt because it is not ticked. Simulate
+	// saving it before its window closed, then opening the task list today.
+	past := start.AddDate(0, 0, -7)
+	pastEnd := past.Add(time.Hour)
+	rule := store.TaskSchedule{Kind: "cron", Timezone: "UTC", Cron: "5 * * * *", StartsAt: &past, EndsAt: &pastEnd}
+	enabled := false
+	_, err = st.UpdateScheduledTask(ctx, task.ID, store.ScheduledTaskUpdate{Schedule: &rule, Revision: task.Revision, Enabled: &enabled}, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	views, err = eng.ScheduledTasks(ctx, "root", false)
+	if err != nil || len(views) != 1 || views[0].State != "ended" {
+		t.Fatalf("expired task still offered resume: %+v %v", views, err)
+	}
+}
+
+func TestScheduledToolDeleteMany(t *testing.T) {
+	ctx := context.Background()
+	eng, st := newDirectToolEngine(t)
+	session, err := eng.DebugSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for hour := range 24 {
+		name := fmt.Sprintf("Tracker %02d", hour)
+		_, err := eng.CreateScheduledTask(ctx, store.ScheduledTaskCreate{
+			SessionID: session.ID, RequestID: name, Name: name, Prompt: strings.Repeat("Private instructions. ", 30),
+			Schedule: store.TaskSchedule{Kind: "daily", Timezone: "UTC", Time: fmt.Sprintf("%02d:00", hour)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(args any) []store.ScheduledTask {
+		t.Helper()
+		result, err := eng.CallTool(ctx, session.ID, store.ModeChat, tool.ScheduledTask, mustJSON(args))
+		if err != nil || !result.Ok || strings.Contains(result.Content, "Private instructions") {
+			t.Fatalf("schedule tool: %+v %v", result, err)
+		}
+		view := tool.ModelResultContent(result.Name, true, result.Content, "turn", result.CallID, true)
+		var output struct {
+			Result []store.ScheduledTask `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(view), &output); err != nil || len(output.Result) != 24 {
+			t.Fatalf("expected 24 items visible to the model: %v %s", err, view)
+		}
+		return output.Result
+	}
+	listed := call(map[string]any{"action": "list", "compact": true})
+	var refs []store.ScheduledTaskRef
+	for _, task := range listed {
+		refs = append(refs, store.ScheduledTaskRef{TaskID: task.ID, Revision: task.Revision})
+	}
+	run, err := st.AcceptScheduledTask(ctx, refs[0].TaskID, store.ScheduledTaskAccept{Revision: refs[0].Revision, RequestID: "manual", Now: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleted := call(map[string]any{"action": "delete_many", "tasks": refs})
+	for i, task := range deleted {
+		if task.ID != refs[i].TaskID || task.Name != listed[i].Name || task.Schedule.Time != listed[i].Schedule.Time || !task.Deleted || task.Enabled {
+			t.Fatalf("wrong receipt at %d: %+v", i, task)
+		}
+	}
+	if tasks, err := st.ListScheduledTasks(ctx, session.ID, false); err != nil || len(tasks) != 0 {
+		t.Fatalf("tasks left after batch: %v %v", tasks, err)
+	}
+	if runs, err := st.ListScheduledTaskRuns(ctx, run.TaskID, 10, 0); err != nil || len(runs) != 1 || runs[0].ID != run.ID || runs[0].Handoff != "pending" {
+		t.Fatalf("accepted work changed: %+v %v", runs, err)
+	}
+}
+
+func TestScheduledToolDeleteManyIsAtomicAndScoped(t *testing.T) {
+	ctx := context.Background()
+	eng, st, _ := newCollaborationEngine(t, mock.New())
+	if err := st.CreateSession(ctx, &store.Session{ID: "other", Provider: "mock", Model: "model"}); err != nil {
+		t.Fatal(err)
+	}
+	create := func(sessionID, name string) store.ScheduledTaskRef {
+		t.Helper()
+		task, err := eng.CreateScheduledTask(ctx, store.ScheduledTaskCreate{SessionID: sessionID, RequestID: name, Name: name, Prompt: "Check", Schedule: store.TaskSchedule{Kind: "daily", Timezone: "UTC", Time: "09:00"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.ScheduledTaskRef{TaskID: task.ID, Revision: task.Revision}
+	}
+	first, second, other := create("root", "First"), create("root", "Second"), create("other", "Private")
+	paused := false
+	if _, err := eng.UpdateScheduledTask(ctx, second.TaskID, store.ScheduledTaskUpdate{Revision: second.Revision, Enabled: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	remove := func(refs ...store.ScheduledTaskRef) tool.Result {
+		t.Helper()
+		args := mustJSON(map[string]any{"action": "delete_many", "tasks": refs})
+		return eng.executeScheduledTask(ctx, "root", "turn", tool.Call{Name: tool.ScheduledTask, Args: args})
+	}
+	conflict := remove(first, second)
+	if conflict.Ok || !strings.Contains(conflict.Content, "schedule_conflict") || !strings.Contains(conflict.Content, second.TaskID) {
+		t.Fatalf("missing conflicting definition: %+v", conflict)
+	}
+	other.Revision++
+	if result := remove(first, other); result.Ok || result.Content != store.ErrNotFound.Error() {
+		t.Fatalf("foreign task exposed: %+v", result)
+	}
+	if result := remove(first, first); result.Ok || result.Content != store.ErrInvalidSchedule.Error() {
+		t.Fatalf("duplicate accepted: %+v", result)
+	}
+	if result := remove(); result.Ok {
+		t.Fatal("empty batch accepted")
+	}
+	for _, action := range []string{"delete", "delete_many"} {
+		args := mustJSON(map[string]any{"action": action, "taskID": first.TaskID, "revision": first.Revision, "tasks": []store.ScheduledTaskRef{first}})
+		result := eng.executeScheduledTask(ctx, "root", "turn", tool.Call{Name: tool.ScheduledTask, Args: args})
+		if result.Ok || result.Content != store.ErrInvalidSchedule.Error() {
+			t.Fatalf("%s accepted mixed deletion targets: %+v", action, result)
+		}
+	}
+	if task, err := st.GetScheduledTask(ctx, first.TaskID); err != nil || task.Deleted || !task.Enabled || task.Revision != first.Revision {
+		t.Fatalf("partial delete: %+v %v", task, err)
+	}
+	second.Revision++
+	if result := remove(second); !result.Ok {
+		t.Fatal(result.Content)
+	}
+	if tasks, err := st.ListScheduledTasks(ctx, "root", false); err != nil || len(tasks) != 1 || tasks[0].ID != first.TaskID {
+		t.Fatalf("wrong tasks kept: %+v %v", tasks, err)
+	}
+	single := mustJSON(map[string]any{"action": "delete", "taskID": first.TaskID, "revision": first.Revision})
+	result := eng.executeScheduledTask(ctx, "root", "turn", tool.Call{Name: tool.ScheduledTask, Args: single})
+	var receipt struct {
+		Result store.ScheduledTask `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(result.Content), &receipt); err != nil || !result.Ok || !receipt.Result.Deleted || receipt.Result.ID != first.TaskID {
+		t.Fatalf("single deletion receipt changed: %+v %v", result, err)
+	}
+}
 
 func TestScheduledToolConflictReturnsCurrentDefinition(t *testing.T) {
 	ctx := context.Background()
@@ -285,8 +537,7 @@ func TestScheduledTaskUsesConfiguredACP(t *testing.T) {
 
 func TestScheduledTaskUsesCurrentPuddyModel(t *testing.T) {
 	ctx := context.Background()
-	eng, st, _ := newCollaborationEngine(t, mock.New())
-	eng.attachmentHome = t.TempDir()
+	eng, st, _ := newCodexFixtureEngine(t)
 	eng.localAgentPaths = []string{buildLocalAgentFixture(t)}
 	p, err := st.OpenAssistant(ctx, "Puddy", acp.Provider, "flash", store.AssistantAppearance{"version": 1})
 	if err != nil {
@@ -313,17 +564,99 @@ func TestScheduledTaskUsesCurrentPuddyModel(t *testing.T) {
 		t.Fatalf("scheduled model: %+v %v", turn, err)
 	}
 
-	eng.codexAccounts = codexaccount.New(t.TempDir(), nil)
-	codex, model := codexaccount.Provider, "fixture"
-	if _, err := st.UpdateSession(ctx, run.SessionID, store.SessionUpdate{Provider: &codex, Model: &model}); err != nil {
+	codex, model, account := codexaccount.Provider, "work-model", "work"
+	if _, err := st.UpdateSession(ctx, run.SessionID, store.SessionUpdate{Provider: &codex, Model: &model, CodexAccountID: &account}); err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.scheduledTick(ctx, *tasks[0].NextAt, false); err != nil {
 		t.Fatal(err)
 	}
-	runs, err := st.ListScheduledTaskRuns(ctx, task.ID, 2, 0)
-	if err != nil || len(runs) != 2 || runs[0].Handoff != "failed" || runs[0].Reason != "Codex requires a manual start for scheduled tasks" {
-		t.Fatalf("scheduled Codex refusal: %+v %v", runs, err)
+	eng.Wait()
+	runs, err := eng.ScheduledRuns(ctx, task.ID, 2, 0)
+	if err != nil || len(runs) != 2 || runs[1].ID != run.ID {
+		t.Fatalf("scheduled Codex history: %+v %v", runs, err)
+	}
+	if runs[0].Source != "scheduled" || runs[0].Status != "completed" {
+		t.Fatalf("scheduled Codex run: %+v %s", runs[0], runs[0].Reason)
+	}
+	turn, _, err = st.LookupSubmission(ctx, run.SessionID, runs[0].ClientMessageID)
+	if err != nil || turn == nil || turn.Provider != codex || turn.Model != model {
+		t.Fatalf("scheduled Codex model: %+v %v", turn, err)
+	}
+	var cfg provider.ModelConfig
+	if err := json.Unmarshal(turn.ModelConfig, &cfg); err != nil || cfg.LocalAgent == nil || cfg.LocalAgent.Source != scheduledTaskSource || cfg.LocalAgent.AccountID != account {
+		t.Fatalf("scheduled Codex account and source: %+v %v", cfg.LocalAgent, err)
+	}
+	parent := context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: codex, config: cfg})
+	if choices, err := eng.childModelChoices(parent, run.SessionID, "*"); err != nil || !slices.Contains(choices, codex) {
+		t.Fatalf("scheduled Codex delegation: %v %v", choices, err)
+	}
+	if _, err := eng.RunScheduledTask(WithRequestSource(ctx, "remote"), task.ID, "paired-puddy"); !errors.Is(err, ErrLocalAgentDesktop) {
+		t.Fatalf("paired browser launched a Puddy task: %v", err)
+	}
+}
+
+func TestScheduledCodexCronQueuesConfiguredHandoff(t *testing.T) {
+	ctx := context.Background()
+	// A hosted planner checks the account's catalog before starting the CLI.
+	upstream := http.DefaultTransport
+	http.DefaultTransport = contextBudgetTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer fixture-work-account" {
+			return nil, fmt.Errorf("unexpected scheduled catalog request: %s", r.URL.Path)
+		}
+		const models = `{"models":[{"slug":"work-model","visibility":"list"}]}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(models))}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = upstream })
+	eng, st, setAccount := newCodexFixtureEngine(t)
+	eng.SetLocalHostEndpoint("http://127.0.0.1")
+	setAccount("work")
+	task, err := eng.CreateScheduledTask(ctx, store.ScheduledTaskCreate{RequestID: "hourly", Name: "Check progress", Prompt: "account probe",
+		NewSession: &store.ScheduledTaskNewSession{Provider: codexaccount.Provider, Model: "work-model"},
+		Schedule:   store.TaskSchedule{Kind: "cron", Timezone: "Asia/Singapore", Cron: "5 * * * *"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setAccount("original")
+	mode, lease := store.ModeCode, store.ModeLeaseSession
+	s, err := st.UpdateSession(ctx, task.SessionID, store.SessionUpdate{ActiveMode: &mode, ModeLease: &lease,
+		ExecutionModel: &store.ExecutionModel{Provider: codexaccount.Provider, Model: "fixture-model", CodexAccountID: "original"}})
+	if err != nil || s.CodexAccountID != "work" {
+		t.Fatalf("new task lost the account selected at creation: %+v %v", s, err)
+	}
+	if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: s.ID, TurnID: "busy", ClientMessageID: "existing", UserMessageID: "first", UserText: "ongoing work"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.scheduledTick(ctx, *task.NextAt, false); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := eng.ScheduledRuns(ctx, task.ID, 1, 0)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("scheduled handoff: %+v %v", runs, err)
+	}
+	if runs[0].Status != "queued" {
+		t.Fatalf("scheduled handoff did not queue: %+v %s", runs[0], runs[0].Reason)
+	}
+	_, queued, err := st.LookupSubmission(ctx, s.ID, runs[0].ClientMessageID)
+	if err != nil || queued == nil {
+		t.Fatalf("missing queued handoff: %v", err)
+	}
+	var cfg turnModelConfig
+	if err := json.Unmarshal(queued.ModelConfig, &cfg); err != nil || cfg.LocalAgent == nil || cfg.Execution == nil || cfg.Execution.Config.LocalAgent == nil {
+		t.Fatalf("missing scheduled model pair: %+v %v", cfg, err)
+	}
+	executor := cfg.Execution.Config.LocalAgent
+	if cfg.LocalAgent.Source != scheduledTaskSource || executor.Source != scheduledTaskSource || cfg.LocalAgent.AccountID != "work" || executor.AccountID != "original" {
+		t.Fatalf("scheduled planner %+v, executor %+v", cfg.LocalAgent, executor)
+	}
+	if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "busy", Status: store.TurnCompleted}); err != nil {
+		t.Fatal(err)
+	}
+	eng.TryDrainQueued(s.ID)
+	eng.Wait()
+	view, err := eng.ScheduledRun(ctx, runs[0].ScheduledTaskRun)
+	if err != nil || view.Status != "completed" {
+		t.Fatalf("queued Codex run: %+v %v", view, err)
 	}
 }
 

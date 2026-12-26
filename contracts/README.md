@@ -748,6 +748,32 @@ Protocol 2 adds the external `-ui-dir` startup contract and removes mobile pairi
 Clients reject incompatible daemon handshakes rather than attaching to an older embedded-UI runtime.
 The generated client files must not be edited or committed in desktop.
 
+For multiple deletions the conversation tool `builtin_scheduled_task` accepts
+`{"action":"delete_many","tasks":[{"taskID":"…","revision":1},{"taskID":"…","revision":2}]}`.
+Use 1–100 distinct IDs and definition revisions from `list` in this conversation.
+`{"action":"list","compact":true}` omits prompts and run history for selection.
+A missing task or stale revision leaves the entire batch unchanged. On success
+`result` lists the deleted tasks in request order with the same compact fields
+`id`, `name`, `schedule`, `revision`, `enabled` and `deleted`.
+As with single deletion, accepted runs and history are retained.
+
+Scheduled tasks also accept `{"kind":"cron","timezone":"Asia/Shanghai","cron":"0 * * * *"}`
+in `schedule` on create and update. Use five fields (minute, hour, day of month,
+month, weekday from 0 for Sunday to 6 for Saturday). Lists, ranges, steps and
+three-letter English month and weekday names are supported. When both day
+fields are restricted, either can match. Seconds, timezone prefixes, macros,
+`delaySeconds` and the other schedule kinds' timing fields are excluded.
+The daemon returns the next occurrence in `nextAt` and stores the rule on
+each run. Gaps, repeated local times, offline periods and overlapping runs
+follow the same rules as daily and weekly tasks.
+
+Daily, weekly and Cron schedules accept optional `startsAt` and `endsAt`
+RFC3339 timestamps with an offset. Only matching instants within the inclusive
+bounds trigger automatically. Omitting either bound leaves that side open.
+Saving a new rule requires a future match. Replacing a schedule replaces both
+bounds. Manual runs remain available and do not move the next recurring trigger.
+Ending a schedule does not cancel accepted work.
+
 Protocol 3 adds scheduled task definitions, run history, and daemon scheduling. Desktop requires these routes; the handshake rejects older daemons rather than presenting a management page backed by missing endpoints.
 
 Protocol 4 adds independent canvas resources, immutable source revisions, App bindings/query grants, action runs and cross-App links. `canvas.json` owns runtime limits and `canvas.ts` the client schemas. Old daemons are rejected at handshake. Installed App endpoints must explicitly set `canvas_writes: true` to enable confirmed canvas actions; the default is disabled.

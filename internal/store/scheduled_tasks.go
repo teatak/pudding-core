@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"regexp"
 	"strings"
 	"time"
 	_ "time/tzdata" // Keep IANA rules available in packaged desktops without a Go installation.
 	"unicode/utf8"
+
+	"github.com/robfig/cron/v3"
 )
 
 var (
@@ -25,87 +27,155 @@ type TaskSchedule struct {
 	At       *time.Time `json:"at,omitempty"`
 	Time     string     `json:"time,omitempty"`
 	Weekdays []int      `json:"weekdays,omitempty"` // Sunday = 0
+	Cron     string     `json:"cron,omitempty"`
+	StartsAt *time.Time `json:"startsAt,omitempty"`
+	EndsAt   *time.Time `json:"endsAt,omitempty"`
 }
 
+// Only minute-resolution calendar expressions are accepted. Keep timezone
+// selection in TaskSchedule and exclude descriptors such as @every.
+var taskCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+var cronTerm = regexp.MustCompile(`^(\*|[A-Za-z0-9]+(-[A-Za-z0-9]+)?)(/[0-9]+)?$`)
+
 func (s TaskSchedule) Validate() error {
-	if _, err := time.LoadLocation(s.Timezone); err != nil || s.Timezone == "" || s.Timezone == "Local" {
-		return ErrInvalidSchedule
+	_, err := s.compile()
+	return err
+}
+
+// Compile once when walking a missed range, even for a task due every minute.
+func (s TaskSchedule) compile() (func(time.Time) *time.Time, error) {
+	next, err := s.compileRule()
+	if err != nil || (s.StartsAt == nil && s.EndsAt == nil) {
+		return next, err
+	}
+	if s.Kind == "once" || s.StartsAt != nil && s.StartsAt.IsZero() || s.EndsAt != nil && s.EndsAt.IsZero() ||
+		s.StartsAt != nil && s.EndsAt != nil && s.StartsAt.After(*s.EndsAt) {
+		return nil, ErrInvalidSchedule
+	}
+	return func(after time.Time) *time.Time {
+		// The calendar returns a strictly later instant. Both bounds are
+		// inclusive, but neither creates a new occurrence or replays the past.
+		if s.StartsAt != nil && after.Before(*s.StartsAt) {
+			after = s.StartsAt.Add(-time.Nanosecond)
+		}
+		at := next(after)
+		if at != nil && s.EndsAt != nil && at.After(*s.EndsAt) {
+			return nil
+		}
+		return at
+	}, nil
+}
+
+func (s TaskSchedule) compileRule() (func(time.Time) *time.Time, error) {
+	loc, err := time.LoadLocation(s.Timezone)
+	if err != nil || s.Timezone == "" || s.Timezone == "Local" || (s.Kind != "cron" && s.Cron != "") {
+		return nil, ErrInvalidSchedule
 	}
 	switch s.Kind {
 	case "once":
 		if s.At == nil || s.At.IsZero() || s.Time != "" || len(s.Weekdays) != 0 {
-			return ErrInvalidSchedule
+			return nil, ErrInvalidSchedule
 		}
+		return func(after time.Time) *time.Time {
+			if !s.At.After(after) {
+				return nil
+			}
+			at := s.At.UTC()
+			return &at
+		}, nil
+	case "cron":
+		if s.At != nil || s.Time != "" || len(s.Weekdays) != 0 || len(s.Cron) > 256 {
+			return nil, ErrInvalidSchedule
+		}
+		// The parser accepts timezone overrides and silently drops empty
+		// comma-separated entries. Require complete terms before parsing.
+		fields := strings.Fields(s.Cron)
+		if len(fields) != 5 {
+			return nil, ErrInvalidSchedule
+		}
+		for _, field := range fields {
+			for term := range strings.SplitSeq(field, ",") {
+				if !cronTerm.MatchString(term) {
+					return nil, ErrInvalidSchedule
+				}
+			}
+		}
+		rule, err := taskCronParser.Parse(s.Cron)
+		if err != nil {
+			return nil, ErrInvalidSchedule
+		}
+		return func(after time.Time) *time.Time {
+			// Iterate local clock readings on a UTC calendar, then resolve
+			// gaps and repeated times just like daily and weekly tasks.
+			_, offset := after.In(loc).Zone()
+			wall := after.UTC().Add(time.Duration(offset) * time.Second)
+			for wall = rule.Next(wall); !wall.IsZero(); wall = rule.Next(wall) {
+				if at := firstTaskTime(wall, loc); at != nil && at.After(after) {
+					return at
+				}
+			}
+			return nil
+		}, nil
 	case "daily", "weekly":
-		if s.At != nil {
-			return ErrInvalidSchedule
-		}
-		if t, err := time.Parse("15:04", s.Time); err != nil || t.Format("15:04") != s.Time {
-			return ErrInvalidSchedule
+		clock, err := time.Parse("15:04", s.Time)
+		if s.At != nil || err != nil || clock.Format("15:04") != s.Time {
+			return nil, ErrInvalidSchedule
 		}
 		if s.Kind == "daily" && len(s.Weekdays) > 0 || s.Kind == "weekly" && len(s.Weekdays) == 0 {
-			return ErrInvalidSchedule
+			return nil, ErrInvalidSchedule
 		}
 		seen := map[int]bool{}
 		for _, d := range s.Weekdays {
 			if d < 0 || d > 6 || seen[d] {
-				return ErrInvalidSchedule
+				return nil, ErrInvalidSchedule
 			}
 			seen[d] = true
 		}
+		return func(after time.Time) *time.Time {
+			local := after.In(loc)
+			day := time.Date(local.Year(), local.Month(), local.Day(), clock.Hour(), clock.Minute(), 0, 0, time.UTC)
+			for n := 0; n < 16; n++ {
+				wall := day.AddDate(0, 0, n)
+				if s.Kind == "weekly" && !seen[int(wall.Weekday())] {
+					continue
+				}
+				if at := firstTaskTime(wall, loc); at != nil && at.After(after) {
+					return at
+				}
+			}
+			return nil
+		}, nil
 	default:
-		return ErrInvalidSchedule
+		return nil, ErrInvalidSchedule
+	}
+}
+
+// Resolve a wall clock reading in chronological zone order. A spring gap
+// has no match. Only the earlier instant of a repeated time is eligible.
+func firstTaskTime(wall time.Time, loc *time.Location) *time.Time {
+	for probe := wall.Add(-36 * time.Hour); !probe.After(wall.Add(36 * time.Hour)); {
+		local := probe.In(loc)
+		_, offset := local.Zone()
+		_, end := local.ZoneBounds()
+		at := wall.Add(-time.Duration(offset) * time.Second)
+		if !at.Before(probe) && (end.IsZero() || at.Before(end)) {
+			return &at
+		}
+		if end.IsZero() || !end.After(probe) {
+			break
+		}
+		probe = end
 	}
 	return nil
 }
 
-// Next returns the first future occurrence. For an ambiguous local time only
-// the earlier occurrence is eligible, even if after lies between the two.
+// Next returns the first future occurrence.
 func (s TaskSchedule) Next(after time.Time) *time.Time {
-	if s.Validate() != nil {
+	next, err := s.compile()
+	if err != nil {
 		return nil
 	}
-	if s.Kind == "once" {
-		if s.At.After(after) {
-			v := s.At.UTC()
-			return &v
-		}
-		return nil
-	}
-	loc, _ := time.LoadLocation(s.Timezone)
-	clock, _ := time.Parse("15:04", s.Time)
-	local := after.In(loc)
-	day := time.Date(local.Year(), local.Month(), local.Day(), 12, 0, 0, 0, time.UTC)
-	for n := 0; n < 16; n++ {
-		d := day.AddDate(0, 0, n)
-		if s.Kind == "weekly" && !slices.Contains(s.Weekdays, int(d.Weekday())) {
-			continue
-		}
-		wall := time.Date(d.Year(), d.Month(), d.Day(), clock.Hour(), clock.Minute(), 0, 0, time.UTC)
-		// Gather neighboring zone offsets, then verify the complete local date.
-		// No time.Date normalization of nonexistent wall times is accepted.
-		var earliest *time.Time
-		offsets := map[int]bool{}
-		for h := -36; h <= 36; h++ {
-			_, off := wall.Add(time.Duration(h) * time.Hour).In(loc).Zone()
-			offsets[off] = true
-		}
-		for off := range offsets {
-			utc := wall.Add(-time.Duration(off) * time.Second)
-			v := utc.In(loc)
-			if v.Year() != d.Year() || v.Month() != d.Month() || v.Day() != d.Day() || v.Hour() != clock.Hour() || v.Minute() != clock.Minute() {
-				continue
-			}
-			if earliest == nil || utc.Before(*earliest) {
-				copy := utc
-				earliest = &copy
-			}
-		}
-		if earliest != nil && earliest.After(after) {
-			return earliest
-		}
-	}
-	return nil
+	return next(after)
 }
 
 type ScheduledTask struct {
@@ -141,6 +211,11 @@ type ScheduledTaskNewSession struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 }
+type ScheduledTaskRef struct {
+	TaskID   string `json:"taskID"`
+	Revision int64  `json:"revision"`
+}
+
 type ScheduledTaskUpdate struct {
 	Revision int64         `json:"revision"`
 	Name     *string       `json:"name,omitempty"`
@@ -189,11 +264,15 @@ func PrepareScheduledTask(in ScheduledTaskCreate, now time.Time) (*ScheduledTask
 		at := now.Add(time.Duration(in.DelaySeconds) * time.Second).UTC().Truncate(time.Millisecond)
 		in.Schedule.At = &at
 	}
-	if err := in.Schedule.Validate(); err != nil {
+	next, err := in.Schedule.compile()
+	if err != nil {
 		return nil, err
 	}
-	next := in.Schedule.Next(now)
-	return &ScheduledTask{ID: NewID("schedule"), SessionID: in.SessionID, Name: in.Name, Prompt: in.Prompt, Schedule: in.Schedule, Enabled: true, Revision: 1, ScheduleRevision: 1, NextAt: next, CreatedAt: now, UpdatedAt: now, RequestID: in.RequestID, RequestHash: hash}, nil
+	due := next(now)
+	if due == nil && in.Schedule.Kind != "once" {
+		return nil, ErrInvalidSchedule
+	}
+	return &ScheduledTask{ID: NewID("schedule"), SessionID: in.SessionID, Name: in.Name, Prompt: in.Prompt, Schedule: in.Schedule, Enabled: true, Revision: 1, ScheduleRevision: 1, NextAt: due, CreatedAt: now, UpdatedAt: now, RequestID: in.RequestID, RequestHash: hash}, nil
 }
 func validTaskText(name, prompt string) bool {
 	return name != "" && utf8.RuneCountInString(name) <= 100 && prompt != "" && len(prompt) <= 65536
@@ -215,15 +294,13 @@ func ApplyScheduledTaskUpdate(t *ScheduledTask, in ScheduledTaskUpdate, now time
 		return ErrInvalidSchedule
 	}
 	if in.Schedule != nil {
-		if err := in.Schedule.Validate(); err != nil {
-			return err
+		next := in.Schedule.Next(now)
+		if next == nil {
+			return ErrInvalidSchedule
 		}
 		t.Schedule = *in.Schedule
 		t.ScheduleRevision++
-		t.NextAt = t.Schedule.Next(now)
-		if t.NextAt == nil {
-			return ErrInvalidSchedule
-		}
+		t.NextAt = next
 	}
 	if in.Enabled != nil {
 		if *in.Enabled && !t.Enabled {
@@ -263,6 +340,22 @@ type ScheduledTaskRun struct {
 	SkippedThrough     *time.Time   `json:"skippedThrough,omitempty"`
 	Key                string       `json:"-"`
 }
+
+func (r ScheduledTaskRun) SkippedCount() int {
+	if r.SkippedThrough == nil {
+		return 1
+	}
+	next, err := r.Schedule.compile()
+	if err != nil {
+		return 1
+	}
+	count := 1
+	for at := next(r.ScheduledFor); at != nil && !at.After(*r.SkippedThrough); at = next(*at) {
+		count++
+	}
+	return count
+}
+
 type ScheduledTaskAccept struct {
 	Revision       int64
 	ExpectedNextAt *time.Time // Required for automatic acceptance; guards the exact due occurrence.
@@ -294,6 +387,9 @@ func PrepareScheduledTaskRun(t *ScheduledTask, in ScheduledTaskAccept) (*Schedul
 		r.Reason = in.SkipReason
 		if in.SkipReason == "missed" {
 			v := in.Now
+			if end := t.Schedule.EndsAt; end != nil && v.After(*end) {
+				v = *end
+			}
 			r.SkippedThrough = &v
 		}
 	}
@@ -312,6 +408,7 @@ type ScheduledTaskStore interface {
 	GetScheduledTask(context.Context, string) (*ScheduledTask, error)
 	ListScheduledTasks(context.Context, string, bool) ([]*ScheduledTask, error)
 	UpdateScheduledTask(context.Context, string, ScheduledTaskUpdate, time.Time) (*ScheduledTask, error)
+	DeleteScheduledTasks(context.Context, string, []ScheduledTaskRef, time.Time) ([]*ScheduledTask, error)
 	AcceptScheduledTask(context.Context, string, ScheduledTaskAccept) (*ScheduledTaskRun, error)
 	ListScheduledTaskRuns(context.Context, string, int, int) ([]*ScheduledTaskRun, error)
 	PendingScheduledTaskRuns(context.Context) ([]*ScheduledTaskRun, error)

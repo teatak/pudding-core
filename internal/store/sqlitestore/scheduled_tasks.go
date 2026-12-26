@@ -143,6 +143,32 @@ func (s *Store) UpdateScheduledTask(ctx context.Context, id string, in store.Sch
 	})
 	return out, err
 }
+
+func (s *Store) DeleteScheduledTasks(ctx context.Context, sessionID string, refs []store.ScheduledTaskRef, now time.Time) ([]*store.ScheduledTask, error) {
+	deleted := make([]*store.ScheduledTask, 0, len(refs))
+	err := s.tx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, ref := range refs {
+			// Scope the lookup before revision checks, which can return the current definition.
+			t, err := scanScheduledTask(tx.QueryRowContext(ctx, `SELECT `+scheduledTaskColumns+` FROM scheduled_tasks WHERE session_id=? AND id=?`, sessionID, ref.TaskID))
+			if err != nil {
+				return err
+			}
+			if err := store.ApplyScheduledTaskUpdate(t, store.ScheduledTaskUpdate{Revision: ref.Revision, Delete: true}, now); err != nil {
+				return err
+			}
+			if err := putScheduledTaskTx(ctx, tx, t); err != nil {
+				return err
+			}
+			deleted = append(deleted, t)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+
 func scanScheduledRun(row messageScanner) (*store.ScheduledTaskRun, error) {
 	r := &store.ScheduledTaskRun{}
 	var at, accepted, through int64

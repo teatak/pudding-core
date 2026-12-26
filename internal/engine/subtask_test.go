@@ -824,6 +824,53 @@ func TestCollaborationDispatchSelectsAndRetainsModel(t *testing.T) {
 	}
 }
 
+func TestCodexBackgroundSubsessionDispatch(t *testing.T) {
+	for _, source := range []string{scheduledTaskSource, assistantResultSource} {
+		t.Run(source, func(t *testing.T) {
+			eng, st, _ := newCollaborationEngine(t, mock.New())
+			eng.attachmentHome, eng.codexAccounts, _ = newCodexFixtureAccounts(t)
+			account := "work"
+			parent := &resolvedModel{providerName: codexaccount.Provider, model: "work-model", config: provider.ModelConfig{
+				LocalAgent: &provider.LocalAgentConfig{Source: source, AccountID: account},
+			}}
+			if err := parent.refreshConfigJSON(); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.WithValue(context.Background(), parentTurnModelKey{}, parent)
+			if _, err := st.UpdateSession(ctx, "root", store.SessionUpdate{Provider: &parent.providerName, Model: &parent.model, CodexAccountID: &account}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.BeginTurn(ctx, store.BeginTurnInput{SessionID: "root", TurnID: "parent", ClientMessageID: "request", UserMessageID: "input", UserText: "delegate", Provider: parent.providerName, Model: parent.model, ModelConfig: parent.configJSON}); err != nil {
+				t.Fatal(err)
+			}
+			child, err := eng.dispatchChild(ctx, "root", "parent", "dispatch", childDispatch{Title: "review", Prompt: "account probe"}, store.ModeWork)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng.Wait()
+			if ok, err := eng.CheckCodexChildDispatch(ctx, child.ID, account); !ok || err != nil || child.CodexAccountID != account {
+				t.Fatalf("original account cannot continue: %+v %v", child, err)
+			}
+			if _, err := eng.CheckCodexChildDispatch(ctx, child.ID, "original"); !errors.Is(err, codexaccount.ErrAccountChanged) {
+				t.Fatalf("changed account accepted: %v", err)
+			}
+			page, err := st.ListTurnsPage(ctx, child.ID, "", 5)
+			if err != nil || len(page.Turns) != 1 || page.Turns[0].Status != store.TurnCompleted {
+				t.Fatalf("Codex child: %+v %v", page, err)
+			}
+			if _, err := st.FinishTurn(ctx, store.FinishTurnInput{TurnID: "parent", Status: store.TurnCompleted}); err != nil {
+				t.Fatal(err)
+			}
+			eng.childTurnFinished("root", store.TurnCompleted)
+			eng.Wait()
+			msg, err := st.GetMessage(ctx, "root", "collaboration_result_"+page.Turns[0].ID)
+			if err != nil || !strings.Contains(msg.Text, "work=true") {
+				t.Fatalf("parent missed result from work account: %+v %v", msg, err)
+			}
+		})
+	}
+}
+
 func TestInheritedCodexDispatchPinsParentAccount(t *testing.T) {
 	eng, st, _ := newCollaborationEngine(t, mock.New())
 	// "other" is signed out while the active account "original" is usable.

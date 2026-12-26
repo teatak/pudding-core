@@ -70,9 +70,15 @@ export const createSessionRequest = z.discriminatedUnion("externalAgent", [
 ]);
 
 export const taskSchedule = z.object({
-  kind: z.enum(["once", "daily", "weekly"]), timezone: z.string(),
+  kind: z.enum(["once", "daily", "weekly", "cron"]), timezone: z.string(),
   at: z.string().optional(), time: z.string().optional(), weekdays: z.array(z.number().int().min(0).max(6)).optional(),
-});
+  cron: z.string().trim().min(1).max(256).optional(),
+  startsAt: z.iso.datetime({ offset: true }).optional(), endsAt: z.iso.datetime({ offset: true }).optional(),
+}).refine(s => s.kind === "cron"
+  ? s.cron?.split(/\s+/).length === 5 && !s.at && !s.time && !s.weekdays?.length
+  : s.cron === undefined, { path: ["cron"], message: "Expected a five-field Cron expression only for cron schedules" })
+  .refine(s => s.kind !== "once" || (!s.startsAt && !s.endsAt), { message: "Only recurring schedules accept time bounds" })
+  .refine(s => !s.startsAt || !s.endsAt || Date.parse(s.startsAt) <= Date.parse(s.endsAt), { path: ["endsAt"], message: "End precedes start" });
 export type TaskSchedule = z.infer<typeof taskSchedule>;
 export const scheduledTask = z.object({
   id: z.string(), sessionID: z.string(), name: z.string(), prompt: z.string(), schedule: taskSchedule,

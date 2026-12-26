@@ -347,6 +347,7 @@ func TestAssistantLiveToolsUseSessionScopeWithoutModel(t *testing.T) {
 		{tool.AssistantMemory, `{"action":"search","Action":"delete"}`},
 		{tool.AssistantProject, `{"action":"create","name":"new"}`},
 		{tool.ScheduledTask, `{"action":"run","taskID":"other"}`},
+		{tool.ScheduledTask, `{"action":"delete_many","tasks":[{"taskID":"other","revision":1}]}`},
 		{tool.MediaRead, `{"source":"file","path":"private"}`},
 		{tool.HistoryGetMessage, `{"session_id":"other","message_id":"secret"}`},
 		{tool.CommandRun, `{}`}, {tool.PluginLoad, `{"plugin_id":"capture"}`},

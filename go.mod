@@ -15,6 +15,7 @@ require (
 	github.com/k2-fsa/sherpa-onnx-go v1.13.3
 	github.com/kbinani/screenshot v0.0.0-20250624051815-089614a94018
 	github.com/mattn/go-sqlite3 v1.14.52
+	github.com/robfig/cron/v3 v3.0.1
 	github.com/sergi/go-diff v1.4.0
 	github.com/teatak/seg v0.1.1
 	golang.org/x/sync v0.23.0

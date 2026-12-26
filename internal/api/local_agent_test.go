@@ -360,6 +360,32 @@ func TestInteractiveLocalAgentsFromDesktopAndRemote(t *testing.T) {
 			t.Fatalf("legacy: %+v, ACP: %+v, connection test: %+v", legacy, catalog, probe)
 		}
 	})
+	t.Run("paired manual schedule uses the linked Codex account", func(t *testing.T) {
+		var session store.Session
+		requestFrom(t, "remote", "POST", "/sessions", map[string]string{"provider": codexaccount.Provider, "model": "work-model", "codexAccountID": "work-registration"}, 201, &session)
+		var task store.ScheduledTask
+		requestFrom(t, "remote", "POST", "/scheduled-tasks", map[string]any{
+			"sessionID": session.ID, "name": "check", "prompt": "account probe", "requestID": "codex-schedule",
+			"schedule": map[string]string{"kind": "once", "timezone": "UTC"}, "delaySeconds": 60,
+		}, 201, &task)
+		var first, retry engine.ScheduledRunView
+		path := "/scheduled-tasks/" + task.ID + "/runs"
+		body := map[string]string{"requestID": "manual"}
+		requestFrom(t, "remote", "POST", path, body, 202, &first)
+		eng.Wait()
+		requestFrom(t, "remote", "POST", path, body, 202, &retry)
+		if retry.ID != first.ID || retry.Status != "completed" || retry.Source != "manual" {
+			t.Fatalf("paired manual run: %+v %s", retry, retry.Reason)
+		}
+		turn, _, err := ms.LookupSubmission(ctx, session.ID, first.ClientMessageID)
+		if err != nil || turn == nil {
+			t.Fatalf("missing remote submission: %v", err)
+		}
+		var cfg provider.ModelConfig
+		if err := json.Unmarshal(turn.ModelConfig, &cfg); err != nil || cfg.LocalAgent == nil || cfg.LocalAgent.Source != "remote-conversation" || cfg.LocalAgent.AccountID != "work-registration" {
+			t.Fatalf("paired origin or account changed: %+v %v", cfg.LocalAgent, err)
+		}
+	})
 	t.Run("paired Qoder access follows the enabled desktop profile", func(t *testing.T) {
 		var saved config.AgentProfile
 		qoder := config.AgentProfile{DisplayName: "Qoder", Command: "qodercli", Args: []string{"--acp"}, Enabled: true}

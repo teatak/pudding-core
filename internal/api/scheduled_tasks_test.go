@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teatak/pudding-core/internal/engine"
 	"github.com/teatak/pudding-core/internal/event"
@@ -102,6 +103,30 @@ func TestScheduledTaskHTTPAdmissionScopeAndHistory(t *testing.T) {
 	response = request("GET", "/scheduled-tasks/"+task.ID+"/runs", "")
 	if response.Code != 200 || !strings.Contains(response.Body.String(), `"status":"completed"`) {
 		t.Fatal(response.Code, response.Body.String())
+	}
+	// Converting a completed task changes the next trigger, not its past run.
+	path := "/scheduled-tasks/" + task.ID
+	start := time.Now().UTC().AddDate(0, 1, 0).Truncate(time.Minute)
+	end := start.AddDate(0, 0, 8)
+	for _, tc := range []struct {
+		expr   string
+		status int
+	}{{"0 25 * * *", 400}, {"0 9,18 * * 1-5", 200}} {
+		response = request("PATCH", path, `{"revision":1,"schedule":{"kind":"cron","timezone":"Asia/Shanghai","cron":"`+tc.expr+`","startsAt":"`+start.Format(time.RFC3339)+`","endsAt":"`+end.Format(time.RFC3339)+`"}}`)
+		if response.Code != tc.status {
+			t.Fatal(response.Code, response.Body.String())
+		}
+	}
+	response = request("GET", path, "")
+	var edited store.ScheduledTask
+	if err := json.Unmarshal(response.Body.Bytes(), &edited); err != nil || edited.Schedule.Kind != "cron" || edited.Schedule.Cron != "0 9,18 * * 1-5" || edited.NextAt == nil || edited.Revision != 2 {
+		t.Fatal(response.Body.String(), err)
+	}
+	if edited.Schedule.StartsAt == nil || edited.Schedule.EndsAt == nil || !edited.Schedule.StartsAt.Equal(start) || !edited.Schedule.EndsAt.Equal(end) || edited.NextAt.Before(start) || edited.NextAt.After(end) {
+		t.Fatalf("scheduled window lost: %s", response.Body.String())
+	}
+	if history := request("GET", path+"/runs", ""); history.Code != 200 || !strings.Contains(history.Body.String(), `"kind":"once"`) {
+		t.Fatalf("previous rule lost: %s", history.Body.String())
 	}
 	if _, err := st.ArchiveSession(ctx, "target"); err != nil {
 		t.Fatal(err)

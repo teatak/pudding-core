@@ -82,7 +82,7 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 				ids = append(ids, p.ProfileID())
 			}
 		}
-		if local, err := e.childLocalContext(ctx, parentID, ""); err == nil {
+		if _, err := e.childLocalContext(ctx, parentID, ""); err == nil {
 			agents, err := e.config.ListAgents()
 			if err != nil {
 				return nil, err
@@ -100,7 +100,7 @@ func (e *Engine) childModelChoices(ctx context.Context, parentID, id string) ([]
 				}
 				ids = append(ids, agent.ID)
 			}
-			if interactiveAgentRequest(local) && e.codexAccounts != nil {
+			if e.codexAccounts != nil {
 				state, err := e.codexAccounts.Status()
 				if err != nil {
 					return nil, err
@@ -241,5 +241,5 @@ func (e *Engine) CheckCodexChildDispatch(ctx context.Context, childID, accountID
 	if cfg.LocalAgent.AccountID != accountID {
 		return false, codexaccount.ErrAccountChanged
 	}
-	return isInteractiveAgentSource(cfg.LocalAgent.Source), nil
+	return isAgentSource(cfg.LocalAgent.Source), nil
 }

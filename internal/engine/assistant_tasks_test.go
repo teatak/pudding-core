@@ -117,8 +117,8 @@ func TestAssistantDelegatesToAntigravityAndReceivesResults(t *testing.T) {
 	if _, err := eng.childLocalContext(wakeCtx, sid, acp.Provider); err != nil {
 		t.Fatalf("Antigravity cannot follow up on the assignment: %v", err)
 	}
-	if _, err := eng.childLocalContext(wakeCtx, sid, codexaccount.Provider); !errors.Is(err, ErrLocalAgentDesktop) {
-		t.Fatalf("automatic assignment result granted Codex: %v", err)
+	if _, err := eng.childModelChoices(wakeCtx, sid, codexaccount.Provider); !errors.Is(err, codexaccount.ErrNotInstalled) {
+		t.Fatalf("result turn ignored missing Codex installation: %v", err)
 	}
 	for _, m := range page.Turns[1].Messages {
 		if m.Role == store.RoleAssistant && strings.Contains(m.Text, "AGY_FOLLOWUP_RESULT") {
@@ -446,8 +446,11 @@ func TestCodexPuddyDispatchFollowUpAndResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	wakeCtx := context.WithValue(ctx, parentTurnModelKey{}, &resolvedModel{providerName: wake.Provider, config: config})
-	if _, err := eng.childLocalContext(wakeCtx, sid, codexaccount.Provider); !errors.Is(err, ErrLocalAgentDesktop) {
-		t.Fatalf("result granted fresh Codex dispatch: %v", err)
+	if config.LocalAgent == nil || config.LocalAgent.Source != assistantResultSource {
+		t.Fatalf("unexpected result origin: %+v", config.LocalAgent)
+	}
+	if choices, err := eng.childModelChoices(wakeCtx, sid, "*"); err != nil || !slices.Contains(choices, codexaccount.Provider) {
+		t.Fatalf("result turn cannot delegate to Codex: %v %v", choices, err)
 	}
 	again, err := db.ListTurnsPage(ctx, sid, "", 5)
 	if err != nil || len(again.Turns) != 2 {
